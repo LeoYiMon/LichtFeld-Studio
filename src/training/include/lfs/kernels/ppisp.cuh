@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace lfs::training::kernels {
@@ -34,15 +35,49 @@ namespace lfs::training::kernels {
                                   float lr, float beta1, float beta2, float bc1_rcp, float bc2_sqrt_rcp, float eps,
                                   cudaStream_t stream = nullptr);
 
+    struct PPISPAdamGroup {
+        float* params = nullptr;
+        float* exp_avg = nullptr;
+        float* exp_avg_sq = nullptr;
+        const float* grad = nullptr;
+        int n = 0;
+        int32_t* sparse_steps = nullptr;
+        float lr_scale = 1.0f;
+    };
+
+    // One launch covering the four PPISP Adam groups. A group with n==0 is skipped.
+    void launch_ppisp_adam_update_batched(PPISPAdamGroup exposure, PPISPAdamGroup vignetting,
+                                          PPISPAdamGroup color, PPISPAdamGroup crf, float lr, float beta1,
+                                          float beta2, float bc1_rcp, float bc2_sqrt_rcp, float eps,
+                                          cudaStream_t stream = nullptr);
+
+    // One-shot GPU analytical exposure warm-start from unclipped opaque pixels on a frame's first draw.
+    void launch_ppisp_warm_start_exposure_f32(const float* raw_rgb, const float* gt_rgb, const float* alpha,
+                                              const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
+                                              bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
+                                              const int32_t* exposure_steps, int frame_idx, int num_pixels,
+                                              int min_valid_pixels, float damping, float max_abs_ev,
+                                              cudaStream_t stream = nullptr);
+
+    void launch_ppisp_warm_start_exposure_u8(const float* raw_rgb, const uint8_t* gt_rgb, const float* alpha,
+                                             const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
+                                             bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
+                                             const int32_t* exposure_steps, int frame_idx, int num_pixels,
+                                             int min_valid_pixels, float damping, float max_abs_ev,
+                                             cudaStream_t stream = nullptr);
+
+    // Fused vignetting regulariser. Layout [num_cameras, 3, 5]. Null grad or loss
+    // skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.
+    void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,
+                                     int num_cameras, float vig_center, float vig_channel, float vig_non_pos,
+                                     cudaStream_t stream = nullptr);
+
+    // Subtract per-vector mean of exposure [N] and colour [N, 8] in one launch.
+    void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames,
+                                   cudaStream_t stream = nullptr);
+
     // Initialize parameters to identity
     void launch_ppisp_init_identity(float* exposure, float* vignetting, float* color, float* crf, int num_cameras,
                                     int num_frames, cudaStream_t stream = nullptr);
-
-    // Regularization loss (L2 on all params)
-    void launch_ppisp_reg_loss(const float* params, float* loss_out, int num_elements, cudaStream_t stream = nullptr);
-
-    // Regularization backward
-    void launch_ppisp_reg_backward(const float* params, float* grad, float weight, int num_elements,
-                                   cudaStream_t stream = nullptr);
 
 } // namespace lfs::training::kernels

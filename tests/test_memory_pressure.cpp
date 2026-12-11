@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/cuda_allocation.hpp"
 #include "core/cuda_error.hpp"
 #include "core/memory_pressure.hpp"
 #include "core/tensor.hpp"
@@ -8,6 +9,8 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cuda_runtime.h>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -305,7 +308,7 @@ TEST_F(MemoryPressureTest, PressureLeaseReleasesOnSustainedHeadroom) {
     std::atomic<size_t> fake_free{0};
     coordinator().set_free_memory_probe([&fake_free](MemoryDomain) { return fake_free.load(); });
 
-    coordinator().run_episode(device_failure(0), PressureContext::ImmediateOnly);
+    coordinator().run_episode(device_failure(0), PressureContext::RenderThread);
     EXPECT_TRUE(coordinator().pressure_active());
 
     fake_free.store(target * 2); // well above the 20% hysteresis
@@ -334,4 +337,150 @@ TEST_F(MemoryPressureTest, InjectedFailureThrowsTypedErrorFromTensorPath) {
         Tensor recovered = Tensor::zeros({32 * 1024 * 1024}, Device::CUDA);
         EXPECT_EQ(recovered.numel(), 32u * 1024 * 1024);
     });
+}
+
+// Kernel scratch such as a refine's sampling keys must fail the same typed way
+// as tensor storage, or a full device stops training instead of skipping a step.
+TEST_F(MemoryPressureTest, InjectedFailureThrowsTypedErrorFromScratchPath) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    constexpr size_t kBytes = size_t{1} << 20;
+    coordinator().set_allocation_probe([](MemoryDomain domain, size_t) { return domain == MemoryDomain::CudaDevice; });
+    EXPECT_THROW((UniqueCudaAllocation<StreamOrderedCudaAllocator>(kBytes, nullptr, "test.scratch")),
+                 MemoryAllocationError);
+    EXPECT_THROW((UniqueCudaAllocation<DirectCudaAllocator>(kBytes, nullptr, "test.scratch")), MemoryAllocationError);
+    coordinator().set_allocation_probe(nullptr);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    EXPECT_NO_THROW((UniqueCudaAllocation<StreamOrderedCudaAllocator>(kBytes, nullptr, "test.scratch")));
+}
+
+TEST_F(MemoryPressureTest, TrainingFailureDoesNotDegradePreview) {
+    coordinator().set_free_memory_probe([](MemoryDomain) -> size_t { return 0; });
+    coordinator().run_episode(device_failure(1024), PressureContext::TrainingThread);
+    EXPECT_EQ(coordinator().episode_count(), 1u);
+    EXPECT_FALSE(coordinator().pressure_active());
+}
+
+TEST_F(MemoryPressureTest, TensorRetryDoesNotDegradePreview) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    coordinator().set_free_memory_probe([](MemoryDomain) -> size_t { return 0; });
+    coordinator().set_allocation_probe([](MemoryDomain, size_t) { return true; });
+    EXPECT_THROW(Tensor::zeros({1024}, Device::CUDA), MemoryAllocationError);
+    EXPECT_EQ(coordinator().episode_count(), 1u);
+    EXPECT_FALSE(coordinator().pressure_active());
+}
+
+TEST_F(MemoryPressureTest, HostFailureDoesNotDegradePreview) {
+    coordinator().set_free_memory_probe([](MemoryDomain) -> size_t { return 0; });
+    auto failure = device_failure();
+    failure.domain = MemoryDomain::PinnedHost;
+    coordinator().run_episode(failure, PressureContext::RenderThread);
+    EXPECT_FALSE(coordinator().pressure_active());
+}
+
+TEST_F(MemoryPressureTest, TrainingFailureDoesNotExtendPreviewRecoveryTarget) {
+    size_t free = 0;
+    coordinator().set_free_memory_probe([&](MemoryDomain) { return free; });
+    coordinator().run_episode(device_failure(), PressureContext::RenderThread);
+    ASSERT_TRUE(coordinator().pressure_active());
+    coordinator().run_episode(device_failure(8ull << 30), PressureContext::ImmediateOnly);
+    free = coordinator().reserve_bytes() * 2;
+    coordinator().maybe_recover();
+    EXPECT_FALSE(coordinator().pressure_active());
+}
+
+TEST_F(MemoryPressureTest, SuccessfulViewerReclaimDoesNotLeavePreviewDegraded) {
+    size_t free = 0;
+    coordinator().set_free_memory_probe([&](MemoryDomain) { return free; });
+    coordinator().register_client(PressureClient{
+        .name = "render-cache",
+        .priority = 10,
+        .domain = MemoryDomain::VulkanDevice,
+        .affinity = PressureAffinity::RenderSafePoint,
+        .estimate = nullptr,
+        .shrink = [&](const PressureRequest& request) {
+            free = request.target_free_bytes;
+            return ReclaimResult{};
+        },
+    });
+    auto failure = device_failure(1024);
+    failure.domain = MemoryDomain::VulkanDevice;
+    coordinator().run_episode(failure, PressureContext::RenderThread);
+    EXPECT_EQ(coordinator().episode_count(), 1u);
+    EXPECT_FALSE(coordinator().pressure_active());
+}
+
+// Kernel scratch made outside the tensor pool gets the same relief as tensor
+// allocations, instead of failing while a client could free memory.
+TEST_F(MemoryPressureTest, ScratchAllocationRetriesAfterRelief) {
+    constexpr size_t kMiB = size_t{1} << 20;
+    struct DeviceBlock {
+        void* ptr = nullptr;
+        explicit DeviceBlock(const size_t bytes) {
+            if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+                ptr = nullptr;
+                (void)cudaGetLastError();
+            }
+        }
+        ~DeviceBlock() { release(); }
+        void release() {
+            if (ptr) {
+                cudaFree(ptr);
+                ptr = nullptr;
+            }
+        }
+    };
+    // Warm the stream-ordered path so its first use does not need memory.
+    { const UniqueCudaAllocation<StreamOrderedCudaAllocator> warm(2 * kMiB, nullptr, "test.warm"); }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    cudaMemPool_t pool = nullptr;
+    ASSERT_EQ(cudaDeviceGetDefaultMemPool(&pool, 0), cudaSuccess);
+    ASSERT_EQ(cudaMemPoolTrimTo(pool, 0), cudaSuccess);
+
+    DeviceBlock releasable(512 * kMiB);
+    if (!releasable.ptr) {
+        GTEST_SKIP() << "not enough free VRAM";
+    }
+    bool relieved = false;
+    coordinator().register_client(PressureClient{
+        .name = "test-releasable",
+        .priority = 10,
+        .domain = MemoryDomain::CudaDevice,
+        .affinity = PressureAffinity::ImmediateThreadSafe,
+        .estimate = nullptr,
+        .shrink = [&](const PressureRequest&) {
+            relieved = releasable.ptr != nullptr;
+            releasable.release();
+            return ReclaimResult{.logical_bytes_released = relieved ? 512 * kMiB : 0};
+        },
+    });
+    std::vector<std::unique_ptr<DeviceBlock>> fill;
+    for (size_t chunk = 256 * kMiB; chunk >= 2 * kMiB;) {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+        if (free_bytes < 64 * kMiB + chunk) {
+            chunk /= 2;
+            continue;
+        }
+        fill.push_back(std::make_unique<DeviceBlock>(chunk));
+        if (!fill.back()->ptr) {
+            fill.pop_back();
+            chunk /= 2;
+        }
+    }
+
+    {
+        std::unique_ptr<UniqueCudaAllocation<StreamOrderedCudaAllocator>> scratch;
+        EXPECT_NO_THROW(scratch = std::make_unique<UniqueCudaAllocation<StreamOrderedCudaAllocator>>(
+                            256 * kMiB, nullptr, "test.scratch"));
+        EXPECT_TRUE(relieved);
+    }
+    (void)cudaGetLastError();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }

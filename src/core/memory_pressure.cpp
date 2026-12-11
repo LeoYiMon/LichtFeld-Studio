@@ -2,13 +2,17 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/memory_pressure.hpp"
+#include "core/cuda_allocation.hpp"
+#include "cuda/memory_arena.hpp"
 
+#include "core/alloc_counter.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/cuda_error.hpp"
 #include "core/environment.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/pinned_memory_allocator.hpp"
+#include "tensor/internal/lazy_device_storage.hpp"
 #include "tensor/internal/memory_pool.hpp"
 
 #include <cuda_runtime_api.h>
@@ -24,24 +28,8 @@
 
 namespace lfs::core {
 
-    const char* to_string(MemoryDomain domain) noexcept {
-        switch (domain) {
-        case MemoryDomain::CudaDevice: return "cuda-device";
-        case MemoryDomain::CudaVmm: return "cuda-vmm";
-        case MemoryDomain::VulkanDevice: return "vulkan-device";
-        case MemoryDomain::PinnedHost: return "pinned-host";
-        case MemoryDomain::PageableHost: return "pageable-host";
-        }
-        return "unknown";
-    }
-
-    bool is_device_heap(MemoryDomain domain) noexcept {
-        return domain == MemoryDomain::CudaDevice ||
-               domain == MemoryDomain::CudaVmm ||
-               domain == MemoryDomain::VulkanDevice;
-    }
-
     namespace {
+        std::atomic<size_t> g_measured_frame_headroom{0};
 
         std::string format_bytes(size_t bytes) {
             constexpr double mib = 1024.0 * 1024.0;
@@ -99,6 +87,7 @@ namespace lfs::core {
             const auto pre_call_state = sample_cuda_pre_call_state();
             const cudaError_t status = cudaMalloc(&ptr, bytes);
             if (status == cudaSuccess) {
+                alloc_counter::record_site(alloc_counter::Site::ZerosDirect);
                 return ptr;
             }
             if (failure_status) {
@@ -138,6 +127,14 @@ namespace lfs::core {
         }
 
     } // namespace
+
+    void set_measured_frame_headroom_bytes(const size_t bytes) noexcept {
+        g_measured_frame_headroom.store(bytes, std::memory_order_relaxed);
+    }
+
+    size_t measured_frame_headroom_bytes() noexcept {
+        return g_measured_frame_headroom.load(std::memory_order_relaxed);
+    }
 
     MemoryAllocationError::MemoryAllocationError(const AllocationFailure& failure)
         : std::runtime_error(std::format(
@@ -237,6 +234,44 @@ namespace lfs::core {
 
     thread_local bool MemoryPressureCoordinator::Impl::in_episode = false;
 
+    void* allocate_device_scratch(const size_t bytes, const cudaStream_t stream, const bool stream_ordered,
+                                  const std::string_view label) {
+        auto& coordinator = MemoryPressureCoordinator::instance();
+        const auto try_allocate = [&](void** const ptr) {
+            *ptr = nullptr;
+            if (bytes > 0 && coordinator.probe_should_fail(MemoryDomain::CudaDevice, bytes)) {
+                return cudaErrorMemoryAllocation;
+            }
+            return stream_ordered ? cudaMallocAsync(ptr, bytes, stream) : cudaMalloc(ptr, bytes);
+        };
+        void* ptr = nullptr;
+        cudaError_t status = try_allocate(&ptr);
+        if (status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            int device = 0;
+            if (cudaGetDevice(&device) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            const AllocationFailure failure{
+                .domain = MemoryDomain::CudaDevice,
+                .requested_bytes = bytes,
+                .device = device,
+                .stream = reinterpret_cast<uintptr_t>(stream),
+                .label = "cuda.scratch",
+                .operation = "cuda.scratch_allocate",
+                .native_error = cudaErrorMemoryAllocation,
+            };
+            (void)coordinator.relieve_and_should_retry(failure);
+            status = try_allocate(&ptr);
+            if (status == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                throw MemoryAllocationError(failure);
+            }
+        }
+        LFS_CUDA_CHECK_MSG(status, "CUDA scratch allocation '{}' ({} bytes)", label, bytes);
+        return ptr;
+    }
+
     MemoryPressureCoordinator::MemoryPressureCoordinator()
         : impl_(new Impl()) {
         register_client(PressureClient{
@@ -249,6 +284,17 @@ namespace lfs::core {
                 CudaMemoryPool::instance().trim_cached_memory();
                 return ReclaimResult{};
             },
+        });
+        // Pages lazy tensors mapped past their rows; growth maps them again.
+        register_client(PressureClient{
+            .name = "lazy-commit-ahead",
+            .priority = 15,
+            .domain = MemoryDomain::CudaDevice,
+            .affinity = PressureAffinity::ImmediateThreadSafe,
+            .estimate = [](const PressureRequest&) -> size_t {
+                return LazyDeviceStorage::committed_ahead_bytes_total();
+            },
+            .shrink = [](const PressureRequest&) { return ReclaimResult{.logical_bytes_released = LazyDeviceStorage::release_ahead_total()}; },
         });
         register_client(PressureClient{
             .name = "pinned-host-cache",
@@ -297,6 +343,10 @@ namespace lfs::core {
             if (mode == CudaStorageMode::Direct) {
                 return try_allocate_direct_cuda_storage(bytes, failure_status);
             }
+            if (mode == CudaStorageMode::ExactAsync) {
+                return CudaMemoryPool::instance().try_allocate_exact_async(
+                    bytes, stream, failure_status);
+            }
             return CudaMemoryPool::instance().try_allocate(bytes, stream, failure_status);
         };
 
@@ -327,6 +377,9 @@ namespace lfs::core {
         if (coordinator.relieve_and_should_retry(failure)) {
             ptr = try_allocate(&failure_status);
         }
+        // A handled OOM and pressure-client reclaim can leave CUDA's last-error
+        // state sticky. Consume it before returning control to later CUDA work.
+        (void)cudaGetLastError();
         if (ptr == nullptr) {
             if (cuda_is_unavailable()) {
                 throw_cuda_unavailable_allocation(bytes, stream, label, operation);
@@ -394,8 +447,15 @@ namespace lfs::core {
         }
 
         const uint64_t episode_id = impl_->episode_counter.fetch_add(1) + 1;
-        impl_->pressure_active.store(true);
-        impl_->last_target_free.store(target);
+        // Preview degradation belongs to failures that reached the frame boundary.
+        // Training allocations share the device heap, but their retry episodes must
+        // neither lower viewer quality nor replace its recovery target.
+        const bool viewer_failure = context == PressureContext::RenderThread &&
+                                    is_device_heap(failure.domain);
+        if (viewer_failure) {
+            impl_->pressure_active.store(true);
+            impl_->last_target_free.store(target);
+        }
 
         PressureRequest request{
             .domain = failure.domain,
@@ -432,6 +492,11 @@ namespace lfs::core {
 
         const size_t free_after = impl_->query_free(failure.domain);
         const bool satisfied = !is_device_heap(failure.domain) || free_after >= target;
+        if (viewer_failure && satisfied) {
+            // Reclaim already freed enough for the failed viewer allocation and its
+            // reserve. Retry at full quality instead of waiting for extra headroom.
+            impl_->pressure_active.store(false);
+        }
         const size_t observed_released = free_after > free_before ? free_after - free_before : 0;
 
         record_cuda_breadcrumb("memory-pressure.episode", __FILE__, __LINE__);
@@ -535,6 +600,11 @@ namespace lfs::core {
         if (!impl_->pressure_active.load()) {
             return;
         }
+        // Do not clear a lease while another thread is recording a new failure.
+        std::unique_lock episode_lock(impl_->episode_mutex, std::try_to_lock);
+        if (!episode_lock.owns_lock()) {
+            return;
+        }
         const auto now = std::chrono::steady_clock::now();
         if (now - impl_->last_recover_check < std::chrono::milliseconds(250)) {
             return;
@@ -595,6 +665,7 @@ namespace lfs::core {
         impl_->episode_counter.store(0);
         impl_->pressure_active.store(false);
         impl_->last_target_free.store(0);
+        impl_->last_recover_check = {};
         {
             std::lock_guard<std::mutex> lock(impl_->status_mutex);
             impl_->last_status.clear();

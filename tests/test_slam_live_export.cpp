@@ -1,0 +1,3106 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "../src/slam/colmap_export.hpp"
+#include "../src/slam/depth.hpp"
+#include "../src/slam/engine/map.hpp"
+#include "../src/slam/moge_depth.hpp"
+#include "../src/slam/moge_orientation.hpp"
+#include "../src/slam/preview.hpp"
+#include "../src/slam/recording_metadata.hpp"
+#include "../src/slam/rig_depth_schedule.hpp"
+#include "../src/slam/sparse_point_buffer.hpp"
+#include "../src/slam/tracker.hpp"
+#include <Eigen/Geometry>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <core/camera.hpp>
+#include <core/image_io.hpp>
+#include <core/point_cloud.hpp>
+#include <core/slam_capture_path.hpp>
+#include <cstdint>
+#include <cstdlib>
+#include <cuda_runtime.h>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <gtest/gtest.h>
+#include <io/include/io/video/video_extensions.hpp>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <slam/session.hpp>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+TEST(SlamPublication, RetainedRowsSurviveUpdatesRemovalsAndMaterialization) {
+    lfs::slam::RevisionedBuffer<uint64_t> original;
+    for (uint64_t i = 0; i < 12000; ++i)
+        original.upsert(i, 2 * i, 1);
+    auto changed = original;
+    changed.upsert(0, 7, 2);
+    changed.erase(6000, 2);
+    changed.upsert(12000, 24000, 2);
+    std::vector<uint64_t> keys, removals;
+    changed.changesSince(1, [&](uint64_t key, const uint64_t* value, uint64_t revision) {
+        EXPECT_EQ(revision, 2u);
+        (value ? keys : removals).push_back(key);
+    });
+    EXPECT_EQ(keys, (std::vector<uint64_t>{0, 12000}));
+    EXPECT_EQ(removals, (std::vector<uint64_t>{6000}));
+    EXPECT_EQ(changed.size(), 12000u);
+    EXPECT_EQ(original.size(), 12000u);
+    EXPECT_EQ(*original.find(0), 0u);
+    EXPECT_EQ(*original.find(6000), 12000u);
+    EXPECT_EQ(changed.find(6000), nullptr);
+    EXPECT_EQ(changed.materialized().front(), 7u);
+    EXPECT_EQ(changed.back(), 24000u);
+    size_t visited = 0;
+    changed.changesSince(2, [&](uint64_t, const uint64_t*, uint64_t) { ++visited; });
+    EXPECT_EQ(visited, 0u);
+    changed.from(11999, [&](uint64_t, const uint64_t*, uint64_t) { ++visited; });
+    EXPECT_EQ(visited, 2u);
+    changed.upsert(6000, 9, 3);
+    EXPECT_EQ(changed.size(), 12001u);
+    EXPECT_EQ(*changed.find(6000), 9u);
+    EXPECT_EQ(original.materialized().at(6000), 12000u);
+}
+
+TEST(SlamPublication, SamplePoseMetadataAndEvictionHaveIndependentRevisions) {
+    lfs::slam::Snapshot state;
+    lfs::slam::CameraSample sample;
+    sample.pair_index = 20;
+    sample.image_path = "sample.jpg";
+    sample.image_rgb = lfs::core::Tensor::empty({4, 4, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    lfs::slam::patchKeyframeSamples(state, {sample});
+    const auto retained = state.keyframe_samples;
+    const auto pose_revision = state.pose_revision;
+    sample.nearest_slam_pair_index = 18;
+    lfs::slam::patchKeyframeSamples(state, {sample});
+    EXPECT_EQ(state.pose_revision, pose_revision);
+    EXPECT_EQ(state.keyframe_samples->revision, 2u);
+    sample.image_rgb = {};
+    lfs::slam::patchKeyframeSamples(state, {sample});
+    EXPECT_EQ(state.keyframe_samples->revision, 2u);
+    EXPECT_FALSE(state.keyframe_samples->samples.find(40)->image_rgb.is_valid());
+    EXPECT_TRUE(retained->samples.find(40)->image_rgb.is_valid());
+    sample.center.x = 1;
+    lfs::slam::patchKeyframeSamples(state, {sample});
+    EXPECT_EQ(state.pose_revision, pose_revision + 1);
+    EXPECT_EQ(retained->samples.find(40)->center.x, 0);
+}
+
+TEST(SlamPublication, GraphPatchesPreserveUnchangedRowsAndRecordRemovals) {
+    lfs::slam::Snapshot state;
+    lfs::slam::CovisibilityKeyframe first{10, 1.0, 2, {{20, 4}}};
+    lfs::slam::CovisibilityKeyframe second{20, 2.0, 3, {{10, 4}}};
+    lfs::slam::patchCovisibility(state, {first, second}, {});
+    const auto retained = state.covisibility;
+    lfs::slam::patchCovisibility(state, {first}, {});
+    EXPECT_EQ(state.covisibility_revision, 1u);
+    first.neighbours.clear();
+    lfs::slam::patchCovisibility(state, {first}, {20});
+    EXPECT_EQ(state.covisibility_revision, 2u);
+    EXPECT_EQ(state.covisibility->size(), 1u);
+    EXPECT_EQ(retained->size(), 2u);
+    EXPECT_EQ(retained->find(10)->neighbours.size(), 1u);
+    std::vector<uint64_t> removed;
+    state.covisibility->changesSince(1, [&](uint64_t pair, const auto* row, uint64_t) {
+        if (!row)
+            removed.push_back(pair);
+    });
+    EXPECT_EQ(removed, (std::vector<uint64_t>{20}));
+}
+
+TEST(SlamPublication, EdgeChangesShareUnchangedNeighboursAndKeepOldSnapshots) {
+    using namespace lfs::slam;
+    Snapshot state;
+    CovisibilityEdgeChanges initial{10, 1.0, 2};
+    for (uint64_t pair = 20; pair < 1020; ++pair)
+        initial.neighbours.push_back({pair, unsigned(pair)});
+    patchCovisibilityEdges(state, {initial}, {});
+    const auto retained = state.covisibility;
+    const auto* unchanged = retained->find(10)->neighbours.find(900);
+    patchCovisibilityEdges(state, {{10, 1.0, 2, {{20, 8}, {21, 0}, {2000, 5}}}}, {});
+    const auto* updated = state.covisibility->find(10);
+    ASSERT_NE(updated, nullptr);
+    EXPECT_EQ(updated->neighbours.find(900), unchanged);
+    EXPECT_EQ(updated->neighbours.size(), 1000u);
+    EXPECT_EQ(updated->neighbours.find(21), nullptr);
+    EXPECT_EQ(retained->find(10)->neighbours.find(21)->shared_landmarks, 21u);
+    EXPECT_EQ(retained->find(10)->neighbours.find(2000), nullptr);
+    EXPECT_EQ(updated->materialized().neighbours.front().pair_index, 1019u);
+    const auto revision = state.covisibility_revision;
+    patchCovisibilityEdges(state, {{10, 1.0, 2, {{20, 8}, {21, 0}}}}, {});
+    EXPECT_EQ(state.covisibility_revision, revision);
+    patchCovisibilityEdges(state, {{10, 1.0, 2, {{20, 4}}, true}}, {});
+    EXPECT_EQ(state.covisibility->find(10)->neighbours.size(), 1u);
+    EXPECT_EQ(retained->find(10)->neighbours.size(), 1000u);
+}
+
+TEST(SlamPublication, PointBatchHandlesRemovalReinsertionAndRetainedTensors) {
+    using namespace lfs::slam;
+    rig::SparsePointBuffer buffer;
+    std::vector<rig::MapPoint> points;
+    for (uint64_t id = 0; id < 12000; ++id)
+        points.push_back({id, Eigen::Vector3d(double(id), 2, 3), {0.1f, 0.2f, 0.3f}});
+    lfs::core::Tensor xyz, rgb;
+    ASSERT_TRUE(buffer.apply(points, {}, true));
+    buffer.publish(xyz, rgb);
+    const auto retained_xyz = xyz;
+    const auto retained_rgb = rgb;
+    std::vector<rig::MapPoint> changes{{6000, Eigen::Vector3d(-1, -2, -3), {0.9f, 0.8f, 0.7f}},
+                                       {12000, Eigen::Vector3d(4, 5, 6), {0.4f, 0.5f, 0.6f}}};
+    ASSERT_TRUE(buffer.apply(changes, {0, 6000, 11999, 99999}, false));
+    buffer.publish(xyz, rgb);
+    ASSERT_EQ(buffer.points().size(), 11999u);
+    ASSERT_EQ(xyz.shape()[0], buffer.points().size());
+    std::unordered_map<uint64_t, size_t> slots;
+    for (size_t i = 0; i < buffer.points().size(); ++i) {
+        const auto& point = buffer.points()[i];
+        EXPECT_TRUE(slots.emplace(point.id, i).second);
+        for (int axis = 0; axis < 3; ++axis) {
+            EXPECT_FLOAT_EQ(xyz.ptr<float>()[3 * i + axis], float(point.position[axis]));
+            EXPECT_FLOAT_EQ(rgb.ptr<float>()[3 * i + axis], point.color[axis]);
+        }
+    }
+    EXPECT_FALSE(slots.contains(0));
+    EXPECT_FALSE(slots.contains(11999));
+    EXPECT_FLOAT_EQ(xyz.ptr<float>()[3 * slots.at(6000)], -1);
+    EXPECT_FLOAT_EQ(retained_xyz.ptr<float>()[3 * 6000], 6000);
+    EXPECT_FLOAT_EQ(retained_rgb.ptr<float>()[3 * 6000], 0.1f);
+    EXPECT_FALSE(buffer.apply({}, {}, false));
+    EXPECT_TRUE(buffer.apply({}, {}, true));
+    buffer.publish(xyz, rgb);
+    EXPECT_FALSE(xyz.is_valid());
+    EXPECT_FALSE(rgb.is_valid());
+    EXPECT_EQ(retained_xyz.shape()[0], 12000u);
+}
+
+namespace {
+    bool cuda_ready() {
+        int device = 0;
+        return cudaGetDevice(&device) == cudaSuccess && cudaFree(nullptr) == cudaSuccess;
+    }
+
+    std::filesystem::path envPath(const char* name) {
+        const char* value = std::getenv(name);
+        return value ? std::filesystem::path(value) : std::filesystem::path{};
+    }
+    const std::filesystem::path k_video = envPath("LFS_SLAM_TEST_VIDEO");
+
+    std::shared_ptr<const lfs::slam::Snapshot> wait_for_frames(lfs::slam::Session& session, size_t frames, int polls) {
+        std::shared_ptr<const lfs::slam::Snapshot> snap;
+        for (int i = 0; i < polls; ++i) {
+            snap = session.snapshot();
+            if (!snap->error.empty() || snap->frames >= frames || (!snap->running && snap->frames > 0))
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (!snap)
+            snap = session.snapshot();
+        return snap;
+    }
+} // namespace
+
+TEST(KeyframeSamples, CameraToWorldMatchesCameraSampleMathAndPublisher) {
+    // CameraSample construction: rig_session.cpp cameraSample (pose.rotation is world-to-rig).
+    const Eigen::Matrix3d world_to_rig = Eigen::AngleAxisd(0.35, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const Eigen::Vector3d rig_center(0.40, -0.15, 1.25);
+    const Eigen::Matrix3d R_sr = Eigen::AngleAxisd(0.12, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    const Eigen::Vector3d t_sr(0.055, 0.002, -0.010);
+    const Eigen::Matrix3d camera_to_world = world_to_rig.transpose() * R_sr.transpose();
+    const Eigen::Vector3d center = rig_center - camera_to_world * t_sr;
+
+    lfs::slam::CameraSample sample;
+    for (int row = 0; row < 3; ++row) {
+        sample.center[row] = center[row];
+        for (int col = 0; col < 3; ++col)
+            sample.rotation[col][row] = camera_to_world(row, col);
+    }
+
+    const auto c2w = lfs::slam::cameraToWorldRowMajor(sample);
+    for (int row = 0; row < 3; ++row) {
+        EXPECT_DOUBLE_EQ(c2w[row * 4 + 3], center[row]);
+        for (int col = 0; col < 3; ++col)
+            EXPECT_DOUBLE_EQ(c2w[row * 4 + col], camera_to_world(row, col));
+    }
+    EXPECT_DOUBLE_EQ(c2w[15], 1.0);
+    EXPECT_DOUBLE_EQ(c2w[12], 0.0);
+    EXPECT_DOUBLE_EQ(c2w[13], 0.0);
+    EXPECT_DOUBLE_EQ(c2w[14], 0.0);
+
+    // ScenePublisher node.world_transform: py_slam_scene.cpp glm::mat4 write.
+    glm::mat4 world(1.f);
+    for (int j = 0; j < 3; ++j) {
+        world[3][j] = static_cast<float>(sample.center[j]);
+        for (int i = 0; i < 3; ++i)
+            world[i][j] = static_cast<float>(sample.rotation[i][j]);
+    }
+    for (int row = 0; row < 4; ++row)
+        for (int col = 0; col < 4; ++col)
+            EXPECT_NEAR(c2w[row * 4 + col], double(world[col][row]), 1e-6);
+}
+
+TEST(SlamLiveExport, CovisibilityAndKeyframeSamplesOnTrackingFixture) {
+    if (!cuda_ready())
+        GTEST_SKIP() << "CUDA is required for GPU SIFT";
+    if (!std::filesystem::is_regular_file(k_video))
+        GTEST_SKIP() << "Recording fixture is missing (set LFS_SLAM_TEST_VIDEO)";
+
+    const auto image_dir = std::filesystem::temp_directory_path() / "lfs_live_export_images";
+    std::filesystem::remove_all(image_dir);
+    lfs::slam::Options options;
+    options.video = k_video;
+    options.processing_width = 1920;
+    options.target_fps = 30;
+    options.realtime = false;
+    options.decoder = "nvdec";
+    options.color_matrix = "legacy";
+    options.no_dense = true;
+    options.save_camera_images = true;
+    options.camera_image_directory = image_dir;
+    options.maximum_frames = 500;
+    options.final_sparse_ba_budget_seconds = 0;
+
+    lfs::slam::Session session;
+    session.start(options);
+    auto mid = wait_for_frames(session, 200, 4000);
+    const auto mid_samples = session.keyframeSamples();
+    const auto mid_revision = session.poseRevision();
+    const auto mid_sample_changes = session.keyframeSampleChanges(0);
+    const auto mid_graph_changes = session.covisibilityChanges(0);
+    // Wait through EOF and the worker drain, rather than stopping at frame 500.
+    auto final_snap = wait_for_frames(session, 501, 4000);
+    session.stop();
+    final_snap = session.snapshot();
+    ASSERT_TRUE(final_snap->error.empty()) << final_snap->error;
+    ASSERT_EQ(final_snap->frames, 500u);
+    ASSERT_FALSE(final_snap->running);
+
+    const auto samples = session.keyframeSamples();
+    EXPECT_GT(samples.size(), mid_samples.size());
+    EXPECT_GT(session.poseRevision(), mid_revision);
+    ASSERT_FALSE(samples.empty());
+    EXPECT_EQ(final_snap->jpeg_failures, 0u);
+    EXPECT_EQ(final_snap->camera_images_written, samples.size());
+    EXPECT_EQ(final_snap->jpeg_encodes, samples.size());
+    const auto inclusive = session.keyframeSamples(samples.front().pair_index);
+    EXPECT_EQ(inclusive.size(), samples.size());
+    const auto later = session.keyframeSamples(samples.front().pair_index + 1);
+    EXPECT_LT(later.size(), samples.size());
+    for (const auto& sample : later)
+        EXPECT_GT(sample.pair_index, samples.front().pair_index);
+
+    const auto covis = session.covisibility();
+    ASSERT_FALSE(covis.empty());
+    size_t refined_samples = 0;
+    double maximum_pose_change = 0;
+    nlohmann::json exported_samples = nlohmann::json::array();
+    for (const auto& sample : samples) {
+        EXPECT_EQ(sample.image_width, 1920);
+        EXPECT_EQ(sample.image_height, 1920);
+        const auto c2w = lfs::slam::cameraToWorldRowMajor(sample);
+        glm::mat4 world(1.f);
+        for (int j = 0; j < 3; ++j) {
+            world[3][j] = static_cast<float>(sample.center[j]);
+            for (int i = 0; i < 3; ++i)
+                world[i][j] = static_cast<float>(sample.rotation[i][j]);
+        }
+        for (int row = 0; row < 4; ++row)
+            for (int col = 0; col < 4; ++col)
+                EXPECT_NEAR(c2w[row * 4 + col], double(world[col][row]), 1e-5);
+        EXPECT_TRUE(std::filesystem::is_regular_file(sample.image_path));
+        ASSERT_TRUE(sample.nearest_slam_pair_index.has_value());
+        const auto nearest = std::min_element(covis.begin(), covis.end(), [&](const auto& a, const auto& b) {
+            const auto da = std::abs(a.timestamp - sample.timestamp);
+            const auto db = std::abs(b.timestamp - sample.timestamp);
+            return da != db ? da < db : a.timestamp < b.timestamp;
+        });
+        EXPECT_EQ(*sample.nearest_slam_pair_index, nearest->pair_index);
+        const auto previous = std::find_if(mid_samples.begin(), mid_samples.end(), [&](const auto& old) {
+            return old.pair_index == sample.pair_index && old.lens_index == sample.lens_index;
+        });
+        if (previous != mid_samples.end()) {
+            const auto old_c2w = lfs::slam::cameraToWorldRowMajor(*previous);
+            double change = 0;
+            for (size_t i = 0; i < c2w.size(); ++i)
+                change = std::max(change, std::abs(c2w[i] - old_c2w[i]));
+            refined_samples += change > 1e-10;
+            maximum_pose_change = std::max(maximum_pose_change, change);
+        }
+        exported_samples.push_back({{"pair_index", sample.pair_index}, {"timestamp_s", sample.timestamp}, {"lens", sample.lens_index}, {"width", sample.image_width}, {"height", sample.image_height}, {"c2w", c2w}, {"is_slam_keyframe", sample.is_slam_keyframe}, {"nearest_slam_pair_index", *sample.nearest_slam_pair_index}});
+    }
+    EXPECT_GT(refined_samples, 0u);
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, unsigned>> weights;
+    for (const auto& row : covis) {
+        unsigned previous = UINT32_MAX;
+        for (const auto& neighbour : row.neighbours) {
+            EXPECT_GT(neighbour.shared_landmarks, 0u);
+            EXPECT_LE(neighbour.shared_landmarks, previous);
+            previous = neighbour.shared_landmarks;
+            weights[row.pair_index][neighbour.pair_index] = neighbour.shared_landmarks;
+        }
+    }
+    size_t symmetric = 0, checked = 0;
+    for (const auto& [pair, neighbours] : weights) {
+        for (const auto& [other, count] : neighbours) {
+            ++checked;
+            const auto found = weights.find(other);
+            if (found != weights.end() && found->second.contains(pair) && found->second.at(pair) == count)
+                ++symmetric;
+        }
+    }
+    EXPECT_GT(checked, 0u);
+    EXPECT_EQ(symmetric, checked);
+    std::unordered_map<uint64_t, lfs::slam::CameraSample> sample_replay;
+    for (const auto& sample : mid_sample_changes.samples)
+        sample_replay[sample.pair_index * 2 + sample.lens_index] = sample;
+    const auto changed_samples = session.keyframeSampleChanges(mid_sample_changes.revision);
+    for (const auto& sample : changed_samples.samples)
+        sample_replay[sample.pair_index * 2 + sample.lens_index] = sample;
+    ASSERT_EQ(sample_replay.size(), samples.size());
+    for (const auto& sample : samples) {
+        const auto& replayed = sample_replay.at(sample.pair_index * 2 + sample.lens_index);
+        EXPECT_EQ(lfs::slam::cameraToWorldRowMajor(replayed), lfs::slam::cameraToWorldRowMajor(sample));
+        EXPECT_EQ(replayed.nearest_slam_pair_index, sample.nearest_slam_pair_index);
+        EXPECT_EQ(replayed.sample_revision, sample.sample_revision);
+    }
+    std::unordered_map<uint64_t, lfs::slam::CovisibilityKeyframe> graph_replay;
+    for (const auto& row : mid_graph_changes.keyframes)
+        graph_replay[row.pair_index] = row;
+    const auto changed_graph = session.covisibilityChanges(mid_graph_changes.revision);
+    for (const auto pair : changed_graph.removed_pair_indices)
+        graph_replay.erase(pair);
+    for (const auto& row : changed_graph.keyframes)
+        graph_replay[row.pair_index] = row;
+    ASSERT_EQ(graph_replay.size(), covis.size());
+    for (const auto& row : covis)
+        EXPECT_EQ(graph_replay.at(row.pair_index), row);
+    const auto history = final_snap->trajectorySamples();
+    EXPECT_EQ(history.size(), final_snap->tracked_frames);
+    for (size_t i = 1; i < history.size(); ++i) {
+        EXPECT_LT(history[i - 1].id, history[i].id);
+        EXPECT_EQ(history[i].starts_segment, history[i - 1].id + 1 != history[i].id);
+    }
+    size_t retained_previews = 0;
+    for (const auto& sample : final_snap->displayCameras())
+        retained_previews += sample.image_rgb.is_valid();
+    EXPECT_LE(retained_previews, 16u);
+    const auto timings = session.frameTimings();
+    ASSERT_EQ(timings.size(), 500u);
+    bool saw_map_lock = false, saw_snapshot = false, saw_point_publication = false;
+    for (const auto& timing : timings) {
+        saw_map_lock |= timing.rig_map_lock_wait_ms >= 0;
+        saw_snapshot |= timing.rig_snapshot_ms > 0;
+        EXPECT_TRUE(std::isfinite(timing.rig_point_publication_ms));
+        EXPECT_GE(timing.rig_point_publication_ms, 0);
+        saw_point_publication |= timing.rig_point_publication_ms > 0;
+    }
+    EXPECT_TRUE(saw_map_lock);
+    EXPECT_TRUE(saw_snapshot);
+    EXPECT_TRUE(saw_point_publication);
+    const auto from_zero = session.keyframeSampleChanges(0);
+    EXPECT_EQ(from_zero.samples.size(), samples.size());
+    const auto empty_tail = session.keyframeSampleChanges(from_zero.revision);
+    EXPECT_TRUE(empty_tail.samples.empty());
+    const nlohmann::json proof{{"frames", final_snap->frames}, {"mid_frames", mid->frames}, {"mid_samples", mid_samples.size()}, {"samples", samples.size()}, {"mid_pose_revision", mid_revision}, {"pose_revision", session.poseRevision()}, {"refined_samples", refined_samples}, {"maximum_pose_change", maximum_pose_change}, {"camera_images_written", final_snap->camera_images_written}, {"jpeg_failures", final_snap->jpeg_failures}, {"edges", checked}, {"symmetric_edges", symmetric}, {"keyframe_samples", exported_samples}};
+    if (const char* path = std::getenv("LFS_SLAM_EXPORT_PROOF"))
+        std::ofstream(path) << proof.dump(2) << '\n';
+    std::cout << "LIVE_EXPORT_PROOF " << proof.dump() << '\n';
+    std::filesystem::remove_all(image_dir);
+}
+
+TEST(SlamLiveExport, FailedJpegWritesAreCountedAfterDrain) {
+    if (!cuda_ready() || !std::filesystem::is_regular_file(k_video))
+        GTEST_SKIP() << "Recording and CUDA are required";
+    const auto image_dir = std::filesystem::temp_directory_path() / "lfs_live_export_failures";
+    std::filesystem::remove_all(image_dir);
+    // A directory at each output filename makes every attempted JPEG write fail.
+    for (size_t pair = 0; pair < 80; ++pair)
+        for (unsigned lens = 1; lens <= 2; ++lens)
+            std::filesystem::create_directories(image_dir / std::format("rig_{:012}_lens{}.jpg", pair, lens));
+    lfs::slam::Options options;
+    options.video = k_video;
+    options.processing_width = 1920;
+    options.realtime = false;
+    options.decoder = "nvdec";
+    options.no_dense = true;
+    options.save_camera_images = true;
+    options.camera_image_directory = image_dir;
+    options.maximum_frames = 80;
+    options.final_sparse_ba_budget_seconds = 0;
+    lfs::slam::Session session;
+    session.start(options);
+    wait_for_frames(session, 81, 4000);
+    session.stop();
+    const auto snapshot = session.snapshot();
+    ASSERT_TRUE(snapshot->error.empty()) << snapshot->error;
+    ASSERT_EQ(snapshot->frames, 80u);
+    EXPECT_GT(snapshot->jpeg_failures, 0u);
+    EXPECT_EQ(snapshot->jpeg_failures, snapshot->jpeg_encodes);
+    EXPECT_EQ(snapshot->jpeg_failures, session.keyframeSamples().size());
+    EXPECT_EQ(snapshot->camera_images_written, 0u);
+    std::cout << "JPEG_FAILURE_PROOF attempts=" << snapshot->jpeg_encodes
+              << " failures=" << snapshot->jpeg_failures
+              << " written=" << snapshot->camera_images_written << '\n';
+    std::filesystem::remove_all(image_dir);
+}
+
+TEST(SlamDepthGate, PermissiveAcceptsAccurateLowVarianceViews) {
+    lfs::slam::DepthScaleFit fit{true, 1.5f, 0.f, 0.50f, 80};
+    EXPECT_TRUE(lfs::slam::depthViewGateAccepts("permissive", fit, 16, 0.08f, 0.25f));
+    EXPECT_FALSE(lfs::slam::depthViewGateAccepts("permissive", fit, 16, 0.13f, 0.25f));
+    EXPECT_FALSE(lfs::slam::depthViewGateAccepts("permissive", fit, 16, 0.08f, 0.31f));
+    EXPECT_FALSE(lfs::slam::depthViewGateAccepts("median", fit, 16, 0.08f, 0.25f));
+    EXPECT_FALSE(lfs::slam::depthViewGateAccepts("strict", fit, 16, 0.08f, 0.25f));
+
+    fit.corr = 0.44f;
+    EXPECT_FALSE(lfs::slam::depthViewGateAccepts("permissive", fit, 16, 0.05f, 0.10f));
+    EXPECT_TRUE(lfs::slam::depthViewGateAccepts("permissive", fit, 16, 0.05f, 0.10f, /*scale_only=*/true));
+    EXPECT_FALSE(lfs::slam::depthViewGateAccepts("permissive", fit, 16, 0.13f, 0.25f, /*scale_only=*/true));
+
+    fit.corr = 0.80f;
+    EXPECT_TRUE(lfs::slam::depthViewGateAccepts("permissive", fit, 16, 0.20f, 0.50f));
+    EXPECT_FALSE(lfs::slam::depthViewGateAccepts("permissive", fit, 15, 0.05f, 0.10f));
+    EXPECT_FALSE(lfs::slam::depthViewGateAccepts("strict", fit, 16, 0.10f, 0.35f));
+    EXPECT_TRUE(lfs::slam::depthViewGateAccepts("median", fit, 16, 0.10f, 0.35f));
+    EXPECT_TRUE(lfs::slam::depthViewGateAccepts("strict", fit, 16, 0.10f, 0.25f));
+}
+
+TEST(SlamColmapExport, WritesLeveledBinaryCamerasImagesAndSubsampledPoints) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_slam_colmap_export_test";
+    fs::remove_all(root);
+    const auto src_images = root / "src_images";
+    const auto out_mono = root / "out_mono";
+    const auto out_rig = root / "out_rig";
+    fs::create_directories(src_images);
+
+    auto touch_image = [&](const std::string& name) {
+        const auto path = src_images / name;
+        std::ofstream(path, std::ios::binary) << "fake-jpeg-bytes";
+        return path;
+    };
+
+    const auto img0 = touch_image("frame_000001.jpg");
+    const auto img1 = touch_image("frame_000002.jpg");
+    const auto img_live = touch_image("frame_live.jpg");
+
+    lfs::slam::Snapshot state;
+    state.lens_count = 1;
+    state.image_width = 1920;
+    state.image_height = 1080;
+    state.fx = 1000.0;
+    state.fy = 1002.0;
+    state.cx = 959.5;
+    state.cy = 539.5;
+    state.fisheye = true;
+    state.radial_distortion = {0.01, -0.02, 0.003, -0.001};
+    state.gravity_leveling = true;
+    state.gravity_alignment.available = true;
+    state.gravity_alignment.down_map = glm::normalize(glm::dvec3(0.0, 0.0, 1.0)); // Rotates +Z to +Y
+
+    lfs::slam::CameraSample cam0;
+    cam0.id = 0;
+    cam0.image_path = img0;
+    cam0.image_width = 960;
+    cam0.image_height = 540;
+    cam0.rotation = glm::dmat3(1.0);
+    cam0.center = glm::dvec3(1.0, 2.0, 3.0);
+
+    lfs::slam::CameraSample cam1;
+    cam1.id = 1;
+    cam1.image_path = img1;
+    cam1.image_width = 960;
+    cam1.image_height = 540;
+    cam1.rotation = glm::mat3_cast(glm::angleAxis(0.3, glm::dvec3(0.0, 1.0, 0.0)));
+    cam1.center = glm::dvec3(-0.5, 1.0, 4.0);
+
+    lfs::slam::CameraSample live;
+    live.id = UINT32_MAX;
+    live.image_path = img_live;
+    live.image_width = 960;
+    live.image_height = 540;
+
+    state.cameras = {cam0, cam1, live};
+
+    constexpr size_t kDepthCount = 1500;
+    state.depth_points = lfs::core::Tensor::empty({kDepthCount, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    state.depth_colors = lfs::core::Tensor::empty({kDepthCount, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    for (size_t i = 0; i < kDepthCount; ++i) {
+        state.depth_points.ptr<float>()[3 * i + 0] = float(i) * 0.01f;
+        state.depth_points.ptr<float>()[3 * i + 1] = 1.0f;
+        state.depth_points.ptr<float>()[3 * i + 2] = 2.0f;
+        state.depth_colors.ptr<float>()[3 * i + 0] = 1.0f;
+        state.depth_colors.ptr<float>()[3 * i + 1] = 0.5f;
+        state.depth_colors.ptr<float>()[3 * i + 2] = 0.0f;
+    }
+
+    lfs::slam::exportColmapDataset(state, out_mono, 500);
+    EXPECT_TRUE(fs::is_regular_file(out_mono / "images" / "frame_000001.jpg"));
+    EXPECT_TRUE(fs::is_regular_file(out_mono / "images" / "frame_000002.jpg"));
+    EXPECT_FALSE(fs::exists(out_mono / "images" / "frame_live.jpg"));
+
+    auto read_pod = []<typename T>(std::ifstream& in) {
+        T v{};
+        in.read(reinterpret_cast<char*>(&v), sizeof(T));
+        return v;
+    };
+
+    // Verify cameras.bin: shared OPENCV_FISHEYE (model_id=5) with scaled intrinsics.
+    {
+        std::ifstream in(out_mono / "sparse" / "0" / "cameras.bin", std::ios::binary);
+        ASSERT_TRUE(in.good());
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 1u);
+        EXPECT_EQ(read_pod.operator()<uint32_t>(in), 1u);
+        EXPECT_EQ(read_pod.operator()<int32_t>(in), 5);
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 960u);
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 540u);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 500.0, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 501.0, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 480.0, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 270.0, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 0.01, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), -0.02, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 0.003, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), -0.001, 1e-9);
+        EXPECT_EQ(in.peek(), std::char_traits<char>::eof());
+    }
+
+    // Verify images.bin: 2 images with gravity-leveled w2c poses and 0 points2D.
+    {
+        const glm::dmat3 R_align = state.outputAlignment();
+        std::ifstream in(out_mono / "sparse" / "0" / "images.bin", std::ios::binary);
+        ASSERT_TRUE(in.good());
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 2u);
+        for (size_t idx = 0; idx < 2; ++idx) {
+            const auto& sample = state.cameras[idx];
+            EXPECT_EQ(read_pod.operator()<uint32_t>(in), uint32_t(idx + 1));
+            const double qw = read_pod.operator()<double>(in);
+            const double qx = read_pod.operator()<double>(in);
+            const double qy = read_pod.operator()<double>(in);
+            const double qz = read_pod.operator()<double>(in);
+            const double tx = read_pod.operator()<double>(in);
+            const double ty = read_pod.operator()<double>(in);
+            const double tz = read_pod.operator()<double>(in);
+            EXPECT_EQ(read_pod.operator()<uint32_t>(in), 1u);
+            std::string name;
+            std::getline(in, name, '\0');
+            EXPECT_EQ(name, sample.image_path.filename().string());
+            EXPECT_EQ(read_pod.operator()<uint64_t>(in), 0u);
+            const glm::dmat3 R_w2c = glm::mat3_cast(glm::dquat(qw, qx, qy, qz));
+            const glm::dvec3 recovered_center = -(glm::transpose(R_w2c) * glm::dvec3(tx, ty, tz));
+            const glm::dvec3 expected_center = R_align * sample.center;
+            EXPECT_NEAR(glm::length(recovered_center - expected_center), 0.0, 1e-9);
+        }
+        EXPECT_EQ(in.peek(), std::char_traits<char>::eof());
+    }
+
+    // Verify points3D.bin: stride-subsampled to 500 leveled points with RGB.
+    {
+        std::ifstream in(out_mono / "sparse" / "0" / "points3D.bin", std::ios::binary);
+        ASSERT_TRUE(in.good());
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 500u);
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 1u);
+        const double x = read_pod.operator()<double>(in);
+        const double y = read_pod.operator()<double>(in);
+        const double z = read_pod.operator()<double>(in);
+        const glm::dvec3 expected = state.outputAlignment() * glm::dvec3(0.0, 1.0, 2.0);
+        EXPECT_NEAR(x, expected.x, 1e-5);
+        EXPECT_NEAR(y, expected.y, 1e-5);
+        EXPECT_NEAR(z, expected.z, 1e-5);
+        EXPECT_EQ(read_pod.operator()<uint8_t>(in), 255u);
+        EXPECT_EQ(read_pod.operator()<uint8_t>(in), 128u);
+        EXPECT_EQ(read_pod.operator()<uint8_t>(in), 0u);
+        EXPECT_DOUBLE_EQ(read_pod.operator()<double>(in), 0.0);
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 0u);
+    }
+
+    // Dual-lens rig prefers depth_rectified PINHOLE faces over raw cameras
+    // and exports eroded masks/ PNGs for faces with out-of-FOV pixels.
+    lfs::slam::Snapshot rig_state;
+    rig_state.lens_count = 2;
+    const auto face0 = touch_image("rig_depth_000000000000_lens1_face0.jpg");
+    const auto face1 = touch_image("rig_depth_000000000001_lens1_face0.jpg");
+    auto shared_mask = lfs::core::Tensor::zeros({64, 64}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 64; ++x)
+            shared_mask.ptr<uint8_t>()[y * 64 + x] = 1;
+    for (int i = 0; i < 2; ++i) {
+        lfs::slam::CameraSample face;
+        face.id = uint32_t(i);
+        face.depth_rectified = true;
+        face.image_path = i == 0 ? face0 : face1;
+        face.image_width = 64;
+        face.image_height = 64;
+        face.fx = 214.8;
+        face.fy = 214.8;
+        face.cx = 31.5;
+        face.cy = 31.5;
+        face.center = glm::dvec3(double(i), 0.0, 0.0);
+        face.depth_valid_mask = shared_mask;
+        rig_state.depth_cameras.push_back(face);
+    }
+    lfs::slam::exportColmapDataset(rig_state, out_rig, 100);
+    EXPECT_TRUE(fs::is_regular_file(out_rig / "masks" / "rig_depth_000000000000_lens1_face0.png"));
+    EXPECT_TRUE(fs::is_regular_file(out_rig / "masks" / "rig_depth_000000000001_lens1_face0.png"));
+    {
+        std::ifstream in(out_rig / "sparse" / "0" / "cameras.bin", std::ios::binary);
+        ASSERT_TRUE(in.good());
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 1u);
+        EXPECT_EQ(read_pod.operator()<uint32_t>(in), 1u);
+        EXPECT_EQ(read_pod.operator()<int32_t>(in), 1); // PINHOLE
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 64u);
+        EXPECT_EQ(read_pod.operator()<uint64_t>(in), 64u);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 214.8, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 214.8, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 32.0, 1e-9);
+        EXPECT_NEAR(read_pod.operator()<double>(in), 32.0, 1e-9);
+    }
+
+    // Dual-lens native fisheye export prefers native full-res OPENCV_FISHEYE / THIN_PRISM_FISHEYE
+    // lens cameras over rectified depth faces and preserves native masks without fake cubemap downscaling.
+    {
+        const auto out_native_rig = root / "out_native_rig";
+        lfs::slam::Snapshot native_rig;
+        native_rig.lens_count = 2;
+        native_rig.fisheye = true;
+        const auto raw0 = touch_image("raw_cam0_0001.jpg");
+        const auto raw1 = touch_image("raw_cam1_0001.jpg");
+        const auto mask0_file = touch_image("raw_cam0_0001.png");
+        auto native_mask1 = lfs::core::Tensor::zeros({1920, 1920}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        for (int y = 200; y < 1720; ++y)
+            for (int x = 200; x < 1720; ++x)
+                native_mask1.ptr<uint8_t>()[size_t(y) * 1920 + size_t(x)] = 255;
+
+        lfs::slam::CameraSample lens0;
+        lens0.id = 0;
+        lens0.pair_index = 1;
+        lens0.lens_index = 0;
+        lens0.source_image_path = raw0;
+        lens0.source_mask_path = mask0_file;
+        lens0.colmap_model_id = 5; // OPENCV_FISHEYE
+        lens0.colmap_width = 1920;
+        lens0.colmap_height = 1920;
+        lens0.colmap_params = {560.0, 560.0, 960.5, 960.5, 0.01, -0.02, 0.001, -0.0005};
+        lens0.center = glm::dvec3(0.0, 0.0, 0.0);
+
+        lfs::slam::CameraSample lens1;
+        lens1.id = 1;
+        lens1.pair_index = 1;
+        lens1.lens_index = 1;
+        lens1.source_image_path = raw1;
+        lens1.native_valid_mask = native_mask1;
+        lens1.colmap_model_id = 10; // THIN_PRISM_FISHEYE
+        lens1.colmap_width = 1920;
+        lens1.colmap_height = 1920;
+        lens1.colmap_params = {555.0, 555.0, 958.5, 962.5, 0.02, -0.01, 1e-4, -1e-4, 0.002, -0.001, 1e-5, -1e-5};
+        lens1.center = glm::dvec3(0.0, 0.0, 0.0);
+        lens1.rotation = glm::dmat3(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0);
+
+        native_rig.cameras = {lens0, lens1};
+        // Even if depth_cameras also exist, native fisheye lens cameras take priority.
+        native_rig.depth_cameras = rig_state.depth_cameras;
+
+        lfs::slam::exportColmapDataset(native_rig, out_native_rig, 100);
+        EXPECT_TRUE(fs::is_regular_file(out_native_rig / "images" / "rig_000000000001_lens1.jpg"));
+        EXPECT_TRUE(fs::is_regular_file(out_native_rig / "images" / "rig_000000000001_lens2.jpg"));
+        EXPECT_TRUE(fs::is_regular_file(out_native_rig / "masks" / "rig_000000000001_lens1.png"));
+        EXPECT_TRUE(fs::is_regular_file(out_native_rig / "masks" / "rig_000000000001_lens2.png"));
+        {
+            std::ifstream in(out_native_rig / "sparse" / "0" / "cameras.bin", std::ios::binary);
+            ASSERT_TRUE(in.good());
+            EXPECT_EQ(read_pod.operator()<uint64_t>(in), 2u);
+            // Camera 1: OPENCV_FISHEYE (5) 1920x1920
+            EXPECT_EQ(read_pod.operator()<uint32_t>(in), 1u);
+            EXPECT_EQ(read_pod.operator()<int32_t>(in), 5);
+            EXPECT_EQ(read_pod.operator()<uint64_t>(in), 1920u);
+            EXPECT_EQ(read_pod.operator()<uint64_t>(in), 1920u);
+            EXPECT_NEAR(read_pod.operator()<double>(in), 560.0, 1e-9);
+            for (int i = 0; i < 7; ++i)
+                (void)read_pod.operator()<double>(in);
+            // Camera 2: THIN_PRISM_FISHEYE (10) 1920x1920
+            EXPECT_EQ(read_pod.operator()<uint32_t>(in), 2u);
+            EXPECT_EQ(read_pod.operator()<int32_t>(in), 10);
+            EXPECT_EQ(read_pod.operator()<uint64_t>(in), 1920u);
+            EXPECT_EQ(read_pod.operator()<uint64_t>(in), 1920u);
+            EXPECT_NEAR(read_pod.operator()<double>(in), 555.0, 1e-9);
+            for (int i = 0; i < 11; ++i)
+                (void)read_pod.operator()<double>(in);
+            EXPECT_EQ(in.peek(), std::char_traits<char>::eof());
+        }
+    }
+
+    // Fewer than 2 valid images throws std::runtime_error.
+    lfs::slam::Snapshot single;
+    single.cameras = {cam0};
+    EXPECT_THROW(lfs::slam::exportColmapDataset(single, root / "out_fail"), std::runtime_error);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamRigDepthSchedule, ProvenancePickDoesNotOrphanPeriodicAndFillsWidestHole) {
+    using namespace lfs::slam;
+    std::vector<RigDepthAdmissionCamera> cameras;
+    // One face (depth_view_index=0) sampled every 1 s from t=0..30 s.
+    for (uint32_t i = 0; i <= 30; ++i) {
+        RigDepthAdmissionCamera c;
+        c.id = i * 12;
+        c.timestamp = double(i);
+        c.depth_view_index = 0;
+        c.depth_rectified = true;
+        c.has_anchors = true;
+        c.has_image = true;
+        c.periodic_depth_sample = true;
+        c.gate_supply = true;
+        cameras.push_back(c);
+    }
+    // Simulate a late provenance admission at t=28 s (id = 28*12) without advancing periodic spacing.
+    std::set<uint32_t> admitted;
+    std::map<unsigned, double> rig_last_time;
+    const std::vector<RigDepthAdmissionLink> links = {
+        {28 * 12, 29 * 12, /*sequential=*/true, /*loop=*/false, 1.0f}};
+    const auto prov = rigSelectDepthAdmission(cameras, admitted, links, UINT32_MAX, UINT32_MAX,
+                                              /*gap=*/3.0, -1.0, rig_last_time, /*prefer_provenance=*/true);
+    ASSERT_EQ(prov.kind, RigDepthAdmissionKind::ActualProvenanceEndpoint);
+    EXPECT_FALSE(prov.updates_periodic_spacing);
+    admitted.insert(prov.id);
+
+    // Next temporal pick must NOT be orphaned by t=28; it must pick the widest hole (t=0, hole=28 s).
+    const auto p1 = rigSelectDepthAdmission(cameras, admitted, {}, UINT32_MAX, UINT32_MAX,
+                                            /*gap=*/3.0, -1.0, rig_last_time, /*prefer_provenance=*/false);
+    ASSERT_EQ(p1.kind, RigDepthAdmissionKind::TemporalSpacing);
+    EXPECT_EQ(p1.id, 0u);
+    admitted.insert(p1.id);
+
+    // With t=0 and t=28 admitted, widest remaining hole is the midpoint t=14 (hole=14 s).
+    const auto p2 = rigSelectDepthAdmission(cameras, admitted, {}, UINT32_MAX, UINT32_MAX,
+                                            /*gap=*/3.0, -1.0, rig_last_time, /*prefer_provenance=*/false);
+    ASSERT_EQ(p2.kind, RigDepthAdmissionKind::TemporalSpacing);
+    EXPECT_EQ(p2.id, 14u * 12u);
+
+    // A camera lacking gate_supply and sibling_calibrated must not be admitted.
+    RigDepthAdmissionCamera weak = cameras[5];
+    weak.gate_supply = false;
+    weak.sibling_calibrated = false;
+    EXPECT_FALSE(rigDepthAdmissionEligible(weak, admitted));
+    weak.sibling_calibrated = true;
+    EXPECT_TRUE(rigDepthAdmissionEligible(weak, admitted));
+}
+
+TEST(SlamColmapExport, DefaultAndHardPointCapIsFourMillion) {
+    EXPECT_EQ(lfs::slam::kDefaultColmapExportMaxPoints, 4'000'000u);
+    EXPECT_EQ(lfs::slam::kHardColmapExportMaxPoints, 4'000'000u);
+}
+
+TEST(SlamPreview, PlaybackKeepsTensorFormatsItCannotRotate) {
+    using lfs::core::DataType;
+    using lfs::core::Device;
+    using lfs::core::Tensor;
+    for (const auto& frame : {Tensor::empty({2, 4, 3}, Device::CPU, DataType::Float32),
+                              Tensor::empty({2, 4, 4}, Device::CPU, DataType::UInt8)}) {
+        for (const int rotation : {0, 90, 180, 270}) {
+            const auto preview = lfs::slam::orientPlaybackPreview(frame, rotation);
+            ASSERT_TRUE(preview.is_valid());
+            EXPECT_EQ(preview.shape(), frame.shape());
+            EXPECT_EQ(preview.dtype(), frame.dtype());
+        }
+    }
+}
+
+TEST(SlamPreview, PortraitOverlaysRemainOnTheirSensorPixelsInBothPanes) {
+    using namespace lfs::slam;
+    const auto rgb = lfs::core::Tensor::zeros({270, 480, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    Snapshot state;
+    state.image_width = 480;
+    state.image_height = 270;
+    state.display_rotation = 90;
+    MatchPreviewInput pair;
+    pair.ref_rgb = rgb;
+    pair.ref_width = 480;
+    pair.ref_height = 270;
+    pair.matches.push_back({{40, 100}, {400, 180}});
+    const auto result = renderSideBySideMatchPreview(rgb, {{{320, 120}, true}}, pair, state);
+    ASSERT_EQ(result.shape()[0], 480u);
+    ASSERT_EQ(result.shape()[1], 544u);
+    const auto lit = [&](int x, int y) {
+        const auto* pixel = result.ptr<uint8_t>() + (y * 544 + x) * 3;
+        return std::max({pixel[0], pixel[1], pixel[2]}) > 50;
+    };
+    EXPECT_TRUE(lit(169, 40));
+    EXPECT_TRUE(lit(274 + 89, 400));
+    EXPECT_TRUE(lit(274 + 149, 320));
+    EXPECT_FALSE(lit(40, 100));
+}
+
+TEST(SlamCapturePath, AcceptsQuickTimeAndM4vExtensions) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_slam_capture_path_qt_test";
+    fs::remove_all(root);
+    fs::create_directories(root);
+    const auto qt_file = root / "statua.M4V.qt";
+    const auto qt_upper = root / "CLIP.QT";
+    const auto m4v_file = root / "clip.m4v";
+    const auto m4v_upper = root / "CLIP.M4V";
+    for (const auto& p : {qt_file, qt_upper, m4v_file, m4v_upper}) {
+        std::ofstream(p, std::ios::binary) << "ftypqt  ";
+        EXPECT_TRUE(lfs::core::is_slam_capture_file_extension(lfs::core::path_to_utf8(p.extension())));
+        const auto resolved = lfs::core::resolve_slam_capture_path(p);
+        ASSERT_TRUE(resolved.has_value());
+        EXPECT_EQ(*resolved, p);
+    }
+    EXPECT_TRUE(lfs::io::video::is_supported_video_extension(".qt"));
+    EXPECT_TRUE(lfs::io::video::is_supported_video_extension(".QT"));
+    EXPECT_TRUE(lfs::io::video::is_supported_video_extension(".m4v"));
+    EXPECT_TRUE(lfs::io::video::is_supported_video_extension(".M4V"));
+    fs::remove_all(root);
+}
+
+TEST(MogeOrientation, RectangularQuarterTurnsAndDisplayRotationMatchShiftRecovery) {
+    using namespace lfs::slam;
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(0), 0u);
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(90), 3u);
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(180), 2u);
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(270), 1u);
+    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(-90), 1u);
+
+    constexpr int kW = 96;
+    constexpr int kH = 64;
+    constexpr double kFx = 82.0;
+    constexpr double kFy = 80.0;
+    constexpr double kCx = 49.5;
+    constexpr double kCy = 30.25;
+    constexpr double kTrueShift = 0.75;
+
+    for (const int display_rot : {0, 90, 180, 270}) {
+        const unsigned quarter = mogeQuarterTurnsForDisplayRotation(display_rot);
+        const glm::ivec2 rot_size = mogeRotatedSize(kW, kH, quarter);
+        const DisplayOrientation orient(display_rot);
+        EXPECT_EQ(rot_size, orient.size(kW, kH));
+
+        // Check pixel bijection and vector basis inverse against DisplayOrientation.
+        std::vector<uint8_t> seen(size_t(kW) * size_t(kH), 0);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const size_t rot_idx = mogeRotatedPixel(x, y, kW, kH, quarter);
+                ASSERT_LT(rot_idx, seen.size());
+                seen[rot_idx] = 1;
+                const glm::vec2 dp = orient.point(float(x), float(y), kW, kH);
+                const size_t expected_idx = size_t(std::lround(dp.y)) * size_t(rot_size.x) + size_t(std::lround(dp.x));
+                EXPECT_EQ(rot_idx, expected_idx);
+            }
+        }
+        EXPECT_EQ(std::count(seen.begin(), seen.end(), uint8_t{1}), std::ptrdiff_t(kW * kH));
+
+        // Synthesize an upright MoGe point head shifted by -kTrueShift along Z and recover exact shift.
+        const size_t pixels = size_t(kW) * size_t(kH);
+        std::vector<float> upright_points(pixels * 3, 0.f);
+        std::vector<float> upright_mask(pixels, 1.f);
+        std::vector<uint8_t> support(pixels, 1);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const double true_z = 2.0 + 0.015 * double(x) + 0.02 * double(y);
+                const double X = (double(x) - kCx) / kFx * true_z;
+                const double Y = (double(y) - kCy) / kFy * true_z;
+                float rx = float(X), ry = float(Y);
+                // Rotate sensor vector into upright MoGe basis (inverse of mogeOriginalVectorBasis).
+                for (unsigned q = 0; q < quarter; ++q) {
+                    const float prev = rx;
+                    rx = ry;
+                    ry = -prev;
+                }
+                const size_t rot_idx = mogeRotatedPixel(x, y, kW, kH, quarter);
+                upright_points[3 * rot_idx + 0] = rx;
+                upright_points[3 * rot_idx + 1] = ry;
+                upright_points[3 * rot_idx + 2] = float(true_z - kTrueShift);
+
+                float restored_x = rx, restored_y = ry;
+                mogeOriginalVectorBasis(restored_x, restored_y, quarter);
+                EXPECT_NEAR(restored_x, float(X), 1e-4f);
+                EXPECT_NEAR(restored_y, float(Y), 1e-4f);
+            }
+        }
+        const auto cal = recoverUprightMogeDepthShift(
+            upright_points, upright_mask, support, kW, kH, kFx, kFy, kCx, kCy, quarter);
+        ASSERT_TRUE(cal.valid) << "display_rot=" << display_rot;
+        EXPECT_NEAR(cal.shift, kTrueShift, 1e-4) << "display_rot=" << display_rot;
+        EXPECT_LT(cal.projection_rmse, 1e-4) << "display_rot=" << display_rot;
+    }
+}
+
+TEST(SlamColmapExport, DisplayRotationExportsUprightImagesPosesAndExactReprojection) {
+    namespace fs = std::filesystem;
+    using namespace lfs::slam;
+    const auto root = fs::temp_directory_path() / "lfs_slam_colmap_display_rot_test";
+    fs::remove_all(root);
+    const auto src_dir = root / "src";
+    fs::create_directories(src_dir);
+
+    constexpr int kW = 80;
+    constexpr int kH = 60;
+    constexpr int kMarkerX = 17;
+    constexpr int kMarkerY = 11;
+    auto img_t = lfs::core::Tensor::zeros({size_t(kH), size_t(kW), size_t{3}},
+                                          lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    uint8_t* px = img_t.ptr<uint8_t>();
+    px[(kMarkerY * kW + kMarkerX) * 3 + 0] = 250;
+    px[(kMarkerY * kW + kMarkerX) * 3 + 1] = 20;
+    px[(kMarkerY * kW + kMarkerX) * 3 + 2] = 10;
+    const auto img0_path = src_dir / "frame_000001.png";
+    const auto img1_path = src_dir / "frame_000002.png";
+    lfs::core::save_image_u8(img0_path, img_t);
+    lfs::core::save_image_u8(img1_path, img_t);
+
+    std::vector<uint8_t> mask_buf(size_t(kW) * size_t(kH), 255);
+    mask_buf[kMarkerY * kW + kMarkerX] = 0;
+    const auto mask0_path = src_dir / "mask_000001.png";
+    ASSERT_TRUE(lfs::core::save_png(mask0_path, mask_buf.data(), kW, kH, 1, 8, 1));
+
+    const auto project_opencv = [](const glm::dvec3& p_cam, double fx, double fy, double cx, double cy,
+                                   double k1, double k2, double p1, double p2) {
+        const double x = p_cam.x / p_cam.z;
+        const double y = p_cam.y / p_cam.z;
+        const double r2 = x * x + y * y;
+        const double radial = 1.0 + k1 * r2 + k2 * r2 * r2;
+        const double xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+        const double yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+        return glm::dvec2(fx * xd + cx, fy * yd + cy);
+    };
+
+    const double kFx = 72.0, kFy = 75.0, kCx = 43.2, kCy = 27.6;
+    const double k1 = 0.06, k2 = -0.08, p1 = 0.004, p2 = -0.003;
+
+    // Portrait camera rotated so sensor +X points along world +Y (down), sensor +Y points along world -X (left).
+    glm::dmat3 R_portrait_90(0.0);
+    R_portrait_90[0] = glm::dvec3(0.0, 1.0, 0.0);
+    R_portrait_90[1] = glm::dvec3(-1.0, 0.0, 0.0);
+    R_portrait_90[2] = glm::dvec3(0.0, 0.0, 1.0);
+
+    const glm::dvec3 test_world_pt(0.35, -0.22, 3.4);
+
+    for (const int display_rot : {90, 180, 270}) {
+        const auto out_dir = root / std::format("out_{}", display_rot);
+        Snapshot state;
+        state.image_width = kW;
+        state.image_height = kH;
+        state.fx = kFx;
+        state.fy = kFy;
+        state.cx = kCx;
+        state.cy = kCy;
+        state.radial_distortion = {k1, k2, 0.0, 0.0};
+        state.tangential_distortion = {p1, p2};
+        state.display_rotation = display_rot;
+
+        CameraSample c0;
+        c0.id = 1;
+        c0.image_path = img0_path;
+        c0.source_image_path = img0_path;
+        c0.source_mask_path = mask0_path;
+        c0.image_width = kW;
+        c0.image_height = kH;
+        c0.center = glm::dvec3(0.1, -0.05, 0.2);
+        c0.rotation = (display_rot == 90)
+                          ? R_portrait_90
+                          : glm::mat3_cast(glm::normalize(glm::dquat(0.92, 0.14, -0.25, 0.26)));
+
+        CameraSample c1 = c0;
+        c1.id = 2;
+        c1.image_path = img1_path;
+        c1.source_image_path = img1_path;
+        c1.source_mask_path.clear();
+        c1.center = glm::dvec3(0.5, 0.1, 0.3);
+
+        state.cameras = {c0, c1};
+        exportColmapDataset(state, out_dir, 100);
+
+        const DisplayOrientation orient(display_rot);
+        const glm::ivec2 expected_size = orient.size(kW, kH);
+
+        // 1. Check exported PNG dimensions and exact marker pixel coordinate.
+        auto [out_data, ow, oh, oc] = lfs::core::load_image(out_dir / "images" / "frame_000001.png");
+        ASSERT_NE(out_data, nullptr);
+        EXPECT_EQ(ow, expected_size.x);
+        EXPECT_EQ(oh, expected_size.y);
+        EXPECT_EQ(oc, 3);
+        const glm::vec2 exp_marker = orient.point(float(kMarkerX), float(kMarkerY), kW, kH);
+        const int ex = int(std::lround(exp_marker.x));
+        const int ey = int(std::lround(exp_marker.y));
+        const size_t moff = (size_t(ey) * size_t(ow) + size_t(ex)) * 3;
+        EXPECT_EQ(out_data[moff + 0], 250);
+        EXPECT_EQ(out_data[moff + 1], 20);
+        EXPECT_EQ(out_data[moff + 2], 10);
+        lfs::core::free_image(out_data);
+
+        // 2. Check exported mask rotation matches image rotation.
+        auto [mdata, mw, mh, mc] = lfs::core::load_image(out_dir / "masks" / "frame_000001.png");
+        ASSERT_NE(mdata, nullptr);
+        EXPECT_EQ(mw, expected_size.x);
+        EXPECT_EQ(mh, expected_size.y);
+        EXPECT_EQ(mdata[(size_t(ey) * size_t(mw) + size_t(ex)) * size_t(mc)], 0);
+        lfs::core::free_image(mdata);
+
+        // 3. Parse cameras.bin & images.bin and check exact OPENCV reprojection + upright pose.
+        std::ifstream cams_in(out_dir / "sparse" / "0" / "cameras.bin", std::ios::binary);
+        ASSERT_TRUE(cams_in.is_open());
+        uint64_t num_cams = 0, cam_w = 0, cam_h = 0;
+        uint32_t cam_id = 0;
+        int32_t model_id = 0;
+        double params[8]{};
+        cams_in.read(reinterpret_cast<char*>(&num_cams), sizeof(num_cams));
+        cams_in.read(reinterpret_cast<char*>(&cam_id), sizeof(cam_id));
+        cams_in.read(reinterpret_cast<char*>(&model_id), sizeof(model_id));
+        cams_in.read(reinterpret_cast<char*>(&cam_w), sizeof(cam_w));
+        cams_in.read(reinterpret_cast<char*>(&cam_h), sizeof(cam_h));
+        cams_in.read(reinterpret_cast<char*>(params), sizeof(params));
+        EXPECT_EQ(num_cams, 1u);
+        EXPECT_EQ(model_id, 4); // OPENCV
+        EXPECT_EQ(int(cam_w), expected_size.x);
+        EXPECT_EQ(int(cam_h), expected_size.y);
+
+        std::ifstream imgs_in(out_dir / "sparse" / "0" / "images.bin", std::ios::binary);
+        ASSERT_TRUE(imgs_in.is_open());
+        uint64_t num_imgs = 0;
+        uint32_t img_id = 0, img_cam_id = 0;
+        double qvec[4]{}, tvec[3]{};
+        imgs_in.read(reinterpret_cast<char*>(&num_imgs), sizeof(num_imgs));
+        imgs_in.read(reinterpret_cast<char*>(&img_id), sizeof(img_id));
+        imgs_in.read(reinterpret_cast<char*>(qvec), sizeof(qvec));
+        imgs_in.read(reinterpret_cast<char*>(tvec), sizeof(tvec));
+        imgs_in.read(reinterpret_cast<char*>(&img_cam_id), sizeof(img_cam_id));
+        EXPECT_EQ(num_imgs, 2u);
+
+        const glm::dquat q_w2c(qvec[0], qvec[1], qvec[2], qvec[3]);
+        const glm::dmat3 R_w2c_out = glm::mat3_cast(q_w2c);
+        const glm::dvec3 t_w2c_out(tvec[0], tvec[1], tvec[2]);
+        const glm::dmat3 R_c2w_out = glm::transpose(R_w2c_out);
+
+        if (display_rot == 90) {
+            // Upright camera must have camera +Y pointing along world +Y (down).
+            const glm::dvec3 cam_down_world = R_c2w_out * glm::dvec3(0.0, 1.0, 0.0);
+            EXPECT_NEAR(cam_down_world.x, 0.0, 1e-9);
+            EXPECT_NEAR(cam_down_world.y, 1.0, 1e-9);
+            EXPECT_NEAR(cam_down_world.z, 0.0, 1e-9);
+        }
+
+        // Project test_world_pt in sensor camera (COLMAP corner coordinates) and rotate pixel CW.
+        const glm::dvec3 p_sens = glm::transpose(c0.rotation) * (test_world_pt - c0.center);
+        const glm::dvec2 uv_sens_colmap =
+            project_opencv(p_sens, kFx, kFy, kCx + 0.5, kCy + 0.5, k1, k2, p1, p2);
+        glm::dvec2 uv_expected = uv_sens_colmap;
+        double cur_w = double(kW), cur_h = double(kH);
+        for (int t = 0; t < display_rot / 90; ++t) {
+            uv_expected = glm::dvec2(cur_h - uv_expected.y, uv_expected.x);
+            std::swap(cur_w, cur_h);
+        }
+
+        // Project test_world_pt in exported display COLMAP camera.
+        const glm::dvec3 p_disp = R_w2c_out * test_world_pt + t_w2c_out;
+        const glm::dvec2 uv_exported = project_opencv(
+            p_disp, params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7]);
+        EXPECT_NEAR(uv_exported.x, uv_expected.x, 1e-9) << "display_rot=" << display_rot;
+        EXPECT_NEAR(uv_exported.y, uv_expected.y, 1e-9) << "display_rot=" << display_rot;
+    }
+
+    fs::remove_all(root);
+}
+
+TEST(SlamCapturePath, DiscoversFlatAndSubdirAndWrapperMultiVideoFolders) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_slam_multi_video_discover_test";
+    fs::remove_all(root);
+
+    // 1. Flat folder of 5 videos: natural sort order (1, 2, 3, 4, 10) & resolve returns folder.
+    const auto flat = root / "flat";
+    fs::create_directories(flat);
+    for (const char* name : {"clip_10.mp4", "clip_2.mp4", "clip_1.mp4", "clip_3.mp4", "clip_4.mp4", ".hidden.mp4"})
+        std::ofstream(flat / name, std::ios::binary) << "ftypmp42";
+    const auto flat_found = lfs::core::discover_slam_video_files(flat);
+    ASSERT_EQ(flat_found.size(), 5u);
+    EXPECT_EQ(flat_found[0].filename(), "clip_1.mp4");
+    EXPECT_EQ(flat_found[1].filename(), "clip_2.mp4");
+    EXPECT_EQ(flat_found[2].filename(), "clip_3.mp4");
+    EXPECT_EQ(flat_found[3].filename(), "clip_4.mp4");
+    EXPECT_EQ(flat_found[4].filename(), "clip_10.mp4");
+    const auto flat_resolved = lfs::core::resolve_slam_capture_path(flat);
+    ASSERT_TRUE(flat_resolved.has_value());
+    EXPECT_EQ(*flat_resolved, flat);
+
+    // 2. Immediate camera/clip subdirectories (video_0..4/*.MP4) + ignored auxiliary output dir.
+    const auto sub = root / "cave_videos";
+    for (int i = 0; i < 5; ++i) {
+        const auto d = sub / std::format("video_{}", i);
+        fs::create_directories(d);
+        std::ofstream(d / std::format("DJI_{:04d}.MP4", i + 1), std::ios::binary) << "ftypmp42";
+    }
+    fs::create_directories(sub / "output");
+    std::ofstream(sub / "output" / "preview.mp4", std::ios::binary) << "ftypmp42";
+    const auto sub_found = lfs::core::discover_slam_video_files(sub);
+    ASSERT_EQ(sub_found.size(), 5u);
+    for (int i = 0; i < 5; ++i)
+        EXPECT_EQ(sub_found[i].filename(), std::format("DJI_{:04d}.MP4", i + 1));
+    const auto sub_resolved = lfs::core::resolve_slam_capture_path(sub);
+    ASSERT_TRUE(sub_resolved.has_value());
+    EXPECT_EQ(*sub_resolved, sub);
+
+    // 3. Wrapper folder (wrapper/videos/video_0..4/*.MP4) with sibling images/ and splat_out/flythrough.mp4.
+    const auto wrapper = root / "cave_wrapper";
+    for (int i = 0; i < 5; ++i) {
+        const auto d = wrapper / "videos" / std::format("video_{}", i);
+        fs::create_directories(d);
+        std::ofstream(d / std::format("DJI_{:04d}.MP4", i + 1), std::ios::binary) << "ftypmp42";
+    }
+    fs::create_directories(wrapper / "splat_out");
+    std::ofstream(wrapper / "splat_out" / "flythrough.mp4", std::ios::binary) << "ftypmp42";
+    fs::create_directories(wrapper / "images");
+    std::ofstream(wrapper / "images" / "0001.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(wrapper / "images" / "0002.jpg", std::ios::binary) << "\xFF\xD8";
+    const auto wrap_found = lfs::core::discover_slam_video_files(wrapper);
+    ASSERT_EQ(wrap_found.size(), 5u);
+    const auto wrap_resolved = lfs::core::resolve_slam_capture_path(wrapper);
+    ASSERT_TRUE(wrap_resolved.has_value());
+    EXPECT_EQ(*wrap_resolved, wrapper);
+
+    // 4. Rig .insv files take priority over .mp4 proxy files in the same folder.
+    const auto rig = root / "rig_mixed";
+    fs::create_directories(rig);
+    std::ofstream(rig / "VID_2.insv", std::ios::binary) << "ftypmp42";
+    std::ofstream(rig / "VID_1.insv", std::ios::binary) << "ftypmp42";
+    std::ofstream(rig / "proxy_1.mp4", std::ios::binary) << "ftypmp42";
+    const auto rig_found = lfs::core::discover_slam_video_files(rig);
+    ASSERT_EQ(rig_found.size(), 2u);
+    EXPECT_EQ(rig_found[0].filename(), "VID_1.insv");
+    EXPECT_EQ(rig_found[1].filename(), "VID_2.insv");
+
+    // 5. Training datasets (COLMAP / transforms) and MCAP folders are never claimed.
+    const auto colmap = root / "colmap_with_videos";
+    fs::create_directories(colmap / "sparse" / "0");
+    std::ofstream(colmap / "sparse" / "0" / "cameras.bin", std::ios::binary) << "x";
+    std::ofstream(colmap / "a.mp4", std::ios::binary) << "x";
+    std::ofstream(colmap / "b.mp4", std::ios::binary) << "x";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(colmap).empty());
+    EXPECT_FALSE(lfs::core::resolve_slam_capture_path(colmap).has_value());
+
+    const auto mcap = root / "mcap_with_videos";
+    fs::create_directories(mcap / "data");
+    std::ofstream(mcap / "data" / "scan.mcap", std::ios::binary) << "x";
+    std::ofstream(mcap / "a.mp4", std::ios::binary) << "x";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(mcap).empty());
+
+    // 6. Dual image-sequence directory with a stray video in a subfolder is NOT hijacked as a video capture.
+    const auto img_seq = root / "dual_img_seq";
+    fs::create_directories(img_seq / "left");
+    fs::create_directories(img_seq / "right");
+    fs::create_directories(img_seq / "misc");
+    std::ofstream(img_seq / "left" / "0001.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "left" / "0002.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "right" / "0001.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "right" / "0002.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "misc" / "preview.mp4", std::ios::binary) << "ftypmp42";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(img_seq).empty());
+    const auto seq_resolved = lfs::core::resolve_slam_capture_path(img_seq);
+    ASSERT_TRUE(seq_resolved.has_value());
+    EXPECT_EQ(*seq_resolved, img_seq);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, MultiVideoPerSampleSourcesAndDistinctCameras) {
+    namespace fs = std::filesystem;
+    using namespace lfs::slam;
+    const auto root = fs::temp_directory_path() / "lfs_slam_colmap_multi_video_test";
+    fs::remove_all(root);
+    const auto src_dir = root / "src";
+    const auto out_dir = root / "out";
+    fs::create_directories(src_dir);
+
+    auto img0 = lfs::core::Tensor::zeros({60, 80, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    img0.ptr<uint8_t>()[0] = 200;
+    auto img1 = lfs::core::Tensor::zeros({60, 100, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    img1.ptr<uint8_t>()[1] = 220;
+    fs::create_directories(src_dir / "c0");
+    fs::create_directories(src_dir / "c1");
+    // Deliberately use identical basenames across clips to verify clipXX_ disambiguation.
+    const auto img0_path = src_dir / "c0" / "frame_000001.png";
+    const auto img1_path = src_dir / "c1" / "frame_000001.png";
+    lfs::core::save_image_u8(img0_path, img0);
+    lfs::core::save_image_u8(img1_path, img1);
+
+    Snapshot state;
+    state.video_count = 2;
+    state.source_video_paths = {src_dir / "clip0.mp4", src_dir / "clip1.mp4"};
+    state.image_width = 80;
+    state.image_height = 60;
+    state.fx = 70.0;
+    state.fy = 70.0;
+    state.cx = 40.0;
+    state.cy = 30.0;
+    state.display_rotation = 0;
+
+    CameraSample c0;
+    c0.id = 1;
+    c0.source_video_index = 0;
+    c0.source_video_path = src_dir / "clip0.mp4";
+    c0.source_display_rotation = 0;
+    c0.image_width = 80;
+    c0.image_height = 60;
+    c0.image_path = img0_path;
+    c0.source_image_path = img0_path;
+    c0.colmap_width = 80;
+    c0.colmap_height = 60;
+    c0.colmap_model_id = 4; // OPENCV
+    c0.colmap_params = {70.0, 72.0, 41.0, 29.0, 0.02, -0.01, 0.001, -0.002};
+    c0.center = glm::dvec3(0.0, 0.0, 0.0);
+    c0.rotation = glm::dmat3(1.0);
+
+    CameraSample c1;
+    c1.id = 2;
+    c1.source_video_index = 1;
+    c1.source_video_path = src_dir / "clip1.mp4";
+    c1.source_display_rotation = 90; // 100x60 sensor rotated 90 CW -> 60x100 upright!
+    c1.image_width = 100;
+    c1.image_height = 60;
+    c1.image_path = img1_path;
+    c1.source_image_path = img1_path;
+    c1.colmap_width = 100;
+    c1.colmap_height = 60;
+    c1.colmap_model_id = 5; // OPENCV_FISHEYE
+    c1.colmap_params = {58.0, 60.0, 51.0, 28.0, -0.04, 0.015, -0.002, 0.0005};
+    c1.center = glm::dvec3(0.6, -0.1, 0.2);
+    c1.rotation = glm::mat3_cast(glm::normalize(glm::dquat(0.95, 0.08, -0.18, 0.22)));
+
+    // Clip 2: single-focal SIMPLE_RADIAL (model_id=2, [f, cx, cy, k]) rotated 90 CW must preserve f and k!
+    CameraSample c2 = c1;
+    c2.id = 3;
+    c2.source_video_index = 2;
+    c2.source_video_path = src_dir / "clip2.mp4";
+    c2.colmap_model_id = 2; // SIMPLE_RADIAL: [f, cx, cy, k]
+    c2.colmap_params = {64.0, 51.0, 28.0, -0.025};
+    c2.center = glm::dvec3(1.1, 0.05, -0.15);
+
+    state.video_count = 3;
+    state.source_video_paths = {src_dir / "clip0.mp4", src_dir / "clip1.mp4", src_dir / "clip2.mp4"};
+    state.cameras = {c0, c1, c2};
+    exportColmapDataset(state, out_dir, 100);
+
+    ASSERT_TRUE(fs::is_regular_file(out_dir / "images" / "clip00_frame_000001.png"));
+    ASSERT_TRUE(fs::is_regular_file(out_dir / "images" / "clip01_frame_000001.png"));
+    ASSERT_TRUE(fs::is_regular_file(out_dir / "images" / "clip02_frame_000001.png"));
+
+    auto [d0, w0, h0, ch0] = lfs::core::load_image(out_dir / "images" / "clip00_frame_000001.png");
+    ASSERT_NE(d0, nullptr);
+    EXPECT_EQ(w0, 80);
+    EXPECT_EQ(h0, 60);
+    lfs::core::free_image(d0);
+
+    auto [d1, w1, h1, ch1] = lfs::core::load_image(out_dir / "images" / "clip01_frame_000001.png");
+    ASSERT_NE(d1, nullptr);
+    EXPECT_EQ(w1, 60); // rotated 90 CW from 100x60
+    EXPECT_EQ(h1, 100);
+    lfs::core::free_image(d1);
+
+    auto read_pod = []<typename T>(std::istream& in) {
+        T v{};
+        in.read(reinterpret_cast<char*>(&v), sizeof(T));
+        return v;
+    };
+
+    std::ifstream cams_in(out_dir / "sparse" / "0" / "cameras.bin", std::ios::binary);
+    ASSERT_TRUE(cams_in.is_open());
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 3u);
+    // Camera 1: OPENCV 80x60
+    EXPECT_EQ(read_pod.operator()<uint32_t>(cams_in), 1u);
+    EXPECT_EQ(read_pod.operator()<int32_t>(cams_in), 4);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 80u);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 60u);
+    double p0[8]{};
+    cams_in.read(reinterpret_cast<char*>(p0), sizeof(p0));
+    EXPECT_NEAR(p0[0], 70.0, 1e-9);
+    // Camera 2: OPENCV_FISHEYE 60x100 (rotated 90 CW -> fx/fy swapped, cx'=H-cy, cy'=cx)
+    EXPECT_EQ(read_pod.operator()<uint32_t>(cams_in), 2u);
+    EXPECT_EQ(read_pod.operator()<int32_t>(cams_in), 5);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 60u);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 100u);
+    double p1[8]{};
+    cams_in.read(reinterpret_cast<char*>(p1), sizeof(p1));
+    EXPECT_NEAR(p1[0], 60.0, 1e-9);
+    EXPECT_NEAR(p1[1], 58.0, 1e-9);
+    EXPECT_NEAR(p1[2], 60.0 - 28.0, 1e-9);
+    EXPECT_NEAR(p1[3], 51.0, 1e-9);
+    // Camera 3: SIMPLE_RADIAL 60x100 (rotated 90 CW -> f untouched, cx'=H-cy, cy'=cx, k untouched)
+    EXPECT_EQ(read_pod.operator()<uint32_t>(cams_in), 3u);
+    EXPECT_EQ(read_pod.operator()<int32_t>(cams_in), 2);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 60u);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 100u);
+    double p2[4]{};
+    cams_in.read(reinterpret_cast<char*>(p2), sizeof(p2));
+    EXPECT_NEAR(p2[0], 64.0, 1e-9);
+    EXPECT_NEAR(p2[1], 60.0 - 28.0, 1e-9);
+    EXPECT_NEAR(p2[2], 51.0, 1e-9);
+    EXPECT_NEAR(p2[3], -0.025, 1e-9);
+    EXPECT_EQ(cams_in.peek(), std::char_traits<char>::eof());
+
+    std::ifstream imgs_in(out_dir / "sparse" / "0" / "images.bin", std::ios::binary);
+    ASSERT_TRUE(imgs_in.is_open());
+    EXPECT_EQ(read_pod.operator()<uint64_t>(imgs_in), 3u);
+    std::vector<std::pair<uint32_t, std::string>> exported_images;
+    for (int i = 0; i < 3; ++i) {
+        (void)read_pod.operator()<uint32_t>(imgs_in); // image_id
+        double q[4]{}, t[3]{};
+        imgs_in.read(reinterpret_cast<char*>(q), sizeof(q));
+        imgs_in.read(reinterpret_cast<char*>(t), sizeof(t));
+        const uint32_t cam_id = read_pod.operator()<uint32_t>(imgs_in);
+        std::string name;
+        char ch = 0;
+        while (imgs_in.get(ch) && ch != '\0')
+            name.push_back(ch);
+        const uint64_t n2d = read_pod.operator()<uint64_t>(imgs_in);
+        imgs_in.seekg(static_cast<std::streamoff>(n2d * (2 * sizeof(double) + sizeof(uint64_t))), std::ios::cur);
+        exported_images.emplace_back(cam_id, name);
+    }
+    EXPECT_EQ(exported_images[0], std::make_pair(1u, std::string("clip00_frame_000001.png")));
+    EXPECT_EQ(exported_images[1], std::make_pair(2u, std::string("clip01_frame_000001.png")));
+    EXPECT_EQ(exported_images[2], std::make_pair(3u, std::string("clip02_frame_000001.png")));
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, SparseBackgroundSupplementFiltersSkyInteriorAndEmitsRotatedNormals) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_sparse_bg_supplement";
+    fs::remove_all(root);
+    fs::create_directories(root / "src");
+    const auto img0 = root / "src" / "f0.png";
+    const auto img1 = root / "src" / "f1.png";
+    {
+        auto rgb = lfs::core::Tensor::full({32, 32, 3}, 100.f, lfs::core::Device::CPU, lfs::core::DataType::Float32)
+                       .to(lfs::core::DataType::UInt8);
+        lfs::core::save_image(img0, rgb);
+        lfs::core::save_image(img1, rgb);
+    }
+
+    lfs::slam::Snapshot state;
+    state.image_width = 32;
+    state.image_height = 32;
+    state.fx = 25.0;
+    state.fy = 25.0;
+    state.cx = 16.0;
+    state.cy = 16.0;
+    state.gravity_leveling = true;
+    state.gravity_alignment.available = true;
+    // 90 deg rotation around Z so normal rotation by R_align is non-trivial.
+    state.gravity_alignment.rotation = glm::dmat3(0.0, 1.0, 0.0,
+                                                  -1.0, 0.0, 0.0,
+                                                  0.0, 0.0, 1.0);
+    // Cameras span 2.0 along X in world space -> cam_span = 2.0, min_interior_dist = 1.1.
+    for (int i = 0; i < 2; ++i) {
+        lfs::slam::CameraSample c;
+        c.id = uint32_t(i + 1);
+        c.image_path = i == 0 ? img0 : img1;
+        c.image_width = 32;
+        c.image_height = 32;
+        c.center = glm::dvec3(i == 0 ? -1.0 : 1.0, 0.0, 0.0);
+        state.cameras.push_back(c);
+    }
+
+    // Dense foreground cluster near (0, 0, 2.0) (>= 1000 points so COLMAP export selects dense depth cloud).
+    constexpr size_t kDense = 1024;
+    std::vector<float> d_pts, d_nrm, d_col;
+    d_pts.reserve(kDense * 3);
+    d_nrm.reserve(kDense * 3);
+    d_col.reserve(kDense * 3);
+    for (size_t i = 0; i < kDense; ++i) {
+        d_pts.insert(d_pts.end(), {float(i % 32) * 0.01f, float(i / 32) * 0.01f, 2.0f});
+        d_nrm.insert(d_nrm.end(), {0.0f, 0.0f, -1.0f});
+        d_col.insert(d_col.end(), {0.3f, 0.5f, 0.2f});
+    }
+    state.depth_points = lfs::core::Tensor::from_vector(d_pts, {kDense, 3}, lfs::core::Device::CPU);
+    state.depth_normals = lfs::core::Tensor::from_vector(d_nrm, {kDense, 3}, lfs::core::Device::CPU);
+    state.depth_colors = lfs::core::Tensor::from_vector(d_col, {kDense, 3}, lfs::core::Device::CPU);
+
+    // Sparse landmarks (positions in raw world space before R_align):
+    // Remember R_align maps (x, y, z) -> (-y, x, z) (col-major glm::dmat3), so in output coords:
+    //   out_y = raw_x. Therefore negative out_y (high elevation up) corresponds to negative raw_x!
+    std::vector<float> s_pts, s_nrm, s_col, s_par;
+    std::vector<int32_t> s_trk;
+    auto push_sparse = [&](float x, float y, float z, float nx, float ny, float nz,
+                           float r, float g, float b, int32_t trk, float par) {
+        s_pts.insert(s_pts.end(), {x, y, z});
+        s_nrm.insert(s_nrm.end(), {nx, ny, nz});
+        s_col.insert(s_col.end(), {r, g, b});
+        s_trk.push_back(trk);
+        s_par.push_back(par);
+    };
+    // 1) Good clustered far background tree (4 points in one cluster cell, track >= 4, parallax >= 1.5, green):
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, 0.0f, 4.0f + float(i) * 0.02f, 1.0f, 0.0f, 0.0f, 0.20f, 0.45f, 0.15f, 6, 4.0f);
+    // 2) Low-track cluster (track = 2 < 4) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, 2.5f, 4.0f + float(i) * 0.02f, 0.0f, 0.0f, -1.0f, 0.25f, 0.45f, 0.20f, 2, 4.0f);
+    // 3) Low-parallax cluster (parallax = 0.5 < 1.5) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, -2.5f, 4.0f + float(i) * 0.02f, 0.0f, 0.0f, -1.0f, 0.25f, 0.45f, 0.20f, 8, 0.5f);
+    // 4) Interior cluster inside 0.55 * cam_span (dist = 0.3 < 1.1) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, 0.0f, 0.3f + float(i) * 0.01f, 0.0f, 0.0f, -1.0f, 0.35f, 0.35f, 0.35f, 8, 5.0f);
+    // 5) High-elevation bright overcast sky cluster (out_y = raw_x = -3.0 -> sin_elev = 0.75 > 0.22) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(-3.0f, 0.0f, 2.5f + float(i) * 0.02f, 0.0f, 0.0f, -1.0f, 0.90f, 0.92f, 0.94f, 12, 6.0f);
+
+    const size_t sn = s_trk.size();
+    state.points = lfs::core::Tensor::from_vector(s_pts, {sn, 3}, lfs::core::Device::CPU);
+    state.point_normals = lfs::core::Tensor::from_vector(s_nrm, {sn, 3}, lfs::core::Device::CPU);
+    state.colors = lfs::core::Tensor::from_vector(s_col, {sn, 3}, lfs::core::Device::CPU);
+    state.point_track_lengths = lfs::core::Tensor::from_vector(s_trk, {sn}, lfs::core::Device::CPU);
+    state.point_parallax_deg = lfs::core::Tensor::from_vector(s_par, {sn}, lfs::core::Device::CPU);
+
+    const auto out_dir = root / "out";
+    lfs::slam::exportColmapDataset(state, out_dir, 10000);
+
+    // Read exported PLY and verify ONLY the kDense dense points + 4 good far green points were exported,
+    // and that every point has a valid non-zero unit normal rotated by R_align.
+    std::ifstream ply(out_dir / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    ASSERT_TRUE(ply.is_open());
+    std::string line;
+    size_t vertex_count = 0;
+    size_t stride = 0;
+    std::map<std::string, size_t> prop_offset;
+    while (std::getline(ply, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.rfind("element vertex ", 0) == 0) {
+            vertex_count = std::stoull(line.substr(15));
+        } else if (line.rfind("property ", 0) == 0) {
+            std::istringstream iss(line);
+            std::string kw, type, name;
+            iss >> kw >> type >> name;
+            prop_offset[name] = stride;
+            stride += (type == "uchar" || type == "uint8") ? 1u : (type == "double" ? 8u : 4u);
+        } else if (line == "end_header") {
+            break;
+        }
+    }
+    ASSERT_TRUE(prop_offset.contains("nx") && prop_offset.contains("ny") && prop_offset.contains("nz"));
+    ASSERT_TRUE(prop_offset.contains("red") && prop_offset.contains("green"));
+    EXPECT_EQ(vertex_count, kDense + 4u);
+
+    // Verify rotated normals of the 4 appended sparse points: R_align * (1, 0, 0) = (0, 1, 0).
+    std::vector<uint8_t> raw(vertex_count * stride);
+    ply.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    ASSERT_TRUE(ply.good());
+    for (size_t i = kDense; i < vertex_count; ++i) {
+        const uint8_t* vptr = raw.data() + i * stride;
+        float nx = 0.f, ny = 0.f, nz = 0.f;
+        std::memcpy(&nx, vptr + prop_offset["nx"], sizeof(float));
+        std::memcpy(&ny, vptr + prop_offset["ny"], sizeof(float));
+        std::memcpy(&nz, vptr + prop_offset["nz"], sizeof(float));
+        const uint8_t r = vptr[prop_offset["red"]];
+        const uint8_t g = vptr[prop_offset["green"]];
+        EXPECT_NEAR(nx, 0.0f, 1e-4f);
+        EXPECT_NEAR(ny, 1.0f, 1e-4f);
+        EXPECT_NEAR(nz, 0.0f, 1e-4f);
+        EXPECT_GT(g, r);
+    }
+
+    // LiDAR mode (state.visual_points valid) must skip the sparse supplement completely.
+    state.visual_points = state.points;
+    const auto out_lidar = root / "out_lidar";
+    lfs::slam::exportColmapDataset(state, out_lidar, 10000);
+    std::ifstream ply_l(out_lidar / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    size_t lidar_count = 0;
+    while (std::getline(ply_l, line)) {
+        if (line.rfind("element vertex ", 0) == 0)
+            lidar_count = std::stoull(line.substr(15));
+        if (line == "end_header")
+            break;
+    }
+    EXPECT_EQ(lidar_count, kDense);
+
+    // Large world-coordinate offset (e.g. georeferenced coordinates where raw x / occ_cell >> 2^20):
+    // centroid-relative voxel hashing must preserve the exact same 4 far sparse points.
+    state.visual_points = {};
+    constexpr double kOffsetX = 500000.0;
+    for (auto& c : state.cameras)
+        c.center.x += kOffsetX;
+    for (size_t i = 0; i < kDense; ++i)
+        d_pts[3 * i + 0] += float(kOffsetX);
+    for (size_t i = 0; i < sn; ++i)
+        s_pts[3 * i + 0] += float(kOffsetX);
+    state.depth_points = lfs::core::Tensor::from_vector(d_pts, {kDense, 3}, lfs::core::Device::CPU);
+    state.points = lfs::core::Tensor::from_vector(s_pts, {sn, 3}, lfs::core::Device::CPU);
+    const auto out_shifted = root / "out_shifted";
+    lfs::slam::exportColmapDataset(state, out_shifted, 10000);
+    std::ifstream ply_s(out_shifted / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    size_t shifted_count = 0;
+    while (std::getline(ply_s, line)) {
+        if (line.rfind("element vertex ", 0) == 0)
+            shifted_count = std::stoull(line.substr(15));
+        if (line == "end_header")
+            break;
+    }
+    EXPECT_EQ(shifted_count, kDense + 4u);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamRigDepthSchedule, MonoAdmissionFillsEarlierUncoveredHoles) {
+    using namespace lfs::slam;
+    std::vector<RigDepthAdmissionCamera> cameras;
+    for (uint32_t i = 0; i < 6; ++i) {
+        RigDepthAdmissionCamera c;
+        c.id = i + 1;
+        c.timestamp = double(i) * 2.0; // 0, 2, 4, 6, 8, 10
+        c.depth_rectified = false;
+        c.has_anchors = true;
+        c.has_image = true;
+        c.periodic_depth_sample = true;
+        c.gate_supply = true;
+        cameras.push_back(c);
+    }
+    // Simulate tracker racing ahead so t=0 and t=10 are already admitted (last_admitted_time = 10.0).
+    // Earlier uncovered keyframes at t=2, 4, 6, 8 must NOT be orphaned.
+    const std::set<uint32_t> admitted = {1u, 6u};
+    const auto pick = rigSelectDepthAdmission(cameras, admitted, {}, UINT32_MAX, UINT32_MAX,
+                                              /*gap=*/0.4, /*last_admitted_time=*/10.0, {}, false);
+    EXPECT_EQ(pick.kind, RigDepthAdmissionKind::TemporalSpacing);
+    EXPECT_EQ(pick.id, 2u);
+}
+
+namespace {
+    lfs::slam::rig::RigFrontendOptions makeSyntheticRigOptions() {
+        lfs::slam::rig::RigFrontendOptions opts;
+        opts.processing_width_per_camera = 640;
+        opts.processing_height_per_camera = 640;
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            auto& cam = opts.cameras[lens];
+            cam.calibration.width = 640;
+            cam.calibration.height = 640;
+            cam.calibration.camera_matrix = Eigen::Matrix3d::Identity();
+            cam.calibration.camera_matrix(0, 0) = 220.0;
+            cam.calibration.camera_matrix(1, 1) = 220.0;
+            cam.calibration.camera_matrix(0, 2) = 320.0;
+            cam.calibration.camera_matrix(1, 2) = 320.0;
+            cam.calibration.model = lfs::slam::rig::LensModel::ThetaPolynomial4;
+            cam.calibration.theta_max = 1.65;
+            cam.image.output_width = 640;
+            cam.image.output_height = 640;
+            cam.inverse_branch = lfs::slam::rig::InverseBranch::PlusRoot;
+            cam.provenance = "synthetic_test";
+            cam.R_sr = lens == 0 ? Eigen::Matrix3d::Identity()
+                                 : Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+            cam.t_sr = Eigen::Vector3d::Zero();
+        }
+        return opts;
+    }
+
+    lfs::slam::Calibration makeSyntheticMonoCalib() {
+        lfs::slam::Calibration cal;
+        cal.model = lfs::slam::Calibration::Model::Pinhole;
+        cal.width = 640;
+        cal.height = 480;
+        cal.fx = 500.0;
+        cal.fy = 500.0;
+        cal.cx = 320.0;
+        cal.cy = 240.0;
+        return cal;
+    }
+
+    void populateSyntheticMap(lfs::slam::engine::SlamMap& map,
+                              const size_t target_kfs,
+                              const size_t landmarks_per_kf,
+                              const size_t poses_per_kf,
+                              const size_t prov_per_kf) {
+        using namespace lfs::slam::engine;
+        std::lock_guard lock(map.mutex);
+        const size_t start_kf = map.keyframe_order.size();
+        uint64_t next_frame_id = map.trajectory.empty() ? 0 : (map.trajectory.back().frame_id + 1);
+        for (size_t k = start_kf; k < target_kfs; ++k) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = next_frame_id;
+            kf->timestamp = double(next_frame_id) / 30.0;
+            kf->pose_cw.R = Eigen::Matrix3d::Identity();
+            kf->pose_cw.t = Eigen::Vector3d(-0.25 * double(k), 0.0, 0.0);
+            const size_t obs_count = landmarks_per_kf + 20;
+            kf->observations.resize(obs_count);
+            kf->descriptors.assign(obs_count * lfs::slam::kRootSiftDim, 1);
+            kf->landmark_ids.assign(obs_count, 0);
+            for (size_t o = 0; o < obs_count; ++o) {
+                kf->observations[o].pixel = Eigen::Vector2d(320.0 + double(o % 40) - 20.0,
+                                                            240.0 + double((o / 40) % 20) - 10.0);
+                kf->observations[o].bearing_sensor = Eigen::Vector3d(0.0, 0.0, 1.0);
+                kf->observations[o].sensor = 0;
+                kf->observations[o].physical_group = uint32_t(o);
+            }
+            auto added = map.addKeyframe(kf);
+            const uint32_t kf_id = added->id;
+
+            // Share 20 landmarks with previous keyframe so covisibility edges are dense & realistic.
+            if (k > 0) {
+                const uint32_t prev_id = map.keyframe_order[k - 1];
+                if (const auto prev_kf = map.getKeyframe(prev_id)) {
+                    size_t shared = 0;
+                    for (size_t i = 0; i < prev_kf->landmark_ids.size() && shared < 20; ++i) {
+                        const uint32_t lm_id = prev_kf->landmark_ids[i];
+                        if (lm_id == 0)
+                            continue;
+                        map.addObservation(kf_id, uint32_t(shared), lm_id);
+                        ++shared;
+                    }
+                    for (size_t p = 0; p < std::min(prov_per_kf, shared); ++p) {
+                        map.recordProvenance(prev_id, uint32_t(p), kf_id, uint32_t(p),
+                                             LinkOrigin::Sequential, 1.0f, 1.0f);
+                    }
+                }
+            }
+            for (size_t j = 0; j < landmarks_per_kf; ++j) {
+                const uint32_t obs_idx = uint32_t(20 + j);
+                auto lm = map.createLandmark(
+                    Eigen::Vector3d(0.25 * double(k) + 0.01 * double(j % 20), 0.01 * double(j / 20), 4.0),
+                    kf_id, {0.4f, 0.5f, 0.6f});
+                map.addObservation(kf_id, obs_idx, lm->id);
+            }
+            map.updateCovisibility(kf_id);
+            for (size_t f = 0; f < poses_per_kf; ++f) {
+                SE3 pose = added->pose_cw;
+                pose.t.x() -= 0.01 * double(f);
+                map.recordTrackedPose(next_frame_id, double(next_frame_id) / 30.0, kf_id, pose, f == 0 && k == 0);
+                ++next_frame_id;
+            }
+        }
+        map.bumpGeometryVersion();
+    }
+} // namespace
+
+TEST(SlamPublication, RigMapIncrementalExportsOnlyDeltasAndScalesFlat) {
+    using namespace lfs::slam;
+    std::stop_source stop_src;
+    Options opts;
+    opts.no_dense = true;
+    opts.bulk_publish_interval = 0.0;
+    RecordingMetadata meta;
+    Tracker tracker(makeSyntheticRigOptions(), opts, stop_src.get_token(), meta);
+    auto& map = tracker.map();
+
+    // 1. Small map baseline (50 KFs, 4k landmarks, 1000 poses, 1k provenance).
+    populateSyntheticMap(map, 50, 80, 20, 20);
+    const auto initial = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_TRUE(initial.poses_complete);
+    EXPECT_TRUE(initial.points_complete);
+    EXPECT_TRUE(initial.graph_complete);
+    EXPECT_TRUE(initial.covisibility_changed);
+    EXPECT_EQ(initial.poses.size(), 1000u);
+    EXPECT_EQ(initial.points.size(), 4000u);
+    EXPECT_TRUE(initial.observation_links.empty());
+    EXPECT_TRUE(initial.keyframe_depth_observations.empty());
+    EXPECT_TRUE(initial.depth_covisibility_neighbour_pairs.empty());
+
+    Snapshot covis_state;
+    patchCovisibilityEdges(covis_state, initial.graph_changes, initial.removed_graph_pairs);
+
+    // Measure live incremental tick on small map: 6 new trajectory frames, 1 dirty KF pose, 40 dirty landmarks.
+    auto measure_live_tick_ms = [&](size_t iterations) -> double {
+        std::vector<double> samples;
+        samples.reserve(iterations);
+        for (size_t it = 0; it < iterations; ++it) {
+            {
+                std::lock_guard lock(map.mutex);
+                const uint32_t last_kf_id = map.keyframe_order.back();
+                const auto last_kf = map.getKeyframe(last_kf_id);
+                EXPECT_NE(last_kf, nullptr);
+                if (!last_kf)
+                    return -1.0;
+                last_kf->pose_cw.t.y() += 1e-3;
+                map.markKeyframePoseDirty(last_kf_id);
+                uint64_t fid = map.trajectory.back().frame_id + 1;
+                for (size_t f = 0; f < 6; ++f) {
+                    engine::SE3 pose = last_kf->pose_cw;
+                    pose.t.x() -= 0.01 * double(f + 1);
+                    map.recordTrackedPose(fid, double(fid) / 30.0, last_kf_id, pose, false);
+                    ++fid;
+                }
+                size_t dirtied = 0;
+                for (size_t i = 0; i < last_kf->landmark_ids.size() && dirtied < 40; ++i) {
+                    const uint32_t lm_id = last_kf->landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    if (auto lm = map.getLandmark(lm_id)) {
+                        lm->position.z() += 1e-3;
+                        map.dirty_landmarks.insert(lm_id);
+                        ++dirtied;
+                    }
+                }
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto delta = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            samples.push_back(ms);
+
+            EXPECT_FALSE(delta.poses_complete);
+            EXPECT_FALSE(delta.points_complete);
+            EXPECT_FALSE(delta.graph_complete);
+            EXPECT_FALSE(delta.covisibility_changed);
+            EXPECT_TRUE(delta.graph_changes.empty());
+            EXPECT_TRUE(delta.observation_links.empty());
+            EXPECT_TRUE(delta.depth_covisibility_neighbour_pairs.empty());
+            EXPECT_LE(delta.poses.size(), 100u);
+            EXPECT_EQ(delta.points.size(), 40u);
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    const double small_ms = measure_live_tick_ms(5);
+
+    // 2. Grow map 10x (500 KFs, 40k landmarks, >10k poses, 10k provenance links).
+    populateSyntheticMap(map, 500, 80, 20, 20);
+    // Drain growth batch incrementally, verify incremental covisibility syncs cleanly.
+    const auto growth = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_FALSE(growth.poses_complete);
+    EXPECT_FALSE(growth.points_complete);
+    EXPECT_FALSE(growth.graph_complete);
+    EXPECT_TRUE(growth.covisibility_changed);
+    patchCovisibilityEdges(covis_state, growth.graph_changes, growth.removed_graph_pairs);
+    EXPECT_EQ(covis_state.covisibility->size(), 500u);
+
+    const double large_ms = measure_live_tick_ms(5);
+    // Incremental live tick must stay flat (< 10 ms even on 500 KFs / 40k pts / 10k poses).
+    EXPECT_LT(large_ms, 10.0) << "small_ms=" << small_ms << " large_ms=" << large_ms;
+    EXPECT_LT(large_ms, std::max(5.0, small_ms * 4.0)) << "small_ms=" << small_ms << " large_ms=" << large_ms;
+
+    // 3. Keyframe erasure emits removed_graph_pairs incrementally.
+    uint64_t erased_pair = 0;
+    {
+        std::lock_guard lock(map.mutex);
+        const uint32_t victim_id = map.keyframe_order[250];
+        const auto victim = map.getKeyframe(victim_id);
+        ASSERT_NE(victim, nullptr);
+        erased_pair = victim->frame_id;
+        map.eraseKeyframe(victim_id);
+    }
+    const auto after_erase = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_TRUE(after_erase.covisibility_changed);
+    EXPECT_FALSE(after_erase.graph_complete);
+    EXPECT_NE(std::find(after_erase.removed_graph_pairs.begin(), after_erase.removed_graph_pairs.end(), erased_pair),
+              after_erase.removed_graph_pairs.end());
+    patchCovisibilityEdges(covis_state, after_erase.graph_changes, after_erase.removed_graph_pairs);
+    EXPECT_EQ(covis_state.covisibility->size(), 499u);
+    EXPECT_EQ(covis_state.covisibility->find(erased_pair), nullptr);
+
+    // 4. Loop-closure warp_epoch bump triggers a complete resync.
+    {
+        std::lock_guard lock(map.mutex);
+        ++map.warp_epoch;
+    }
+    const auto warped = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_TRUE(warped.poses_complete);
+    EXPECT_TRUE(warped.points_complete);
+    EXPECT_TRUE(warped.graph_complete);
+    EXPECT_EQ(warped.poses.size(), map.trajectory.size());
+
+    // 5. Requesting depth provenance populates depth covisibility & keyframe depth observations.
+    const auto with_prov = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/true, /*incremental=*/true);
+    EXPECT_FALSE(with_prov.depth_covisibility_neighbour_pairs.empty());
+    EXPECT_FALSE(with_prov.keyframe_depth_observations.empty());
+}
+
+TEST(SlamPublication, MonoSnapshotIncrementalExportsDeltasAndScalesFlat) {
+    using namespace lfs::slam;
+    std::stop_source stop_src;
+    Options opts;
+    opts.no_dense = true;
+    opts.bulk_publish_interval = 0.0;
+    Tracker tracker(makeSyntheticMonoCalib(), opts, stop_src.get_token());
+    auto& map = tracker.map();
+
+    Snapshot state;
+    populateSyntheticMap(map, 40, 80, 20, 15);
+    tracker.publishSnapshot(state, /*force_bulk=*/false);
+    EXPECT_EQ(state.keyframes, 40u);
+    EXPECT_EQ(state.map_points, 3200u);
+    EXPECT_EQ(state.trajectorySamples().size(), 800u);
+    EXPECT_FALSE(state.observation_links.empty());
+    EXPECT_TRUE(state.trajectory.empty());
+    EXPECT_NE(state.trajectory_history, nullptr);
+
+    auto measure_mono_tick_ms = [&](size_t iterations) -> double {
+        std::vector<double> samples;
+        samples.reserve(iterations);
+        for (size_t it = 0; it < iterations; ++it) {
+            {
+                std::lock_guard lock(map.mutex);
+                const uint32_t last_kf_id = map.keyframe_order.back();
+                const auto last_kf = map.getKeyframe(last_kf_id);
+                EXPECT_NE(last_kf, nullptr);
+                if (!last_kf)
+                    return -1.0;
+                last_kf->pose_cw.t.y() += 1e-3;
+                map.markKeyframePoseDirty(last_kf_id);
+                uint64_t fid = map.trajectory.back().frame_id + 1;
+                for (size_t f = 0; f < 6; ++f) {
+                    engine::SE3 pose = last_kf->pose_cw;
+                    pose.t.x() -= 0.01 * double(f + 1);
+                    map.recordTrackedPose(fid, double(fid) / 30.0, last_kf_id, pose, false);
+                    ++fid;
+                }
+                size_t dirtied = 0;
+                for (size_t i = 0; i < last_kf->landmark_ids.size() && dirtied < 40; ++i) {
+                    const uint32_t lm_id = last_kf->landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    if (auto lm = map.getLandmark(lm_id)) {
+                        lm->position.z() += 1e-3;
+                        map.dirty_landmarks.insert(lm_id);
+                        ++dirtied;
+                    }
+                }
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            tracker.publishSnapshot(state, /*force_bulk=*/false);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            samples.push_back(ms);
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    const double small_ms = measure_mono_tick_ms(5);
+
+    // Grow map 10x (400 KFs, 32k landmarks, >8k poses, ~6k provenance links).
+    populateSyntheticMap(map, 400, 80, 20, 15);
+    tracker.publishSnapshot(state, /*force_bulk=*/false);
+    EXPECT_EQ(state.keyframes, 400u);
+    EXPECT_EQ(state.map_points, 32000u);
+
+    const double large_ms = measure_mono_tick_ms(5);
+    EXPECT_LT(large_ms, 15.0) << "small_ms=" << small_ms << " large_ms=" << large_ms;
+
+    // Incremental snapshot must match forced full publication counts.
+    const size_t inc_kfs = state.keyframes;
+    const size_t inc_pts = state.map_points;
+    const size_t inc_traj = state.trajectorySamples().size();
+    const size_t inc_links = state.observation_links.size();
+    tracker.publishSnapshot(state, /*force_bulk=*/true);
+    EXPECT_EQ(state.keyframes, inc_kfs);
+    EXPECT_EQ(state.map_points, inc_pts);
+    EXPECT_EQ(state.trajectorySamples().size(), inc_traj);
+    EXPECT_EQ(state.observation_links.size(), inc_links);
+}
+
+TEST(SlamQualityPolish, AutoStaticOperatorTripodMaskDetectsBottomOccluderAndIgnoresStationaryCamera) {
+    using namespace lfs::slam;
+    constexpr int kW = 320;
+    constexpr int kH = 180;
+
+    auto make_textured_frame = [&](const int shift_x, const bool with_tripod) {
+        auto img = lfs::core::Tensor::empty({kH, kW, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* ptr = img.ptr<uint8_t>();
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const int sx = x + shift_x;
+                const uint8_t v = static_cast<uint8_t>(
+                    128 + 90.0 * std::sin(double(sx) * 0.17) * std::cos(double(y) * 0.13));
+                const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                ptr[idx] = v;
+                ptr[idx + 1] = static_cast<uint8_t>((v * 7) % 251);
+                ptr[idx + 2] = static_cast<uint8_t>(255 - v);
+            }
+        }
+        if (with_tripod) {
+            // Camera-attached dark selfie-stick / tripod silhouette anchored at bottom center.
+            for (int y = 125; y < kH; ++y) {
+                for (int x = 132; x < 188; ++x) {
+                    const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                    ptr[idx] = ptr[idx + 1] = ptr[idx + 2] = 18;
+                }
+            }
+        }
+        return img;
+    };
+
+    std::vector<lfs::core::Tensor> moving_frames;
+    moving_frames.reserve(10);
+    for (int f = 0; f < 10; ++f)
+        moving_frames.push_back(make_textured_frame(f * 11, true));
+
+    AutoMaskOptions opts;
+    opts.work_width = 160;
+    opts.work_height = 90;
+    const auto mask = detectStaticOperatorTripodMask(moving_frames, opts);
+    ASSERT_TRUE(mask.is_valid());
+    ASSERT_EQ(mask.shape()[0], 90u);
+    ASSERT_EQ(mask.shape()[1], 160u);
+    const uint8_t* mp = mask.ptr<uint8_t>();
+
+    // Pixels inside the bottom-center tripod must be masked (0).
+    EXPECT_EQ(mp[80 * 160 + 80], 0u);
+    EXPECT_EQ(mp[72 * 160 + 80], 0u);
+
+    // Upper/mid moving scene must remain valid (255).
+    size_t upper_valid = 0;
+    const size_t upper_total = 45u * 160u;
+    for (size_t y = 0; y < 45; ++y)
+        for (size_t x = 0; x < 160; ++x)
+            if (mp[y * 160 + x] == 255)
+                ++upper_valid;
+    EXPECT_GT(double(upper_valid) / double(upper_total), 0.95);
+
+    // Stationary camera edge case: 10 identical frames must NOT mask the scene.
+    std::vector<lfs::core::Tensor> static_frames(10, make_textured_frame(0, true));
+    const auto static_mask = detectStaticOperatorTripodMask(static_frames, opts);
+    EXPECT_FALSE(static_mask.is_valid());
+}
+
+TEST(SlamQualityPolish, AutoDynamicMotionMaskIsolatesMovingObjectUnderCameraPan) {
+    using namespace lfs::slam;
+    constexpr int kW = 320;
+    constexpr int kH = 180;
+
+    auto make_scene = [&](const int pan_x, const bool with_mover, const int mover_x) {
+        auto img = lfs::core::Tensor::empty({kH, kW, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* ptr = img.ptr<uint8_t>();
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const int bx = x - pan_x;
+                const double wave = 0.5 + 0.45 * std::sin(double(bx) * 0.09) * std::cos(double(y) * 0.08);
+                const uint8_t v = static_cast<uint8_t>(std::clamp(wave * 255.0, 20.0, 235.0));
+                const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                ptr[idx] = ptr[idx + 1] = ptr[idx + 2] = v;
+            }
+        }
+        if (with_mover) {
+            for (int y = 56; y < 124; ++y) {
+                for (int x = mover_x; x < mover_x + 52; ++x) {
+                    if (x < 0 || x >= kW)
+                        continue;
+                    const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                    ptr[idx] = 250;
+                    ptr[idx + 1] = 240;
+                    ptr[idx + 2] = 230;
+                }
+            }
+        }
+        return img;
+    };
+
+    AutoMaskOptions opts;
+    opts.work_width = 160;
+    opts.work_height = 90;
+
+    // 1. Pure camera pan (+4 px at full res = +2 px at half res) with NO moving object -> no false positives.
+    const auto pan_prev = make_scene(0, false, 0);
+    const auto pan_curr = make_scene(4, false, 0);
+    EXPECT_FALSE(detectDynamicMotionMask(pan_prev, pan_curr, opts).is_valid());
+
+    // 2. Same camera pan PLUS moving foreground object translating opposite to the camera pan.
+    const auto dyn_prev = make_scene(0, true, 160);
+    const auto dyn_curr = make_scene(4, true, 110);
+    const auto dyn_mask = detectDynamicMotionMask(dyn_prev, dyn_curr, opts);
+    ASSERT_TRUE(dyn_mask.is_valid());
+    const uint8_t* mp = dyn_mask.ptr<uint8_t>();
+
+    // Center of moving object in curr frame (x in [110..162] -> half-res [55..81], y in [56..124] -> [28..62]) must be masked.
+    EXPECT_EQ(mp[45 * 160 + 68], 0u);
+    // Static background corner far from mover must remain valid (255).
+    EXPECT_EQ(mp[10 * 160 + 15], 255u);
+    EXPECT_EQ(mp[80 * 160 + 145], 255u);
+
+    // 3. Online AutoDynamicMasker composes cleanly with an existing user mask at native resolution.
+    auto user_mask = lfs::core::Tensor::full({kH, kW}, 255, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    user_mask.ptr<uint8_t>()[5 * kW + 5] = 0;
+    AutoDynamicMasker masker(opts);
+    (void)masker.processFrame(0, dyn_prev, user_mask);
+    const auto composed = masker.processFrame(0, dyn_curr, user_mask);
+    ASSERT_TRUE(composed.is_valid());
+    ASSERT_EQ(composed.shape()[0], size_t(kH));
+    ASSERT_EQ(composed.shape()[1], size_t(kW));
+    EXPECT_EQ(composed.ptr<uint8_t>()[5 * kW + 5], 0u);     // User mask preserved
+    EXPECT_EQ(composed.ptr<uint8_t>()[90 * kW + 136], 0u);  // Dynamic blob masked
+    EXPECT_EQ(composed.ptr<uint8_t>()[20 * kW + 30], 255u); // Static background kept
+
+    // 4. Buffer-reuse + multi-lens isolation: mutating the caller's RGB buffer in place
+    // between calls must NOT corrupt prev_gray or cross-talk between lens 0 and lens 1.
+    auto reused_buf = dyn_prev.clone();
+    AutoDynamicMasker multi_masker(opts);
+    (void)multi_masker.processFrame(1, reused_buf);
+    std::memcpy(reused_buf.ptr<uint8_t>(), dyn_curr.ptr<uint8_t>(), reused_buf.numel());
+    const auto lens1_mask = multi_masker.processFrame(1, reused_buf);
+    ASSERT_TRUE(lens1_mask.is_valid());
+    EXPECT_EQ(lens1_mask.ptr<uint8_t>()[90 * kW + 136], 0u);
+    EXPECT_EQ(lens1_mask.ptr<uint8_t>()[20 * kW + 30], 255u);
+    // Lens 0 has not seen a previous frame yet -> must remain unaffected by lens 1.
+    EXPECT_FALSE(multi_masker.processFrame(0, reused_buf).is_valid());
+}
+
+TEST(SlamQualityPolish, GeometryConfidenceAwarePruningReducesFlatPlaneAndPreservesCorners) {
+    using namespace lfs::slam;
+    constexpr size_t kFlatCount = 4000;
+    constexpr size_t kCornerCount = 400;
+    const size_t total = kFlatCount + kCornerCount;
+
+    auto pts = lfs::core::Tensor::empty({total, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    auto cols = lfs::core::Tensor::empty({total, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto nrms = lfs::core::Tensor::empty({total, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    auto tracks = lfs::core::Tensor::empty({total}, lfs::core::Device::CPU, lfs::core::DataType::Int32);
+    auto parallax = lfs::core::Tensor::empty({total}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+
+    float* p = pts.ptr<float>();
+    uint8_t* c = cols.ptr<uint8_t>();
+    float* n = nrms.ptr<float>();
+    int32_t* t = tracks.ptr<int32_t>();
+    float* pa = parallax.ptr<float>();
+
+    // Region A: 4000 densely oversampled points on a uniform flat wall (x in [0,1], y in [0,1], z = 5.0).
+    for (size_t i = 0; i < kFlatCount; ++i) {
+        const size_t gx = i % 80;
+        const size_t gy = i / 80;
+        p[3 * i + 0] = float(gx) / 80.0f;
+        p[3 * i + 1] = float(gy) / 50.0f;
+        p[3 * i + 2] = 5.0f;
+        c[3 * i + 0] = c[3 * i + 1] = c[3 * i + 2] = 128;
+        n[3 * i + 0] = 0.0f;
+        n[3 * i + 1] = 0.0f;
+        n[3 * i + 2] = -1.0f;
+        t[i] = 2;
+        pa[i] = 2.0f;
+    }
+
+    // Region B: 400 distinct high-curvature, high-contrast, high-parallax corner landmarks at x in [3, 6].
+    for (size_t j = 0; j < kCornerCount; ++j) {
+        const size_t idx = kFlatCount + j;
+        const float u = float(j % 20) * 0.15f;
+        const float v = float(j / 20) * 0.15f;
+        p[3 * idx + 0] = 3.0f + u;
+        p[3 * idx + 1] = v;
+        p[3 * idx + 2] = 5.0f + 0.05f * float((j % 2) ? 1 : -1);
+        c[3 * idx + 0] = (j % 2) ? 240 : 20;
+        c[3 * idx + 1] = (j % 3 == 0) ? 220 : 40;
+        c[3 * idx + 2] = 180;
+        // Sharp alternating normals representing a 90-degree folded edge.
+        n[3 * idx + 0] = (j % 2) ? 0.7071f : -0.7071f;
+        n[3 * idx + 1] = 0.0f;
+        n[3 * idx + 2] = -0.7071f;
+        t[idx] = 14;
+        pa[idx] = 18.0f;
+    }
+
+    // 1. Uncapped geometry-driven pruning (target_max_points = 0): collapses redundant flat wall while keeping corners!
+    PointCloudPruneOptions uncapped_opts;
+    uncapped_opts.target_max_points = 0;
+    uncapped_opts.flat_redundancy_voxel_ratio = 0.03;
+    uncapped_opts.detail_voxel_ratio = 0.004;
+    const auto uncapped = prunePointCloudGeometryAware(pts, cols, nrms, tracks, parallax, uncapped_opts);
+    EXPECT_GT(uncapped.flat_points_pruned, 2000u);
+    EXPECT_LT(uncapped.output_points, total / 2);
+
+    size_t corners_kept_uncapped = 0;
+    const float* up = uncapped.means.ptr<float>();
+    for (size_t k = 0; k < uncapped.output_points; ++k) {
+        if (up[3 * k + 0] >= 2.5f)
+            ++corners_kept_uncapped;
+    }
+    EXPECT_GE(corners_kept_uncapped, size_t(0.85 * double(kCornerCount)));
+
+    // 2. Budget-constrained pruning (target_max_points = 500): prioritizes corners & high-confidence points over flat wall!
+    PointCloudPruneOptions budgeted_opts = uncapped_opts;
+    budgeted_opts.target_max_points = 500;
+    const auto budgeted = prunePointCloudGeometryAware(pts, cols, nrms, tracks, parallax, budgeted_opts);
+    EXPECT_LE(budgeted.output_points, 500u);
+    size_t corners_kept_budgeted = 0;
+    const float* bp = budgeted.means.ptr<float>();
+    for (size_t k = 0; k < budgeted.output_points; ++k) {
+        if (bp[3 * k + 0] >= 2.5f)
+            ++corners_kept_budgeted;
+    }
+    EXPECT_GE(corners_kept_budgeted, size_t(0.90 * double(kCornerCount)));
+}
+
+TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffMatchesExportWithoutWritingColmapFiles) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_zerocopy_handoff";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto img_dir = root / "persisted_jpegs";
+    const auto cache_dir = root / "handoff_cache";
+    fs::create_directories(img_dir);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    // Write 4 persisted keyframe JPEGs (simulating SLAM's live async JPEG persistence).
+    auto dummy_rgb = lfs::core::Tensor::full({64, 96, 3}, 140, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto dummy_mask = lfs::core::Tensor::full({64, 96}, 255, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    dummy_mask.ptr<uint8_t>()[0] = 0;
+
+    Snapshot snap;
+    snap.image_width = 96;
+    snap.image_height = 64;
+    snap.fx = 80.0;
+    snap.fy = 80.0;
+    snap.cx = 47.5;
+    snap.cy = 31.5;
+    snap.gravity_leveling = true;
+    snap.gravity_alignment.available = true;
+    snap.gravity_alignment.rotation = glm::mat3_cast(glm::angleAxis(0.25, glm::dvec3(0.0, 0.0, 1.0)));
+
+    for (uint32_t i = 0; i < 4; ++i) {
+        const auto p = img_dir / std::format("frame_{:04}.jpg", i);
+        lfs::core::save_image_u8(p, dummy_rgb, 90);
+        CameraSample c;
+        c.id = i + 1;
+        c.timestamp = double(i) * 0.5;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.5, 0.1, 0.0);
+        c.image_path = p;
+        c.image_width = 96;
+        c.image_height = 64;
+        c.depth_valid_mask = dummy_mask;
+        snap.cameras.push_back(std::move(c));
+    }
+
+    constexpr size_t kPts = 120;
+    snap.points = lfs::core::Tensor::empty({kPts, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    snap.colors = lfs::core::Tensor::empty({kPts, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    snap.point_normals = lfs::core::Tensor::empty({kPts, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    for (size_t i = 0; i < kPts; ++i) {
+        snap.points.ptr<float>()[3 * i + 0] = float(i % 10) * 0.2f;
+        snap.points.ptr<float>()[3 * i + 1] = float(i / 10) * 0.2f;
+        snap.points.ptr<float>()[3 * i + 2] = 4.0f;
+        snap.colors.ptr<float>()[3 * i + 0] = 0.25f;
+        snap.colors.ptr<float>()[3 * i + 1] = 0.50f;
+        snap.colors.ptr<float>()[3 * i + 2] = 0.75f;
+        snap.point_normals.ptr<float>()[3 * i + 0] = 0.0f;
+        snap.point_normals.ptr<float>()[3 * i + 1] = 0.0f;
+        snap.point_normals.ptr<float>()[3 * i + 2] = -1.0f;
+    }
+
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, cache_dir);
+    EXPECT_EQ(handoff.camera_count, 4u);
+    EXPECT_EQ(handoff.point_count, kPts);
+    EXPECT_EQ(handoff.mask_count, 4u);
+    EXPECT_EQ(handoff.load_result.loader_used, "slam_in_memory");
+
+    // Zero COLMAP binary / PLY files must be written to disk!
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse"));
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse" / "0" / "cameras.bin"));
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse" / "0" / "images.bin"));
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse" / "0" / "points3D.bin"));
+    EXPECT_FALSE(fs::exists(cache_dir / "sparse" / "0" / "points3D.ply"));
+
+    ASSERT_TRUE(std::holds_alternative<lfs::io::LoadedScene>(handoff.load_result.data));
+    const auto& loaded = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+    ASSERT_EQ(loaded.cameras.size(), 4u);
+    ASSERT_NE(loaded.point_cloud, nullptr);
+    EXPECT_EQ(static_cast<size_t>(loaded.point_cloud->size()), kPts);
+    EXPECT_TRUE(loaded.point_cloud->normals.is_valid());
+    EXPECT_TRUE(handoff.load_result.scene_center.is_valid());
+    EXPECT_EQ(handoff.load_result.scene_center.numel(), 3u);
+
+    // Persisted images are referenced directly without copying into cache_dir/images.
+    EXPECT_EQ(loaded.cameras[0]->image_path(), img_dir / "frame_0000.jpg");
+    EXPECT_FALSE(loaded.cameras[0]->mask_path().empty());
+    EXPECT_TRUE(fs::exists(loaded.cameras[0]->mask_path()));
+}
+
+TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffEnforcesImageMaskCameraDimensionParity) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_zerocopy_dim_parity";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto thumb_dir = root / "thumbs";
+    const auto mask_dir = root / "src_masks";
+    const auto cache_dir = root / "cache";
+    fs::create_directories(thumb_dir);
+    fs::create_directories(mask_dir);
+    struct Cleanup {
+        std::vector<fs::path> dirs;
+        ~Cleanup() {
+            for (const auto& d : dirs) {
+                std::error_code e;
+                fs::remove_all(d, e);
+            }
+        }
+    } cleanup{{root}};
+
+    // Simulate portrait 90-deg video where staged thumbnail is low-res (64x48 raw -> 48x64 rotated),
+    // while camera intrinsics and AutoDynamicMasker native_valid_mask are 3x higher (192x144 raw -> 144x192 rotated).
+    auto low_res_rgb = lfs::core::Tensor::full({48, 64, 3}, 120, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto hi_res_mask = lfs::core::Tensor::full({144, 192}, 255, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    for (int y = 0; y < 24; ++y)
+        for (int x = 0; x < 32; ++x)
+            hi_res_mask.ptr<uint8_t>()[y * 192 + x] = 0;
+
+    // Also save an external PNG mask at full raw sensor resolution (192x144) to verify rotation + resize.
+    const auto src_mask_path = mask_dir / "ext_mask.png";
+    ASSERT_TRUE(lfs::core::save_png(src_mask_path, hi_res_mask.ptr<uint8_t>(), 192, 144, 1, 8, 1));
+
+    Snapshot snap;
+    snap.image_width = 192;
+    snap.image_height = 144;
+    snap.source_image_width = 192;
+    snap.source_image_height = 144;
+    snap.display_rotation = 90;
+    snap.fx = 180.0;
+    snap.fy = 180.0;
+    snap.cx = 95.5;
+    snap.cy = 71.5;
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto p = thumb_dir / std::format("thumb_{:02}.jpg", i);
+        lfs::core::save_image_u8(p, low_res_rgb, 90);
+        CameraSample c;
+        c.id = i + 1;
+        c.timestamp = double(i) * 0.5;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.4, 0.0, 0.0);
+        c.image_path = p;
+        c.image_width = 192;
+        c.image_height = 144;
+        if (i == 0)
+            c.native_valid_mask = hi_res_mask;
+        else if (i == 1)
+            c.source_mask_path = src_mask_path;
+        snap.cameras.push_back(std::move(c));
+    }
+
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, cache_dir);
+    ASSERT_EQ(handoff.camera_count, 3u);
+    EXPECT_EQ(handoff.mask_count, 2u);
+
+    const auto& loaded = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+    ASSERT_EQ(loaded.cameras.size(), 3u);
+    for (size_t i = 0; i < loaded.cameras.size(); ++i) {
+        const auto& cam = *loaded.cameras[i];
+        const auto [iw, ih, ic] = lfs::core::get_image_info(cam.image_path());
+        (void)ic;
+        // Rotated 90 deg CW from 64x48 -> 48x64 portrait!
+        EXPECT_EQ(iw, 48);
+        EXPECT_EQ(ih, 64);
+        EXPECT_EQ(cam.image_width(), iw);
+        EXPECT_EQ(cam.image_height(), ih);
+        // Intrinsics scaled proportionally by 1/3 (180 -> 60).
+        EXPECT_NEAR(cam.focal_x(), 60.0, 1e-3);
+        EXPECT_NEAR(cam.focal_y(), 60.0, 1e-3);
+        if (!cam.mask_path().empty()) {
+            const auto [mw, mh, mc] = lfs::core::get_image_info(cam.mask_path());
+            (void)mc;
+            EXPECT_EQ(mw, iw) << "camera " << i;
+            EXPECT_EQ(mh, ih) << "camera " << i;
+        }
+    }
+
+    // Empty image_cache_dir must allocate unique per-handoff directories (no cross-session collision).
+    const auto h1 = buildLoadedSceneFromSnapshot(snap);
+    const auto h2 = buildLoadedSceneFromSnapshot(snap);
+    cleanup.dirs.push_back(h1.staging_root);
+    cleanup.dirs.push_back(h2.staging_root);
+    EXPECT_NE(h1.staging_root, h2.staging_root);
+}
+
+TEST(SlamQualityPolish, AutoDynamicMaskerHandlesCircularFisheyeVignetteAndStationaryStart) {
+    using namespace lfs::slam;
+    constexpr int kW = 240;
+    constexpr int kH = 240;
+
+    // 1. Circular fisheye frames: black corners outside lens circle, moving interior scene,
+    //    and a static nadir tripod stick anchored at bottom-center inside the circle.
+    auto make_fisheye_frame = [&](const int shift_x, const bool with_tripod) {
+        auto img = lfs::core::Tensor::empty({kH, kW, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* p = img.ptr<uint8_t>();
+        const double cx = 0.5 * double(kW);
+        const double cy = 0.5 * double(kH);
+        const double r_max = 0.45 * double(kW);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const double dx = double(x) - cx;
+                const double dy = double(y) - cy;
+                const size_t idx = 3 * (size_t(y) * kW + size_t(x));
+                if (dx * dx + dy * dy > r_max * r_max) {
+                    p[idx] = p[idx + 1] = p[idx + 2] = 0; // Black outer circular fisheye vignette.
+                    continue;
+                }
+                const int sx = x + shift_x;
+                const int bg = 95 + int(70.0 * std::sin(double(sx) * 0.14) * std::cos(double(y) * 0.11));
+                const uint8_t v = static_cast<uint8_t>(std::clamp(bg, 15, 240));
+                p[idx] = p[idx + 1] = p[idx + 2] = v;
+                if (with_tripod && y >= int(0.72 * kH) && std::abs(x - kW / 2) <= 18) {
+                    p[idx] = 35;
+                    p[idx + 1] = 35;
+                    p[idx + 2] = 35;
+                }
+            }
+        }
+        return img;
+    };
+
+    const auto circle_mask = buildFisheyeCircleMask(kW, kH, 0.5 * kW, 0.5 * kH, 0.45);
+    AutoMaskOptions opts;
+    opts.static_warmup_frames = 6;
+    opts.enable_dynamic_motion = false;
+    AutoDynamicMasker fisheye_masker(opts);
+
+    lfs::core::Tensor last_mask;
+    for (int f = 0; f < 8; ++f) {
+        last_mask = fisheye_masker.processFrame(0, make_fisheye_frame(f * 14, true), circle_mask);
+    }
+    ASSERT_TRUE(last_mask.is_valid());
+    const uint8_t* mp = last_mask.ptr<uint8_t>();
+    // Bottom-center nadir tripod inside circle MUST be masked (0).
+    EXPECT_EQ(mp[size_t(0.84 * kH) * kW + size_t(kW / 2)], 0u);
+    // Valid side scene inside the lower-half circle (away from bottom-center tripod) MUST NOT be falsely masked!
+    EXPECT_EQ(mp[size_t(0.65 * kH) * kW + size_t(0.22 * kW)], 255u);
+    EXPECT_EQ(mp[size_t(0.65 * kH) * kW + size_t(0.78 * kW)], 255u);
+    // Upper-half scene inside the circle remains valid.
+    EXPECT_EQ(mp[size_t(0.25 * kH) * kW + size_t(kW / 2)], 255u);
+
+    // 2. Stationary-start recording: camera stays still for the first 10 frames (> static_warmup_frames),
+    //    then begins panning. Must NOT falsely mask during stationary frames AND must still detect
+    //    the static nadir tripod once camera motion begins (no permanent lockout).
+    AutoMaskOptions retry_opts;
+    retry_opts.static_warmup_frames = 6;
+    retry_opts.enable_dynamic_motion = false;
+    AutoDynamicMasker retry_masker(retry_opts);
+    auto stationary_frame = make_fisheye_frame(0, true);
+    for (int f = 0; f < 10; ++f) {
+        const auto m = retry_masker.processFrame(0, stationary_frame, circle_mask);
+        // During stationary start, no extra pixels inside the circle should be masked.
+        const uint8_t* sp = m.ptr<uint8_t>();
+        EXPECT_EQ(sp[size_t(0.84 * kH) * kW + size_t(kW / 2)], 255u);
+    }
+    lfs::core::Tensor moving_mask;
+    for (int f = 1; f <= 8; ++f) {
+        moving_mask = retry_masker.processFrame(0, make_fisheye_frame(f * 14, true), circle_mask);
+    }
+    ASSERT_TRUE(moving_mask.is_valid());
+    const uint8_t* mmp = moving_mask.ptr<uint8_t>();
+    EXPECT_EQ(mmp[size_t(0.84 * kH) * kW + size_t(kW / 2)], 0u);
+    EXPECT_EQ(mmp[size_t(0.25 * kH) * kW + size_t(kW / 2)], 255u);
+}
+
+TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffUpgradesTrackingResolutionToNativeSourceResolution) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_zerocopy_native_upgrade";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto src_dir = root / "native";
+    const auto thumb_dir = root / "thumbs";
+    const auto cache_dir = root / "cache";
+    fs::create_directories(src_dir);
+    fs::create_directories(thumb_dir);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    // Simulate portrait 90-deg capture where SLAM tracked at 64x48 (fx=50, cx=31.5, cy=23.5)
+    // while native source frames are 3x higher resolution (192x144 raw -> 144x192 rotated).
+    auto native_rgb = lfs::core::Tensor::full({144, 192, 3}, 140, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto thumb_rgb = lfs::core::Tensor::full({48, 64, 3}, 120, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+
+    Snapshot snap;
+    snap.image_width = 64;
+    snap.image_height = 48;
+    snap.source_image_width = 192;
+    snap.source_image_height = 144;
+    snap.display_rotation = 90;
+    snap.fx = 50.0;
+    snap.fy = 50.0;
+    snap.cx = 31.5;
+    snap.cy = 23.5;
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto np = src_dir / std::format("native_{:02}.jpg", i);
+        const auto tp = thumb_dir / std::format("thumb_{:02}.jpg", i);
+        lfs::core::save_image_u8(np, native_rgb, 92);
+        lfs::core::save_image_u8(tp, thumb_rgb, 90);
+        CameraSample c;
+        c.id = i + 1;
+        c.timestamp = double(i) * 0.5;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.3, 0.0, 0.0);
+        c.image_path = tp;
+        c.source_image_path = np;
+        c.image_width = 64;
+        c.image_height = 48;
+        c.source_image_width = 192;
+        c.source_image_height = 144;
+        snap.cameras.push_back(std::move(c));
+    }
+
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, cache_dir);
+    ASSERT_EQ(handoff.camera_count, 3u);
+    const auto& loaded = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+    ASSERT_EQ(loaded.cameras.size(), 3u);
+    for (const auto& cam : loaded.cameras) {
+        const auto [iw, ih, ic] = lfs::core::get_image_info(cam->image_path());
+        (void)ic;
+        // Native 192x144 rotated 90 deg CW -> 144x192 portrait (NOT 48x64 thumbnail!).
+        EXPECT_EQ(iw, 144);
+        EXPECT_EQ(ih, 192);
+        EXPECT_EQ(cam->image_width(), 144);
+        EXPECT_EQ(cam->image_height(), 192);
+        // Intrinsics scaled 3x from tracking resolution (50 -> 150).
+        EXPECT_NEAR(cam->focal_x(), 150.0, 1e-3);
+        EXPECT_NEAR(cam->focal_y(), 150.0, 1e-3);
+    }
+}
+
+TEST(SlamQualityPolish, ProposeDatasetKeyframesRejectsBlurryAndSelectsSpatiallyDistinctSharpest) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_propose_keyframes";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    auto make_checker = [](int w, int h, int block, uint8_t lo, uint8_t hi) {
+        auto t = lfs::core::Tensor::empty({size_t(h), size_t(w), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* p = t.ptr<uint8_t>();
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const uint8_t v = (((x / block) + (y / block)) & 1) ? hi : lo;
+                const size_t idx = (size_t(y) * size_t(w) + size_t(x)) * 3;
+                p[idx + 0] = v;
+                p[idx + 1] = v;
+                p[idx + 2] = v;
+            }
+        }
+        return t;
+    };
+
+    const auto crisp_high = make_checker(96, 72, 2, 10, 245);   // very high edge ratio
+    const auto crisp_med = make_checker(96, 72, 6, 30, 220);    // moderate-sharp edge ratio
+    const auto blurry_img = make_checker(96, 72, 24, 120, 130); // near-zero edge ratio
+
+    Snapshot snap;
+    snap.image_width = 96;
+    snap.image_height = 72;
+    snap.fx = 80.0;
+    snap.fy = 80.0;
+    snap.cx = 47.5;
+    snap.cy = 35.5;
+
+    auto add_cam = [&](uint32_t id, glm::dvec3 center, glm::dvec3 look_at, const lfs::core::Tensor& rgb) {
+        const auto p = root / std::format("kf_{:03}.jpg", id);
+        lfs::core::save_image_u8(p, rgb, 95);
+        CameraSample c;
+        c.id = id;
+        c.timestamp = double(id) * 0.25;
+        const glm::dvec3 fwd = glm::normalize(look_at - center);
+        const glm::dvec3 up_ref = std::abs(fwd.y) < 0.9 ? glm::dvec3(0, -1, 0) : glm::dvec3(1, 0, 0);
+        const glm::dvec3 right = glm::normalize(glm::cross(fwd, up_ref));
+        const glm::dvec3 down = glm::normalize(glm::cross(fwd, right));
+        c.rotation = glm::dmat3(right, down, fwd);
+        c.center = center;
+        c.image_path = p;
+        c.image_width = 96;
+        c.image_height = 72;
+        c.image_rgb = rgb;
+        snap.cameras.push_back(std::move(c));
+    };
+
+    // 8 spatially distributed viewpoints around a 2m circle looking at origin:
+    // - id 1 (angle 0) is medium-sharp, id 2 (nearly identical pose) is VERY sharp -> spatial must pick id 2!
+    // - id 3 (angle 90) is blurry -> sharp_only must reject id 3!
+    // - ids 4..8 are sharp around the remaining angles.
+    const double R = 2.0;
+    add_cam(1, {R, 0.0, 0.0}, {0, 0, 0}, crisp_med);
+    add_cam(2, {R + 0.01, 0.01, 0.0}, {0, 0, 0}, crisp_high);
+    add_cam(3, {0.0, 0.0, R}, {0, 0, 0}, blurry_img);
+    add_cam(4, {-R, 0.0, 0.0}, {0, 0, 0}, crisp_high);
+    add_cam(5, {0.0, 0.0, -R}, {0, 0, 0}, crisp_high);
+    add_cam(6, {R * 0.707, 0.0, R * 0.707}, {0, 0, 0}, crisp_high);
+    add_cam(7, {-R * 0.707, 0.0, R * 0.707}, {0, 0, 0}, crisp_high);
+    add_cam(8, {-R * 0.707, 0.0, -R * 0.707}, {0, 0, 0}, crisp_high);
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = true;
+    opts.min_sharpness_ratio = 0.50f;
+    opts.spatial_select = true;
+    opts.max_overlap_pct = 75.0f;
+
+    std::unordered_map<uint32_t, float> cache;
+    const auto prop = proposeDatasetKeyframes(snap, opts, &cache);
+    EXPECT_EQ(prop.total_keyframes, 8u);
+    EXPECT_EQ(cache.size(), 8u);
+    EXPECT_GE(prop.blurry_rejected, 1u);
+    EXPECT_GT(prop.median_sharpness, 0.0f);
+
+    const std::unordered_set<uint32_t> kept(prop.selected_camera_ids.begin(), prop.selected_camera_ids.end());
+    EXPECT_FALSE(kept.contains(3u)); // blurry frame rejected
+    EXPECT_TRUE(kept.contains(2u));  // sharper of the overlapping pair wins
+    EXPECT_FALSE(kept.contains(1u)); // less-sharp duplicate at same pose skipped
+
+    // Verify target_max_frames = 4 selects exactly 4 well-spread cameras and honors buildLoadedSceneFromSnapshot().
+    opts.target_max_frames = 4;
+    const auto prop4 = proposeDatasetKeyframes(snap, opts, &cache);
+    EXPECT_EQ(prop4.proposed_keyframes, 4u);
+    EXPECT_EQ(prop4.selected_camera_ids.size(), 4u);
+
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "handoff", {}, opts, &cache);
+    EXPECT_EQ(handoff.camera_count, 4u);
+}
+
+TEST(SlamQualityPolish, ProposeDatasetKeyframesGroupsDualLensRigPairsAtomically) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_propose_rig_pairs";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    auto make_tex = [](bool sharp) {
+        auto t = lfs::core::Tensor::empty({64, 64, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* p = t.ptr<uint8_t>();
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const uint8_t v = sharp ? ((((x / 2) + (y / 2)) & 1) ? 240 : 15) : 128;
+                const size_t idx = (size_t(y) * 64 + size_t(x)) * 3;
+                p[idx] = p[idx + 1] = p[idx + 2] = v;
+            }
+        }
+        return t;
+    };
+    const auto sharp_rgb = make_tex(true);
+    const auto flat_rgb = make_tex(false);
+
+    Snapshot snap;
+    snap.lens_count = 2;
+    snap.image_width = 64;
+    snap.image_height = 64;
+    for (uint64_t pair = 0; pair < 4; ++pair) {
+        const bool is_blurry_pair = (pair == 1);
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            const uint32_t id = static_cast<uint32_t>(pair * 2 + lens + 1);
+            const auto p = root / std::format("rig_{}_{}.jpg", pair, lens);
+            lfs::core::save_image_u8(p, is_blurry_pair ? flat_rgb : sharp_rgb, 95);
+            CameraSample c;
+            c.id = id;
+            c.pair_index = pair;
+            c.lens_index = lens;
+            c.rotation = glm::dmat3(1.0);
+            c.center = glm::dvec3(double(pair) * 2.0, 0.0, 0.0);
+            c.image_path = p;
+            c.image_width = 64;
+            c.image_height = 64;
+            c.colmap_model_id = 5;
+            c.colmap_width = 64;
+            c.colmap_height = 64;
+            c.colmap_params = {30.0, 30.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+            c.image_rgb = is_blurry_pair ? flat_rgb : sharp_rgb;
+            snap.cameras.push_back(std::move(c));
+        }
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = true;
+    opts.min_sharpness_ratio = 0.50f;
+    opts.spatial_select = false;
+    const auto prop = proposeDatasetKeyframes(snap, opts);
+    EXPECT_EQ(prop.total_keyframes, 4u);
+    EXPECT_EQ(prop.blurry_rejected, 1u);
+    EXPECT_EQ(prop.proposed_keyframes, 3u);
+    EXPECT_EQ(prop.selected_camera_ids.size(), 6u); // 3 pairs * 2 lenses
+    const std::unordered_set<uint32_t> kept(prop.selected_camera_ids.begin(), prop.selected_camera_ids.end());
+    EXPECT_FALSE(kept.contains(3u));
+    EXPECT_FALSE(kept.contains(4u));
+}
+
+TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffSupplementsSparseBackgroundLandmarks) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_zerocopy_sparse_bg";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    auto rgb = lfs::core::Tensor::full({48, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    Snapshot snap;
+    snap.image_width = 64;
+    snap.image_height = 48;
+    snap.fx = 50.0;
+    snap.fy = 50.0;
+    snap.cx = 31.5;
+    snap.cy = 23.5;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto p = root / std::format("c_{}.jpg", i);
+        lfs::core::save_image_u8(p, rgb, 90);
+        CameraSample c;
+        c.id = i + 1;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.5, 0.0, 0.0);
+        c.image_path = p;
+        c.image_width = 64;
+        c.image_height = 48;
+        snap.cameras.push_back(std::move(c));
+    }
+
+    constexpr size_t kDense = 1000;
+    std::vector<float> d_pts(kDense * 3), d_col(kDense * 3, 0.5f), d_nrm(kDense * 3, 0.0f);
+    for (size_t i = 0; i < kDense; ++i) {
+        d_pts[3 * i + 0] = float(i % 20) * 0.05f;
+        d_pts[3 * i + 1] = float((i / 20) % 20) * 0.05f;
+        d_pts[3 * i + 2] = 1.5f + float(i / 400) * 0.05f;
+        d_nrm[3 * i + 2] = -1.0f;
+    }
+    snap.depth_points = lfs::core::Tensor::from_vector(d_pts, {kDense, 3}, lfs::core::Device::CPU);
+    snap.depth_colors = lfs::core::Tensor::from_vector(d_col, {kDense, 3}, lfs::core::Device::CPU);
+    snap.depth_normals = lfs::core::Tensor::from_vector(d_nrm, {kDense, 3}, lfs::core::Device::CPU);
+
+    // 4 well-triangulated far-background sparse landmarks beyond dense depth range (z = 4.0)
+    std::vector<float> s_pts, s_col, s_par;
+    std::vector<int32_t> s_trk;
+    for (int i = 0; i < 4; ++i) {
+        s_pts.insert(s_pts.end(), {0.5f + float(i) * 0.02f, 0.0f, 4.0f});
+        s_col.insert(s_col.end(), {0.2f, 0.8f, 0.2f});
+        s_trk.push_back(8);
+        s_par.push_back(5.0f);
+    }
+    snap.points = lfs::core::Tensor::from_vector(s_pts, {4, 3}, lfs::core::Device::CPU);
+    snap.colors = lfs::core::Tensor::from_vector(s_col, {4, 3}, lfs::core::Device::CPU);
+    snap.point_track_lengths = lfs::core::Tensor::from_vector(s_trk, {4}, lfs::core::Device::CPU);
+    snap.point_parallax_deg = lfs::core::Tensor::from_vector(s_par, {4}, lfs::core::Device::CPU);
+
+    PointCloudPruneOptions prune_opts;
+    prune_opts.enable_geometry_pruning = false;
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "cache", prune_opts);
+    EXPECT_EQ(handoff.point_count, kDense + 4u);
+}
+
+TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTarget) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_posthoc_traj_select";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    auto rgb = lfs::core::Tensor::full({48, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    // Create a placeholder source video file path so video-capture Auto ~2 fps budgeting activates,
+    // while each tracked sample points to a real source image file for zero-ffmpeg verification.
+    const auto fake_video = root / "clip.mp4";
+    {
+        std::ofstream ofs(fake_video, std::ios::binary);
+        ofs << "placeholder";
+    }
+
+    Snapshot snap;
+    snap.source_video_path = fake_video;
+    snap.image_width = 64;
+    snap.image_height = 48;
+    snap.fx = 50.0;
+    snap.fy = 50.0;
+    snap.cx = 31.5;
+    snap.cy = 23.5;
+
+    // 60 tracked trajectory samples spanning 10.0 s (6 fps) along a 360-deg orbit,
+    // with only 4 SLAM keyframes (1 of which is blurry) and 5 blurry trajectory frames.
+    constexpr size_t kTracked = 60;
+    for (size_t i = 0; i < kTracked; ++i) {
+        const auto img_path = root / std::format("trk_{:03}.jpg", i);
+        lfs::core::save_image_u8(img_path, rgb, 90);
+        const double t = (double(i) / double(kTracked - 1)) * 10.0;
+        const double ang = (double(i) / double(kTracked)) * 2.0 * 3.141592653589793;
+        const glm::dvec3 center(2.0 * std::cos(ang), 0.0, 2.0 * std::sin(ang));
+        const glm::dvec3 fwd = glm::normalize(-center);
+        const glm::dvec3 up(0.0, -1.0, 0.0);
+        const glm::dvec3 right = glm::normalize(glm::cross(up, fwd));
+        const glm::dvec3 down = glm::cross(fwd, right);
+        glm::dmat3 rot(1.0);
+        rot[0] = right;
+        rot[1] = down;
+        rot[2] = fwd;
+
+        const bool is_blurry = (i == 0 || i == 10 || i == 20 || i == 30 || i == 40);
+        CameraSample tr;
+        tr.id = static_cast<uint32_t>(i);
+        tr.timestamp = t;
+        tr.source_local_timestamp = t;
+        tr.source_pts = static_cast<int64_t>(i * 1000);
+        tr.rotation = rot;
+        tr.center = center;
+        tr.source_image_path = img_path;
+        tr.image_width = 64;
+        tr.image_height = 48;
+        tr.sharpness = is_blurry ? 20.0f : 80.0f;
+        snap.trajectory.push_back(tr);
+
+        if (i == 0 || i == 15 || i == 30 || i == 45) {
+            CameraSample kf = tr;
+            kf.id = static_cast<uint32_t>(snap.cameras.size() + 1);
+            kf.is_slam_keyframe = true;
+            kf.image_path = img_path;
+            snap.cameras.push_back(std::move(kf));
+        }
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = true;
+    opts.min_sharpness_ratio = 0.70f;
+    opts.spatial_select = true;
+    opts.max_overlap_pct = 85.0f;
+    opts.target_max_frames = 0; // Auto (~2 fps * 10 s = 20 frames)
+    opts.default_export_fps = 2.0f;
+
+    const auto prop_auto = proposeDatasetKeyframes(snap, opts);
+    EXPECT_EQ(prop_auto.total_keyframes, kTracked);
+    EXPECT_EQ(prop_auto.total_tracked_frames, kTracked);
+    EXPECT_EQ(prop_auto.auto_target_frames, 20u);
+    EXPECT_EQ(prop_auto.blurry_rejected, 5u);
+    EXPECT_GE(prop_auto.proposed_keyframes, 12u);
+    EXPECT_LE(prop_auto.proposed_keyframes, 20u);
+    // Blurry keyframe id=1 (i=0) must be rejected even though it is a SLAM keyframe.
+    const std::unordered_set<uint32_t> auto_kept(
+        prop_auto.selected_camera_ids.begin(), prop_auto.selected_camera_ids.end());
+    EXPECT_FALSE(auto_kept.contains(1u));
+
+    // User-specified post-hoc count = 35 (> 4 SLAM keyframes!) must return exactly 35 sharp frames.
+    opts.target_max_frames = 35;
+    const auto prop_35 = proposeDatasetKeyframes(snap, opts);
+    EXPECT_EQ(prop_35.proposed_keyframes, 35u);
+    EXPECT_EQ(prop_35.selected_camera_ids.size(), 35u);
+
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "handoff_35", {}, opts);
+    EXPECT_EQ(handoff.camera_count, 35u);
+}
+
+TEST(SlamQualityPolish, ProposeDatasetKeyframesPreservesDarkCorridorAcrossLightingTransitions) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_propose_corridor";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    Snapshot snap;
+    snap.lens_count = 2;
+    snap.image_width = 64;
+    snap.image_height = 64;
+
+    // 200 dual-lens rig pairs along a 70m walk (0.35m step):
+    // - Pairs 0..59:   dark shaded corridor (sharpness ~8.0), with single blur dips at 15 and 40 (2.8)
+    // - Pairs 60..149: bright sunlit courtyard (sharpness ~24.0), with single blur dips at 90 and 120 (8.0)
+    // - Pairs 150..199: return dark shaded corridor (sharpness ~7.5), with single blur dip at 175 (2.8)
+    constexpr size_t kPairs = 200;
+    const auto dummy_rgb = lfs::core::Tensor::full({64, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const auto img_path = root / "dummy.jpg";
+    lfs::core::save_image_u8(img_path, dummy_rgb, 90);
+    const std::unordered_set<size_t> blur_pairs{15, 40, 90, 120, 175};
+    for (size_t p = 0; p < kPairs; ++p) {
+        float sharp = (p < 60) ? 8.0f : (p < 150 ? 24.0f : 7.5f);
+        if (blur_pairs.contains(p))
+            sharp = (p < 60 || p >= 150) ? 2.8f : 8.0f;
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            CameraSample c;
+            c.id = static_cast<uint32_t>(p * 2 + lens + 1);
+            c.pair_index = p;
+            c.lens_index = lens;
+            c.timestamp = double(p) * 0.5;
+            c.rotation = glm::dmat3(1.0);
+            c.center = glm::dvec3(double(p) * 0.35, 0.0, 0.0);
+            c.image_path = img_path;
+            c.image_width = 64;
+            c.image_height = 64;
+            c.image_rgb = dummy_rgb;
+            c.colmap_model_id = 5;
+            c.colmap_width = 64;
+            c.colmap_height = 64;
+            c.colmap_params = {30.0, 30.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+            c.sharpness = sharp;
+            snap.cameras.push_back(std::move(c));
+        }
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = true;
+    opts.min_sharpness_ratio = 0.80f;
+    opts.spatial_select = true;
+    opts.max_overlap_pct = 70.0f;
+
+    const auto prop = proposeDatasetKeyframes(snap, opts);
+    EXPECT_EQ(prop.total_keyframes, kPairs);
+    EXPECT_EQ(prop.blurry_rejected, blur_pairs.size());
+
+    std::vector<size_t> kept_pairs;
+    for (const uint32_t id : prop.selected_camera_ids) {
+        if ((id - 1) % 2 == 0)
+            kept_pairs.push_back((id - 1) / 2);
+    }
+    std::sort(kept_pairs.begin(), kept_pairs.end());
+    ASSERT_GE(kept_pairs.size(), 150u);
+
+    // Every single blur dip must be rejected while both dark corridor sections remain well covered.
+    const std::unordered_set<size_t> kept_set(kept_pairs.begin(), kept_pairs.end());
+    for (const size_t bp : blur_pairs)
+        EXPECT_FALSE(kept_set.contains(bp)) << "Blurry pair " << bp << " should have been rejected";
+
+    size_t corridor1_kept = 0, corridor2_kept = 0;
+    for (const size_t p : kept_pairs) {
+        if (p < 60)
+            ++corridor1_kept;
+        else if (p >= 150)
+            ++corridor2_kept;
+    }
+    EXPECT_GE(corridor1_kept, 50u);
+    EXPECT_GE(corridor2_kept, 42u);
+
+    // No multi-meter trajectory gap anywhere along the walk (including start/end).
+    EXPECT_LE(kept_pairs.front(), 3u);
+    EXPECT_GE(kept_pairs.back(), kPairs - 4u);
+    for (size_t i = 1; i < kept_pairs.size(); ++i) {
+        const double gap_m = double(kept_pairs[i] - kept_pairs[i - 1]) * 0.35;
+        EXPECT_LE(gap_m, 1.5) << "Spatial gap between pairs " << kept_pairs[i - 1] << " and " << kept_pairs[i];
+    }
+}
+
+TEST(SlamQualityPolish, ProposeDatasetKeyframesBridgesExtendedBlurGapsToPreserveTrajectoryCoverage) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_propose_gap_bridge";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    Snapshot snap;
+    snap.lens_count = 1;
+    snap.image_width = 64;
+    snap.image_height = 64;
+
+    // 80 frames along a 28m walk (0.35m step); frames 20..55 suffer an extended soft stretch
+    // (sharpness oscillates between 2.0 and 5.0 against 20.0 outdoors) AND slider is high (1.15).
+    constexpr size_t kFrames = 80;
+    const auto dummy_rgb = lfs::core::Tensor::full({64, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const auto img_path = root / "dummy.jpg";
+    lfs::core::save_image_u8(img_path, dummy_rgb, 90);
+    for (size_t i = 0; i < kFrames; ++i) {
+        CameraSample c;
+        c.id = static_cast<uint32_t>(i + 1);
+        c.timestamp = double(i) * 0.5;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.35, 0.0, 0.0);
+        c.image_path = img_path;
+        c.image_width = 64;
+        c.image_height = 64;
+        c.image_rgb = dummy_rgb;
+        c.sharpness = (i >= 20 && i <= 55) ? (2.0f + float(i % 4)) : 20.0f;
+        snap.cameras.push_back(std::move(c));
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = true;
+    opts.min_sharpness_ratio = 1.15f; // Rejects almost everything in Step 1!
+    opts.spatial_select = false;
+
+    const auto prop = proposeDatasetKeyframes(snap, opts);
+    ASSERT_GE(prop.selected_camera_ids.size(), 10u);
+    std::vector<size_t> kept;
+    for (const uint32_t id : prop.selected_camera_ids)
+        kept.push_back(id - 1);
+    std::sort(kept.begin(), kept.end());
+
+    // Coverage guard must bridge the entire 28m walk including start, middle, and end.
+    EXPECT_LE(double(kept.front()) * 0.35, 2.5);
+    EXPECT_LE(double(kFrames - 1 - kept.back()) * 0.35, 2.5);
+    for (size_t i = 1; i < kept.size(); ++i) {
+        const double gap_m = double(kept[i] - kept[i - 1]) * 0.35;
+        EXPECT_LE(gap_m, 3.0) << "Uncovered gap between frames " << kept[i - 1] << " and " << kept[i];
+    }
+}
+
+TEST(SlamQualityPolish, AutoDynamicMaskDisabledByDefault) {
+    const lfs::slam::Options defaults;
+    EXPECT_FALSE(defaults.auto_dynamic_mask);
+}
+
+TEST(SlamQualityPolish, ExportRefusesToOverwriteSourceImagesInOutputDir) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_export_overlap_guard";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "images");
+
+    const fs::path img0 = root / "images" / "frame_000001.jpg";
+    const fs::path img1 = root / "images" / "frame_000002.jpg";
+    {
+        std::ofstream(img0, std::ios::binary) << "SOURCE_IMAGE_0";
+        std::ofstream(img1, std::ios::binary) << "SOURCE_IMAGE_1";
+    }
+
+    lfs::slam::Snapshot state;
+    state.lens_count = 1;
+    state.image_width = 640;
+    state.image_height = 480;
+    state.fx = 500.0;
+    state.fy = 500.0;
+    state.cx = 320.0;
+    state.cy = 240.0;
+
+    lfs::slam::CameraSample cam0;
+    cam0.id = 1;
+    cam0.is_slam_keyframe = true;
+    cam0.source_image_path = img0;
+    cam0.image_path = img0;
+    cam0.image_width = 640;
+    cam0.image_height = 480;
+    cam0.rotation = glm::dmat3(1.0);
+    cam0.center = glm::dvec3(0.0, 0.0, 0.0);
+
+    lfs::slam::CameraSample cam1 = cam0;
+    cam1.id = 2;
+    cam1.source_image_path = img1;
+    cam1.image_path = img1;
+    cam1.center = glm::dvec3(1.0, 0.0, 0.0);
+
+    state.cameras = {cam0, cam1};
+
+    EXPECT_THROW(lfs::slam::exportColmapDataset(state, root, 100), std::runtime_error);
+    EXPECT_TRUE(fs::is_regular_file(img0));
+    EXPECT_TRUE(fs::is_regular_file(img1));
+
+    fs::remove_all(root, ec);
+}
+
+TEST(SlamQualityPolish, InMemoryHandoffPreservesDenseMetricLidarCloudAndVisualSidecar) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_lidar_in_memory_handoff";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    // Write two tiny valid JPEG images so buildLoadedSceneFromSnapshot can inspect dimensions.
+    auto dummy_rgb = lfs::core::Tensor::empty({24, 32, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(dummy_rgb.ptr<uint8_t>(), 128, 32 * 24 * 3);
+    const fs::path img0 = root / "cam0.jpg";
+    const fs::path img1 = root / "cam1.jpg";
+    lfs::core::save_image_u8(img0, dummy_rgb, 90);
+    lfs::core::save_image_u8(img1, dummy_rgb, 90);
+
+    lfs::slam::Snapshot snap;
+    snap.lens_count = 1;
+    snap.lidar_rmse_m = 0.025;
+    snap.image_width = 32;
+    snap.image_height = 24;
+    snap.fx = 24.0;
+    snap.fy = 24.0;
+    snap.cx = 16.0;
+    snap.cy = 12.0;
+
+    // 180m linear trajectory span (like a long castle-wall walk) where relative-span 0.012*R = 2.16m
+    // would otherwise destroy >95% of flat ground points if geometry pruning were applied.
+    lfs::slam::CameraSample cam0;
+    cam0.id = 1;
+    cam0.timestamp = 0.0;
+    cam0.is_slam_keyframe = true;
+    cam0.source_image_path = img0;
+    cam0.image_path = img0;
+    cam0.image_width = 32;
+    cam0.image_height = 24;
+    cam0.rotation = glm::dmat3(1.0);
+    cam0.center = glm::dvec3(0.0, 0.0, 0.0);
+
+    lfs::slam::CameraSample cam1 = cam0;
+    cam1.id = 2;
+    cam1.timestamp = 1.0;
+    cam1.source_image_path = img1;
+    cam1.image_path = img1;
+    cam1.center = glm::dvec3(180.0, 0.0, 0.0);
+    snap.cameras = {cam0, cam1};
+
+    // 2,500 flat uniform-color ground surfels at 0.08m spacing with identical upward normals.
+    constexpr size_t kN = 2500;
+    std::vector<float> pts(kN * 3);
+    std::vector<float> nrms(kN * 3);
+    std::vector<uint8_t> cols(kN * 3, 90);
+    for (size_t i = 0; i < kN; ++i) {
+        const size_t ix = i % 50;
+        const size_t iz = i / 50;
+        pts[i * 3 + 0] = static_cast<float>(ix) * 0.08f;
+        pts[i * 3 + 1] = 1.5f;
+        pts[i * 3 + 2] = static_cast<float>(iz) * 0.08f;
+        nrms[i * 3 + 0] = 0.0f;
+        nrms[i * 3 + 1] = -1.0f;
+        nrms[i * 3 + 2] = 0.0f;
+    }
+    snap.depth_points = lfs::core::Tensor::from_vector(pts, {kN, 3}, lfs::core::Device::CPU);
+    snap.depth_normals = lfs::core::Tensor::from_vector(nrms, {kN, 3}, lfs::core::Device::CPU);
+    snap.depth_colors = lfs::core::Tensor::empty({kN, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memcpy(snap.depth_colors.ptr<uint8_t>(), cols.data(), cols.size());
+
+    // Far-field visual landmarks (Zone-B sidecar): 1 overlapping with LiDAR + 2 far tower landmarks.
+    snap.visual_points = lfs::core::Tensor::from_vector(
+        {0.08f, 1.5f, 0.08f, 50.0f, -18.0f, 30.0f, 95.0f, -22.0f, 45.0f}, {3, 3}, lfs::core::Device::CPU);
+    const std::array<uint8_t, 9> vis_cols = {100, 100, 100, 180, 170, 150, 190, 180, 160};
+    snap.visual_colors = lfs::core::Tensor::empty({3, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memcpy(snap.visual_colors.ptr<uint8_t>(), vis_cols.data(), vis_cols.size());
+
+    const auto handoff = lfs::slam::buildLoadedSceneFromSnapshot(snap, root / "cache");
+    // All 2,500 flat metric LiDAR surfels must survive intact (not collapsed to 2m voxels!).
+    EXPECT_EQ(handoff.point_count, kN);
+    const auto vis_ply = handoff.staging_root / "sparse" / "0" / "points3D_visual.ply";
+    ASSERT_TRUE(fs::is_regular_file(vis_ply));
+    auto loaded_vis = lfs::io::load_ply_point_cloud(vis_ply);
+    ASSERT_TRUE(loaded_vis.has_value());
+    EXPECT_EQ(loaded_vis->means.shape()[0], 2u);
+
+    fs::remove_all(root, ec);
+}

@@ -4,6 +4,7 @@
 #include "core/device_fault.hpp"
 #include "core/logger.hpp"
 #include "internal/cuda_stream_context.hpp"
+#include "internal/memory_pool.hpp"
 #include "internal/tensor_impl.hpp"
 #include "internal/tensor_ops.hpp"
 #include <algorithm>
@@ -134,6 +135,54 @@ namespace lfs::core {
     } // namespace
 
     // ============= Masking Operations =============
+    // These kernels scan data and mask as dense
+    // linear buffers. Non-contiguous inputs MUST go through contiguous_read /
+    // linear buffers. Non-contiguous inputs must go through contiguous_read /
+    // mutate_logical_view materialize firewalls before the linear path. Do not
+    // add a strided bypass without a matching stride-aware kernel and regression tests.
+    Tensor& Tensor::and_live_(const Tensor& live_mask) {
+        tensor_contract::require_valid(
+            *this, "and_live_", "mask", LFS_SOURCE_SITE_CURRENT());
+        tensor_contract::require_valid(
+            live_mask, "and_live_", "live mask", LFS_SOURCE_SITE_CURRENT());
+        tensor_contract::require_dtype(
+            *this, {DataType::Bool, DataType::UInt8}, "and_live_", "mask",
+            LFS_SOURCE_SITE_CURRENT());
+        tensor_contract::require_dtype(
+            live_mask, {DataType::Bool, DataType::UInt8}, "and_live_", "live mask",
+            LFS_SOURCE_SITE_CURRENT());
+        tensor_contract::require_same_device(
+            *this, live_mask, "and_live_", "mask", "live mask",
+            LFS_SOURCE_SITE_CURRENT());
+        LFS_ASSERT_MSG(shape_ == live_mask.shape(),
+                       "and_live_ requires equal mask shapes");
+
+        if (numel() == 0) {
+            return *this;
+        }
+
+        if (!is_contiguous() || !live_mask.is_contiguous()) {
+            LFS_ASSERT_MSG(false, "and_live_ requires contiguous masks");
+        }
+
+        if (device_ == Device::CUDA) {
+            pin_operands({this, &live_mask});
+            prepare_inputs_for_stream({this, &live_mask}, stream());
+            tensor_ops::launch_and_live(
+                ptr<uint8_t>(), live_mask.ptr<unsigned char>(), numel(), stream());
+            return *this;
+        }
+
+        auto* const mask_data = ptr<uint8_t>();
+        const auto* const live_data = live_mask.ptr<unsigned char>();
+        for (size_t i = 0; i < numel(); ++i) {
+            if (live_data[i] == 0) {
+                mask_data[i] = 0;
+            }
+        }
+        return *this;
+    }
+
     Tensor Tensor::masked_select(const Tensor& mask) const {
         LFS_CUDA_BREADCRUMB_STREAM("tensor.masked_select", stream());
         tensor_contract::require_valid(
@@ -149,6 +198,9 @@ namespace lfs::core {
                        std::format("masked_select cannot broadcast mask shape {} to {}",
                                    mask.shape().str(), shape_.str()));
 
+        // Materialize firewall: dense input + dense (broadcast) mask, then recurse.
+        // Without this, linear kernels scan physical storage (for example,
+        // transposed [[1,2,3],[4,5,6]] + mask T F T F F T → got [1,3,6] vs ref [1,2,6]).
         Tensor input_materialized;
         Tensor broadcast_mask;
         const Tensor* logical_mask = &mask;
@@ -195,6 +247,12 @@ namespace lfs::core {
                 tensor_ops::launch_masked_select(ptr<int64_t>(), mask.ptr<unsigned char>(),
                                                  result.ptr<int64_t>(), numel(), output_size, stream());
                 break;
+            case DataType::UInt32:
+                tensor_ops::launch_masked_select(reinterpret_cast<const int32_t*>(ptr<uint32_t>()),
+                                                 mask.ptr<unsigned char>(),
+                                                 reinterpret_cast<int32_t*>(result.ptr<uint32_t>()),
+                                                 numel(), output_size, stream());
+                break;
             case DataType::UInt8:
             case DataType::Bool:
                 tensor_ops::launch_masked_select(ptr<uint8_t>(), mask.ptr<unsigned char>(),
@@ -223,6 +281,9 @@ namespace lfs::core {
             case DataType::Int64:
                 masked_select_cpu(ptr<int64_t>(), mask.ptr<unsigned char>(), result.ptr<int64_t>(), numel());
                 break;
+            case DataType::UInt32:
+                masked_select_cpu(ptr<uint32_t>(), mask.ptr<unsigned char>(), result.ptr<uint32_t>(), numel());
+                break;
             case DataType::UInt8:
             case DataType::Bool:
                 masked_select_cpu(ptr<uint8_t>(), mask.ptr<unsigned char>(), result.ptr<uint8_t>(), numel());
@@ -249,6 +310,8 @@ namespace lfs::core {
         detail::require_scalar_representable(dtype_, value, "masked_fill_");
         const float stored_value = dtype_ == DataType::Bool && value != 0.0f ? 1.0f : value;
 
+        // In-place linear fill would clobber sibling storage on a
+        // strided view. Stage densify → fill → strided copy_from writeback.
         if (!is_contiguous()) {
             return mutate_logical_view(
                 [&](Tensor& materialized) {
@@ -267,6 +330,7 @@ namespace lfs::core {
 
         if (device_ == Device::CUDA) {
             pin_operands({this, &dense_mask});
+            prepare_inputs_for_stream({this, &dense_mask}, stream());
             switch (dtype_) {
             case DataType::Float32:
                 tensor_ops::launch_masked_fill(ptr<float>(), dense_mask.ptr<unsigned char>(),
@@ -713,6 +777,7 @@ namespace lfs::core {
         Tensor indices_int32 = indices_same_device.dtype() == DataType::Int64
                                    ? indices_same_device.to(DataType::Int32)
                                    : indices_same_device;
+        indices_int32 = indices_int32.contiguous();
         auto flat = flatten();
         Tensor result;
 
@@ -723,15 +788,15 @@ namespace lfs::core {
                 prepare_inputs_for_stream({this, &indices_int32});
             CUDAStreamGuard guard(execution_stream);
             result = empty(indices.shape(), device_, dtype_);
-            tensor_ops::launch_take(flat.ptr<float>(), indices_int32.ptr<int>(),
+            tensor_ops::launch_take(std::as_const(flat).ptr<float>(), std::as_const(indices_int32).ptr<int>(),
                                     result.ptr<float>(), flat.numel(), indices_int32.numel(), result.stream());
             // No sync - tensor operation
         } else {
             pin_operands({&flat, &indices_int32});
             result = empty(indices.shape(), device_, dtype_);
-            const float* src = flat.ptr<float>();
+            const float* src = std::as_const(flat).ptr<float>();
             float* dst = result.ptr<float>();
-            const int* idx = indices_int32.ptr<int>();
+            const int* idx = std::as_const(indices_int32).ptr<int>();
             size_t total = flat.numel();
 
             // IMPORTANT: Use sequential execution to avoid TBB threading issues with CUDA
@@ -1429,6 +1494,9 @@ namespace lfs::core {
         LFS_ASSERT_MSG(is_integer_index_dtype(idx.dtype()),
                        "index_put_ indices must be Int32 or Int64");
 
+        // Non-contiguous destinations must not be written with a dense
+        // linear scatter (overwrites allocation base / wrong cells). Contiguous
+        // offset views are safe because data_ptr() already applies storage_offset_.
         if (!is_contiguous()) {
             return mutate_logical_view(
                 [&](Tensor& materialized) {
@@ -1490,53 +1558,13 @@ namespace lfs::core {
         // Helper lambda for index_put_ implementation (fallback path)
         auto index_put_impl = [&]<typename DataT, typename IndexT>() {
             if (device_ == Device::CUDA) {
-                // Fallback: CPU roundtrip for complex cases
-                auto cpu_tensor = to(Device::CPU);
-                auto cpu_idx = idx_same_device.to(Device::CPU);
-                auto cpu_vals = vals_same_device.to(Device::CPU);
-
-                pin_operands({&cpu_tensor, &cpu_idx, &cpu_vals});
-                DataT* data = cpu_tensor.ptr<DataT>();
-                const IndexT* indices = cpu_idx.ptr<IndexT>();
-                const DataT* values = cpu_vals.ptr<DataT>();
-
-                if (is_row_assignment) {
-                    size_t row_size = 1;
-                    for (size_t i = 1; i < cpu_tensor.ndim(); ++i) {
-                        row_size *= cpu_tensor.shape()[i];
-                    }
-                    const size_t num_rows = cpu_tensor.shape()[0];
-
-                    for (size_t i = 0; i < cpu_idx.numel(); ++i) {
-                        IndexT row_idx = indices[i];
-                        if (row_idx < 0)
-                            row_idx += num_rows;
-                        if (row_idx >= 0 && row_idx < static_cast<IndexT>(num_rows)) {
-                            std::memcpy(data + row_idx * row_size,
-                                        values + i * row_size,
-                                        row_size * sizeof(DataT));
-                        }
-                    }
-                } else {
-                    const size_t num_elements = cpu_tensor.numel();
-                    for (size_t i = 0; i < cpu_idx.numel(); ++i) {
-                        IndexT pos = indices[i];
-                        if (pos < 0)
-                            pos += num_elements;
-                        if (pos >= 0 && pos < static_cast<IndexT>(num_elements)) {
-                            data[pos] = values[i];
-                        }
-                    }
-                }
-
-                // Copy back preserving capacity
-                auto result = cpu_tensor.to(device_);
-                const size_t bytes = numel() * dtype_size(dtype_);
+                pin_operands({this, &idx_same_device, &vals_same_device});
                 const cudaStream_t execution_stream =
-                    prepare_inputs_for_stream({this, &result}, stream());
-                LFS_CUDA_CHECK(cudaMemcpyAsync(data_ptr(), result.ptr<void>(), bytes,
-                                               cudaMemcpyDeviceToDevice, execution_stream));
-                LFS_CUDA_CHECK(cudaStreamSynchronize(stream()));
+                    prepare_inputs_for_stream({this, &idx_same_device, &vals_same_device}, stream());
+                const size_t rows = is_row_assignment ? shape_[0] : numel();
+                tensor_ops::launch_index_put_rows(ptr<DataT>(), idx_same_device.ptr<IndexT>(),
+                                                  vals_same_device.ptr<DataT>(), numel() / rows, rows,
+                                                  idx_same_device.numel(), execution_stream);
             } else {
                 // CPU implementation
                 pin_operands({this, &idx_same_device, &vals_same_device});
@@ -1766,22 +1794,26 @@ namespace lfs::core {
         }
 
         if (device_ == Device::CUDA) {
-            // Use CUDA kernel for counting
+            // Use CUDA kernel for counting. Route the 8-byte counter through the
+            // slab pool so we never touch the untracked classic cudaMalloc heap.
             size_t count = 0;
-            size_t* d_count = nullptr;
-            LFS_CUDA_CHECK(cudaMalloc(&d_count, sizeof(size_t)));
-            LFS_CUDA_CHECK(cudaMemset(d_count, 0, sizeof(size_t)));
+            cudaStream_t s = stream();
+            size_t* d_count = static_cast<size_t*>(
+                CudaMemoryPool::instance().allocate(sizeof(size_t), s));
+            LFS_ASSERT_MSG(d_count != nullptr,
+                           "count_nonzero failed to allocate pooled d_count");
+            LFS_CUDA_CHECK(cudaMemsetAsync(d_count, 0, sizeof(size_t), s));
 
             if (is_bool_like(dtype_)) {
-                tensor_ops::launch_count_nonzero_bool(ptr<unsigned char>(), d_count, numel(), stream());
+                tensor_ops::launch_count_nonzero_bool(ptr<unsigned char>(), d_count, numel(), s);
             } else if (dtype_ == DataType::Float32) {
-                tensor_ops::launch_count_nonzero_float(ptr<float>(), d_count, numel(), stream());
+                tensor_ops::launch_count_nonzero_float(ptr<float>(), d_count, numel(), s);
             }
 
             // API BOUNDARY: Sync before reading result from GPU
-            LFS_CUDA_CHECK(cudaDeviceSynchronize());
+            LFS_CUDA_CHECK(cudaStreamSynchronize(s));
             LFS_CUDA_CHECK(cudaMemcpy(&count, d_count, sizeof(size_t), cudaMemcpyDeviceToHost));
-            LFS_CUDA_CHECK(cudaFree(d_count));
+            CudaMemoryPool::instance().deallocate(d_count, s);
 
             return count;
         } else {
@@ -1839,36 +1871,20 @@ namespace lfs::core {
 
         // Special case for 1D tensors
         if (n_dims == 1) {
-            // Allocate MAXIMUM size to prevent buffer overflow from Thrust/CUB mismatch
-            auto temp = empty({numel()}, device_, DataType::Int64);
-            size_t actual_count = count; // Start with Thrust's count
+            // count_nonzero and the selection use the same `!= 0` predicate, so
+            // the result holds exactly `count` indices. A numel()-sized buffer
+            // kept 8 bytes per input element alive for a sparse mask.
+            auto temp = empty({count}, device_, DataType::Int64);
 
             if (device_ == Device::CUDA) {
-                // Get ACTUAL count from CUB (not Thrust which may differ!)
-                if (is_bool_like(dtype_)) {
-                    actual_count = tensor_ops::launch_nonzero_bool(ptr<unsigned char>(),
-                                                                   reinterpret_cast<int64_t*>(temp.data_ptr()),
-                                                                   numel(), numel(), stream());
-                } else {
-                    actual_count = tensor_ops::launch_nonzero(ptr<float>(),
-                                                              reinterpret_cast<int64_t*>(temp.data_ptr()),
-                                                              numel(), numel(), stream());
-                }
-
-                // DEBUG: Check count mismatch
-                if (actual_count != count) {
-                    LOG_DEBUG("nonzero() count mismatch: Thrust={}, CUB={}, numel={}", count, actual_count, numel());
-                }
-
-                // Slice to actual size - slice is [start, end) exclusive on end
-                if (actual_count < numel()) {
-                    if (actual_count > 0) {
-                        temp = temp.slice(0, 0, actual_count);
-                    } else {
-                        temp = empty({0}, device_, DataType::Int64);
-                    }
-                }
-                // No sync - tensor operation
+                const size_t selected = is_bool_like(dtype_)
+                                            ? tensor_ops::launch_nonzero_bool(ptr<unsigned char>(),
+                                                                              reinterpret_cast<int64_t*>(temp.data_ptr()),
+                                                                              numel(), count, stream())
+                                            : tensor_ops::launch_nonzero(ptr<float>(),
+                                                                         reinterpret_cast<int64_t*>(temp.data_ptr()),
+                                                                         numel(), count, stream());
+                LFS_ASSERT_MSG(selected == count, "nonzero selected a different count than count_nonzero");
             } else {
                 int64_t* indices = reinterpret_cast<int64_t*>(temp.data_ptr());
                 size_t write_idx = 0;
@@ -1896,21 +1912,11 @@ namespace lfs::core {
                     }
                 }
 
-                // Update actual_count from write_idx (CPU path)
-                actual_count = write_idx;
+                LFS_ASSERT_MSG(write_idx == count, "nonzero selected a different count than count_nonzero");
             }
 
-            // Slice to actual size (same as CUDA path does at lines 948-954)
-            if (actual_count < numel()) {
-                if (actual_count > 0) {
-                    temp = temp.slice(0, 0, actual_count);
-                } else {
-                    temp = empty({0}, device_, DataType::Int64);
-                }
-            }
-
-            // Reshape to (actual_count, 1) to match PyTorch
-            return temp.reshape({static_cast<int>(actual_count), 1});
+            // Reshape to (count, 1) to match PyTorch
+            return temp.reshape({static_cast<int>(count), 1});
         }
 
         // Multi-dimensional case
@@ -2076,8 +2082,8 @@ namespace lfs::core {
         if (device_ == Device::CUDA) {
             float value;
             LFS_CUDA_CHECK_MSG(
-                cudaMemcpy(&value, ptr<float>() + linear_idx, sizeof(float),
-                           cudaMemcpyDeviceToHost),
+                memcpy_ordered(&value, ptr<float>() + linear_idx, sizeof(float),
+                               cudaMemcpyDeviceToHost, stream()),
                 "Tensor::at readback (bytes={}, linear_index={}, tensor_shape={}, "
                 "source_pointer={})",
                 sizeof(float), linear_idx, shape_.str(),
@@ -2100,8 +2106,8 @@ namespace lfs::core {
 
         if (t.numel() > 0 && data.data() != nullptr) {
             if (device == Device::CUDA) {
-                LFS_CUDA_CHECK(cudaMemcpy(t.data_ptr(), data.data(), t.bytes(),
-                                          cudaMemcpyHostToDevice));
+                LFS_CUDA_CHECK(memcpy_ordered(t.data_ptr(), data.data(), t.bytes(),
+                                              cudaMemcpyHostToDevice, t.stream()));
             } else {
                 std::memcpy(t.data_ptr(), data.data(), t.bytes());
             }
@@ -2159,8 +2165,8 @@ namespace lfs::core {
 
         if (device_ == Device::CUDA) {
             LFS_CUDA_CHECK_MSG(
-                cudaMemcpy(ptr<unsigned char>() + linear_idx, &val, 1,
-                           cudaMemcpyHostToDevice),
+                memcpy_ordered(ptr<unsigned char>() + linear_idx, &val, 1,
+                               cudaMemcpyHostToDevice, stream()),
                 "Tensor::set_bool upload (bytes=1, linear_index={}, tensor_shape={}, value={})",
                 linear_idx, shape_.str(), value);
         } else {
@@ -2187,8 +2193,8 @@ namespace lfs::core {
         if (device_ == Device::CUDA) {
             unsigned char val;
             LFS_CUDA_CHECK_MSG(
-                cudaMemcpy(&val, ptr<unsigned char>() + linear_idx, 1,
-                           cudaMemcpyDeviceToHost),
+                memcpy_ordered(&val, ptr<unsigned char>() + linear_idx, 1,
+                               cudaMemcpyDeviceToHost, stream()),
                 "Tensor::get_bool readback (bytes=1, linear_index={}, tensor_shape={})",
                 linear_idx, shape_.str());
             return val != 0;
@@ -2272,6 +2278,12 @@ namespace lfs::core {
                                                   mask_.ptr<unsigned char>(), other.ptr<int64_t>(),
                                                   tensor_->numel(), other.numel(), tensor_->stream());
                 break;
+            case DataType::UInt32:
+                tensor_ops::launch_masked_scatter(
+                    reinterpret_cast<int32_t*>(const_cast<Tensor*>(tensor_)->ptr<uint32_t>()),
+                    mask_.ptr<unsigned char>(), reinterpret_cast<const int32_t*>(other.ptr<uint32_t>()),
+                    tensor_->numel(), other.numel(), tensor_->stream());
+                break;
             case DataType::UInt8:
             case DataType::Bool:
                 tensor_ops::launch_masked_scatter(const_cast<Tensor*>(tensor_)->ptr<uint8_t>(),
@@ -2299,6 +2311,10 @@ namespace lfs::core {
             case DataType::Int64:
                 masked_scatter_cpu(const_cast<Tensor*>(tensor_)->ptr<int64_t>(), mask,
                                    other.ptr<int64_t>(), tensor_->numel());
+                break;
+            case DataType::UInt32:
+                masked_scatter_cpu(const_cast<Tensor*>(tensor_)->ptr<uint32_t>(), mask,
+                                   other.ptr<uint32_t>(), tensor_->numel());
                 break;
             case DataType::UInt8:
             case DataType::Bool:
@@ -2395,6 +2411,7 @@ namespace lfs::core {
         LFS_ASSERT_MSG(new_size <= state_->capacity,
                        std::format("append_gather needs capacity {}, but only {} is reserved",
                                    new_size, state_->capacity));
+        commit_rows(new_size);
 
         // Calculate row size (all elements in dims 1+)
         size_t row_size = 1;
@@ -2523,6 +2540,7 @@ namespace lfs::core {
                 "append_zeros() requires sufficient capacity: current={}, n_rows={}, new_size={}, capacity={}",
                 current_size, n_rows, new_size, state_->capacity));
         }
+        commit_rows(new_size);
 
         // Calculate row size in elements
         size_t row_size = 1;
@@ -2592,6 +2610,24 @@ namespace lfs::core {
         LOG_DEBUG("append_zeros: grew tensor from {} to {} rows (capacity: {})",
                   state_->logical_size - n_rows, state_->logical_size, state_->capacity);
 
+        return *this;
+    }
+
+    Tensor& Tensor::truncate_rows(const size_t n_rows) {
+        materialize_if_deferred();
+        LFS_ASSERT_MSG(is_valid() && shape_.rank() > 0 && n_rows <= shape_[0] && is_contiguous(),
+                       std::format("truncate_rows({}) needs a contiguous tensor with at least that many rows "
+                                   "(shape={})",
+                                   n_rows, shape_.str()));
+        if (n_rows == shape_[0]) {
+            return *this;
+        }
+        if (state_->logical_size > 0) {
+            state_->logical_size = n_rows;
+        }
+        auto new_shape = shape_.dims();
+        new_shape[0] = n_rows;
+        shape_ = TensorShape(new_shape);
         return *this;
     }
 

@@ -2,19 +2,21 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "tools/align_tool.hpp"
+#include "core/event_bridge/localization_manager.hpp"
+#include "core/number_format.hpp"
 #include "core/services.hpp"
-#include "gui/gui_focus_state.hpp"
-#include "internal/viewport.hpp"
-#include "rendering/coordinate_conventions.hpp"
-#include "rendering/rendering.hpp"
+#include "gui/string_keys.hpp"
+#include "operator/operator_registry.hpp"
+#include "operator/ops/align_ops.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
+#include "point_pick_overlay.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
+#include "scene/scene_manager.hpp"
 #include "theme/theme.hpp"
-#include <SDL3/SDL.h>
 #include <algorithm>
-#include <cmath>
-#include <optional>
-#include <string_view>
+#include <array>
+#include <cstdio>
 
 namespace lfs::vis::tools {
 
@@ -26,331 +28,426 @@ namespace lfs::vis::tools {
     }
 
     void AlignTool::shutdown() {
+        setEnabled(false);
+        if (op::operators().activeModalId() == op::to_string(op::BuiltinOp::AlignPickPoint)) {
+            op::operators().cancelModalOperator();
+        }
+        restoreGridIfNeeded();
         tool_context_ = nullptr;
-        services().clearAlignPickedPoints();
+        services().alignPointPick().clearPickedPoints();
     }
 
-    void AlignTool::update([[maybe_unused]] const ToolContext& ctx) {}
+    void AlignTool::forceGridOn() {
+        if (!tool_context_) {
+            return;
+        }
+        auto* const rm = tool_context_->getRenderingManager();
+        if (!rm) {
+            return;
+        }
+        auto settings = rm->getSettings();
+        saved_show_grid_ = settings.show_grid;
+        user_changed_grid_ = false;
+        if (!settings.show_grid) {
+            settings.show_grid = true;
+            rm->updateSettings(settings);
+            rm->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
+        }
+        grid_override_active_ = true;
+    }
+
+    void AlignTool::restoreGridIfNeeded() {
+        if (!grid_override_active_) {
+            return;
+        }
+        grid_override_active_ = false;
+        if (user_changed_grid_ || !tool_context_) {
+            return;
+        }
+        auto* const rm = tool_context_->getRenderingManager();
+        if (!rm) {
+            return;
+        }
+        auto settings = rm->getSettings();
+        if (settings.show_grid != saved_show_grid_) {
+            settings.show_grid = saved_show_grid_;
+            rm->updateSettings(settings);
+            rm->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
+        }
+    }
+
+    void AlignTool::update(const ToolContext& ctx) {
+        if ((isEnabled() && op::operators().isModal(op::BuiltinOp::AlignPickPoint)) ||
+            op::operators().isModal(op::BuiltinOp::ModelAlignment)) {
+            op::ModalEvent event{};
+            event.type = op::ModalEvent::Type::NONE;
+            op::operators().dispatchModalEvent(event);
+        }
+        auto* const rm = ctx.getRenderingManager();
+        const auto* alignment = op::ModelAlignmentOperator::active();
+        const auto& state = alignment ? alignment->pointState() : services().alignPointPick();
+        const bool has_status = state.getStatusMessage() != nullptr;
+        if (had_align_status_ && !has_status && rm) {
+            rm->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
+        }
+        had_align_status_ = has_status;
+
+        if (!isEnabled() || !grid_override_active_ || user_changed_grid_) {
+            return;
+        }
+        if (!rm) {
+            return;
+        }
+        if (!rm->getSettings().show_grid) {
+            user_changed_grid_ = true;
+        }
+    }
 
     namespace {
+        lfs::rendering::OverlayColor alignmentPairColor(const size_t slot) {
+            using lfs::rendering::OverlayColor;
+            static constexpr std::array pair_colors{
+                OverlayColor{0.30f, 0.79f, 1.00f, 1.0f}, // cyan
+                OverlayColor{1.00f, 0.71f, 0.24f, 1.0f}, // amber
+                OverlayColor{0.82f, 0.58f, 1.00f, 1.0f}, // violet
+                OverlayColor{0.51f, 0.88f, 0.39f, 1.0f}, // lime
+                OverlayColor{1.00f, 0.46f, 0.62f, 1.0f}, // rose
+                OverlayColor{0.20f, 0.86f, 0.69f, 1.0f}, // mint
+                OverlayColor{1.00f, 0.91f, 0.37f, 1.0f}, // yellow
+                OverlayColor{0.52f, 0.65f, 1.00f, 1.0f}, // blue
+                OverlayColor{1.00f, 0.53f, 0.30f, 1.0f}, // orange
+                OverlayColor{0.96f, 0.57f, 0.94f, 1.0f}, // magenta
+            };
 
-        [[nodiscard]] lfs::rendering::OverlayColor toOverlay(const auto& c) {
-            return {c.x, c.y, c.z, c.w};
+            return pair_colors[slot % pair_colors.size()];
         }
 
-        [[nodiscard]] lfs::rendering::OverlayColor toOverlay(const auto& c, float alpha) {
-            return {c.x, c.y, c.z, alpha};
+        void drawAlignmentPairs(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& projection,
+                                const op::ModelAlignmentOperator& alignment, SplitViewPanelId panel, float label_size) {
+            const auto& points = alignment.pointState().getPickedPoints();
+            const auto selected = alignment.pointState().getSelectedPoint();
+            const auto& slots = alignment.pairColorSlots();
+            for (size_t i = 0; i < points.size(); ++i) {
+                const auto side = alignment.pendingPairOnRight() && i + 1 == points.size() ? 1u : i % 2;
+                if (splitViewPanelIndex(panel) != side)
+                    continue;
+                const auto pair = i / 2;
+                const auto color = alignmentPairColor(pair < slots.size() ? slots[pair] : pair);
+                drawPointMarker(overlay, projection, points[i], selected && *selected / 2 == static_cast<int>(pair),
+                                color, label_size, std::to_string(pair + 1), true);
+            }
         }
 
-        [[nodiscard]] lfs::rendering::ScreenOverlayRenderer* getOverlayRenderer(const ToolContext& ctx) {
-            auto* const rm = ctx.getRenderingManager();
-            return rm ? rm->getScreenOverlayRenderer() : nullptr;
-        }
-
-        struct PanelProjection {
-            lfs::vis::RenderingManager::ViewerPanelInfo info{};
-            Viewport viewport;
-            float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
-            bool orthographic = false;
-            float ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
-            float screen_scale_x = 1.0f;
-            float screen_scale_y = 1.0f;
-        };
-
-        [[nodiscard]] std::optional<PanelProjection> resolvePanelProjection(const ToolContext& ctx,
-                                                                            const glm::vec2& screen_point,
-                                                                            const float fallback_focal_length_mm) {
-            auto* const rm = ctx.getRenderingManager();
-            if (!rm) {
-                return std::nullopt;
+        void drawEdgeLengthLabels(lfs::rendering::ScreenOverlayRenderer& overlay,
+                                  const PanelProjection& panel_proj,
+                                  const std::vector<glm::vec3>& points,
+                                  const lfs::rendering::OverlayColor& text_color,
+                                  const float label_size) {
+            if (points.size() < 2) {
+                return;
             }
 
-            const auto& bounds = ctx.getViewportBounds();
-            const glm::vec2 viewport_pos(bounds.x, bounds.y);
-            const glm::vec2 viewport_size(bounds.width, bounds.height);
-            const auto panel_info = rm->resolveViewerPanel(
-                ctx.getViewport(),
-                viewport_pos,
-                viewport_size,
-                screen_point);
-            if (!panel_info || !panel_info->valid()) {
-                return std::nullopt;
+            std::vector<ProjectedScreen> screens;
+            screens.reserve(points.size());
+            for (const auto& p : points) {
+                screens.push_back(projectToScreenChecked(panel_proj, p));
             }
 
-            PanelProjection proj{};
-            proj.info = *panel_info;
-            const auto settings = rm->getSettings();
-            proj.focal_length_mm = settings.focal_length_mm;
-            if (proj.focal_length_mm <= 0.0f) {
-                proj.focal_length_mm = fallback_focal_length_mm;
+            glm::vec2 centroid_screen(0.0f);
+            int valid_count = 0;
+            for (const auto& s : screens) {
+                if (s.valid) {
+                    centroid_screen += s.pos;
+                    ++valid_count;
+                }
             }
-            proj.orthographic = settings.orthographic;
-            proj.ortho_scale = settings.ortho_scale;
-
-            proj.viewport = *panel_info->viewport;
-            proj.viewport.windowSize = {panel_info->render_width, panel_info->render_height};
-            proj.screen_scale_x = panel_info->width / static_cast<float>(std::max(panel_info->render_width, 1));
-            proj.screen_scale_y = panel_info->height / static_cast<float>(std::max(panel_info->render_height, 1));
-            return proj;
-        }
-
-        [[nodiscard]] glm::vec2 screenToRender(const PanelProjection& proj, const glm::vec2& screen_point) {
-            const float scale_x =
-                static_cast<float>(proj.info.render_width) / std::max(proj.info.width, 1.0f);
-            const float scale_y =
-                static_cast<float>(proj.info.render_height) / std::max(proj.info.height, 1.0f);
-            return {(screen_point.x - proj.info.x) * scale_x,
-                    (screen_point.y - proj.info.y) * scale_y};
-        }
-
-        [[nodiscard]] glm::vec2 renderToScreen(const PanelProjection& proj, const glm::vec2& render_point) {
-            return {proj.info.x + render_point.x * proj.screen_scale_x,
-                    proj.info.y + render_point.y * proj.screen_scale_y};
-        }
-
-        [[nodiscard]] glm::vec2 projectToScreen(const PanelProjection& proj, const glm::vec3& world_pos) {
-            const auto projected = lfs::rendering::projectWorldPoint(
-                proj.viewport.camera.R,
-                proj.viewport.camera.t,
-                proj.viewport.windowSize,
-                world_pos,
-                proj.focal_length_mm,
-                proj.orthographic,
-                proj.ortho_scale);
-            if (!projected) {
-                return {-1000.0f, -1000.0f};
+            if (valid_count > 0) {
+                centroid_screen /= static_cast<float>(valid_count);
             }
 
-            return renderToScreen(proj, glm::vec2(projected->x, projected->y));
+            const size_t n = points.size();
+            for (size_t i = 0; i < n; ++i) {
+                const size_t j = (i + 1) % n;
+                if (!screens[i].valid || !screens[j].valid) {
+                    continue;
+                }
+                if (n == 2 && i > 0) {
+                    break;
+                }
+
+                const glm::vec2 mid = (screens[i].pos + screens[j].pos) * 0.5f;
+                glm::vec2 outward = mid - centroid_screen;
+                const float outward_len = glm::length(outward);
+                if (outward_len > 1e-3f) {
+                    outward = outward / outward_len * 10.0f;
+                } else {
+                    outward = glm::vec2(0.0f, -10.0f);
+                }
+                const glm::vec2 label_pos = mid + outward;
+                const float len = glm::length(points[j] - points[i]);
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(len));
+                drawLabel(overlay, label_pos, buf, text_color, label_size);
+            }
+        }
+
+        void drawTrianglePreview(lfs::rendering::ScreenOverlayRenderer& overlay,
+                                 const PanelProjection& panel_proj,
+                                 const glm::vec3& p0,
+                                 const glm::vec3& p1,
+                                 const glm::vec3& p2,
+                                 const glm::vec3& camera_pos,
+                                 const float label_size,
+                                 const bool filled,
+                                 const std::optional<glm::mat4>& snap_target_world) {
+            const glm::vec3 v01 = p1 - p0;
+            const glm::vec3 v02 = p2 - p0;
+            const glm::vec3 cross_v = glm::cross(v01, v02);
+            const float cross_len = glm::length(cross_v);
+            if (cross_len <= 1e-6f) {
+                return;
+            }
+
+            glm::vec3 normal = cross_v / cross_len;
+            const glm::vec3 center = (p0 + p1 + p2) / 3.0f;
+            if (services().getAlignPreviewEnabled()) {
+                if (normal.y < 0.0f)
+                    normal = -normal;
+            } else {
+                op::faceNormalTowardCamera(normal, center, camera_pos);
+            }
+
+            bool snapped = false;
+            if (services().getAlignAxisSnapEnabled() && snap_target_world) {
+                snapped = op::snapAlignNormalToNodeAxes(normal, *snap_target_world);
+            }
+
+            const float line_length = glm::max(glm::length(v01) * 0.5f, 0.1f);
+            const glm::vec3 normal_end = center + normal * line_length;
+
+            if (!projectToScreenChecked(panel_proj, p0).valid ||
+                !projectToScreenChecked(panel_proj, p1).valid ||
+                !projectToScreenChecked(panel_proj, p2).valid ||
+                !projectToScreenChecked(panel_proj, normal_end).valid) {
+                return;
+            }
+            const glm::vec2 center_screen = projectToScreen(panel_proj, center);
+            const glm::vec2 normal_screen = projectToScreen(panel_proj, normal_end);
+            const glm::vec2 p0_screen = projectToScreen(panel_proj, p0);
+            const glm::vec2 p1_screen = projectToScreen(panel_proj, p1);
+            const glm::vec2 p2_screen = projectToScreen(panel_proj, p2);
+
+            constexpr lfs::rendering::OverlayColor YELLOW{1.0f, 1.0f, 0.0f, 1.0f};
+            constexpr lfs::rendering::OverlayColor TRI_RED{1.0f, 0.0f, 0.0f, 200.0f / 255.0f};
+            constexpr lfs::rendering::OverlayColor TRI_GREEN{0.0f, 1.0f, 0.0f, 200.0f / 255.0f};
+            constexpr lfs::rendering::OverlayColor TRI_BLUE{0.0f, 0.0f, 1.0f, 200.0f / 255.0f};
+
+            const auto& t = theme();
+            const auto up_color = snapped ? toOverlay(t.palette.primary) : YELLOW;
+
+            if (filled) {
+                overlay.addTriangleFilled(p0_screen, p1_screen, p2_screen, toOverlay(t.palette.info, 0.15f));
+            }
+
+            overlay.addLine(center_screen, normal_screen, up_color, 4.0f);
+            overlay.addCircleFilled(normal_screen, 10.0f, up_color);
+            drawLabel(overlay, {normal_screen.x + 12.0f, normal_screen.y - 8.0f},
+                      LOC(lichtfeld::Strings::Align::UP), up_color, label_size);
+            if (snapped) {
+                drawLabel(overlay, {normal_screen.x + 12.0f, normal_screen.y + label_size + 2.0f},
+                          LOC(lichtfeld::Strings::Align::SNAPPED), up_color, label_size);
+            }
+
+            if (services().getAlignEdgeToAxisEnabled()) {
+                // Target direction for the first edge after apply: world +X from centroid.
+                const float tick_len = glm::max(line_length * 0.75f, 0.08f);
+                const glm::vec3 x_end = center + glm::vec3(tick_len, 0.0f, 0.0f);
+                const glm::vec2 x_screen = projectToScreen(panel_proj, x_end);
+                constexpr lfs::rendering::OverlayColor X_COLOR{1.0f, 0.35f, 0.35f, 1.0f};
+                overlay.addLine(center_screen, x_screen, X_COLOR, 3.0f);
+                overlay.addCircleFilled(x_screen, 7.0f, X_COLOR);
+                drawLabel(overlay, {x_screen.x + 10.0f, x_screen.y - 6.0f}, "X", X_COLOR, label_size);
+            }
+
+            overlay.addLine(p0_screen, p1_screen, TRI_RED, 2.0f);
+            overlay.addLine(p1_screen, p2_screen, TRI_GREEN, 2.0f);
+            overlay.addLine(p2_screen, p0_screen, TRI_BLUE, 2.0f);
+
+            drawEdgeLengthLabels(overlay, panel_proj, {p0, p1, p2},
+                                 toOverlay(t.overlay.text), label_size);
         }
     } // namespace
 
-    static float calculateScreenRadius(const glm::vec3& world_pos,
-                                       const float world_radius,
-                                       const PanelProjection& panel_proj) {
-        const glm::mat4 view = panel_proj.viewport.getViewMatrix();
-        const glm::vec4 view_pos = view * glm::vec4(world_pos, 1.0f);
-        const float depth = -view_pos.z;
-
-        if (depth <= 0.0f)
-            return 0.0f;
-
-        if (panel_proj.orthographic) {
-            if (!std::isfinite(panel_proj.ortho_scale) || panel_proj.ortho_scale <= 0.0f) {
-                return 0.0f;
-            }
-            return world_radius * panel_proj.ortho_scale;
-        }
-
-        const glm::mat4 proj = panel_proj.viewport.getProjectionMatrix(panel_proj.focal_length_mm);
-        const float screen_radius = (world_radius * proj[1][1] * panel_proj.viewport.windowSize.y) / (2.0f * depth);
-        return screen_radius;
-    }
-
     void AlignTool::renderUI([[maybe_unused]] const lfs::vis::gui::UIContext& ui_ctx,
                              [[maybe_unused]] bool* p_open) {
-        if (!isEnabled() || !tool_context_)
+        if (!tool_context_)
+            return;
+        const auto* renderer = tool_context_->getRenderingManager();
+        const auto operation = renderer
+                                   ? std::dynamic_pointer_cast<const op::ModelAlignmentOperator>(
+                                         op::operators().activeCppModal(op::BuiltinOp::ModelAlignment))
+                                   : nullptr;
+        const auto* alignment = operation ? operation->session() : nullptr;
+        if (!isEnabled() && !alignment)
             return;
 
         auto* const overlay = getOverlayRenderer(*tool_context_);
         if (!overlay || !overlay->isFrameActive())
             return;
 
-        float mx = 0.0f;
-        float my = 0.0f;
-        SDL_GetMouseState(&mx, &my);
-        const glm::vec2 mouse_pos{mx, my};
-        auto* const rendering_manager = tool_context_->getRenderingManager();
-        const float fallback_focal_length_mm = rendering_manager
-                                                   ? rendering_manager->getFocalLengthMm()
-                                                   : lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
-        const bool over_gui = gui::guiFocusState().want_capture_mouse;
-
+        const auto frame = pointPickOverlayFrame(*tool_context_);
+        const auto& panel_proj = frame.panel;
+        const auto& mouse_pos = frame.mouse_pos;
         const auto& bounds = tool_context_->getViewportBounds();
-
-        const auto panel_proj_opt = resolvePanelProjection(
-            *tool_context_,
-            mouse_pos,
-            fallback_focal_length_mm);
-
-        const glm::ivec2 rendered_size = rendering_manager
-                                             ? rendering_manager->getRenderedSize()
-                                             : glm::ivec2(0, 0);
-        const int fallback_render_width =
-            rendered_size.x > 0 ? rendered_size.x : std::max(tool_context_->getViewport().windowSize.x, 1);
-        const int fallback_render_height =
-            rendered_size.y > 0 ? rendered_size.y : std::max(tool_context_->getViewport().windowSize.y, 1);
-
-        PanelProjection panel_proj_fallback{};
-        panel_proj_fallback.info.panel = SplitViewPanelId::Left;
-        panel_proj_fallback.info.viewport = &tool_context_->getViewport();
-        panel_proj_fallback.info.x = bounds.x;
-        panel_proj_fallback.info.y = bounds.y;
-        panel_proj_fallback.info.width = bounds.width;
-        panel_proj_fallback.info.height = bounds.height;
-        panel_proj_fallback.info.render_width = fallback_render_width;
-        panel_proj_fallback.info.render_height = fallback_render_height;
-        panel_proj_fallback.focal_length_mm = fallback_focal_length_mm;
-        if (rendering_manager) {
-            const auto settings = rendering_manager->getSettings();
-            panel_proj_fallback.focal_length_mm = settings.focal_length_mm;
-            panel_proj_fallback.orthographic = settings.orthographic;
-            panel_proj_fallback.ortho_scale = settings.ortho_scale;
-        }
-        panel_proj_fallback.viewport = tool_context_->getViewport();
-        panel_proj_fallback.viewport.windowSize = {fallback_render_width, fallback_render_height};
-        panel_proj_fallback.screen_scale_x = bounds.width / static_cast<float>(fallback_render_width);
-        panel_proj_fallback.screen_scale_y = bounds.height / static_cast<float>(fallback_render_height);
-
-        const PanelProjection& panel_proj = panel_proj_opt ? *panel_proj_opt : panel_proj_fallback;
 
         const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect clip(
             *overlay,
             {bounds.x, bounds.y},
             {bounds.x + bounds.width, bounds.y + bounds.height});
 
-        constexpr float SPHERE_RADIUS = 0.05f;
-        constexpr lfs::rendering::OverlayColor kShadow{0.0f, 0.0f, 0.0f, 180.0f / 255.0f};
         const auto& t = theme();
+        const float ui_scale = t.fonts.base_size / 13.0f;
         const auto SPHERE_COLOR = toOverlay(t.palette.error);
-        const auto SPHERE_OUTLINE = toOverlay(t.overlay.text);
-        const auto PREVIEW_COLOR = toOverlay(t.palette.error, 0.6f);
-        const auto CROSSHAIR_COLOR = toOverlay(t.palette.error, 0.8f);
-        const float label_size = t.fonts.base_size;
+        const float label_size = std::max(t.fonts.base_size, 14.0f * ui_scale);
 
-        const auto& picked_points = services().getAlignPickedPoints();
-
-        for (size_t i = 0; i < picked_points.size(); ++i) {
-            const glm::vec2 screen_pos = projectToScreen(panel_proj, picked_points[i]);
-            const float radius_render = calculateScreenRadius(
-                picked_points[i], SPHERE_RADIUS, panel_proj);
-            const float screen_radius =
-                glm::clamp(radius_render * glm::min(panel_proj.screen_scale_x, panel_proj.screen_scale_y), 5.0f, 50.0f);
-
-            overlay->addCircleFilled(screen_pos, screen_radius, SPHERE_COLOR, 32);
-            overlay->addCircle(screen_pos, screen_radius, SPHERE_OUTLINE, 32, 1.5f);
-
-            const char label[2] = {static_cast<char>('1' + static_cast<char>(i)), '\0'};
-            overlay->addText({screen_pos.x - 4.0f, screen_pos.y - 6.0f},
-                             label, toOverlay(t.overlay.text), label_size);
-        }
-
-        if (over_gui)
-            return;
-
-        overlay->addCircle(mouse_pos, 5.0f, CROSSHAIR_COLOR, 16, 2.0f);
-
-        if (picked_points.size() < 3 && rendering_manager) {
-            const glm::vec2 render_point = screenToRender(panel_proj, mouse_pos);
-            const float depth = rendering_manager->getDepthAtPixel(
-                static_cast<int>(render_point.x),
-                static_cast<int>(render_point.y),
-                panel_proj_opt ? std::optional<SplitViewPanelId>(panel_proj.info.panel) : std::nullopt);
-
-            if (depth > 0.0f && depth < 1e9f) {
-                const glm::vec3 preview_point = panel_proj.viewport.unprojectPixel(
-                    render_point.x,
-                    render_point.y,
-                    depth,
-                    panel_proj.focal_length_mm,
-                    panel_proj.orthographic,
-                    panel_proj.ortho_scale);
-                if (Viewport::isValidWorldPosition(preview_point)) {
-                    const glm::vec2 screen_pos = projectToScreen(panel_proj, preview_point);
-                    const float radius_render = calculateScreenRadius(
-                        preview_point, SPHERE_RADIUS, panel_proj);
-                    const float screen_radius = glm::clamp(
-                        radius_render * glm::min(panel_proj.screen_scale_x, panel_proj.screen_scale_y), 5.0f, 50.0f);
-
-                    overlay->addCircleFilled(screen_pos, screen_radius, PREVIEW_COLOR, 32);
-                    overlay->addCircle(screen_pos, screen_radius, toOverlay(t.palette.text, 0.6f), 32, 1.5f);
-
-                    const char label[2] = {static_cast<char>('1' + static_cast<char>(picked_points.size())), '\0'};
-                    overlay->addText({screen_pos.x - 4.0f, screen_pos.y - 6.0f},
-                                     label, toOverlay(t.palette.text, 0.7f), label_size);
+        const auto& state = alignment ? operation->pointState() : services().alignPointPick();
+        const auto& picked_points = state.getPickedPoints();
+        const auto selected_point = state.getSelectedPoint();
+        auto* const sm = tool_context_->getSceneManager();
+        if (alignment) {
+            // Role labels use RmlUi dp. Reserve space at the same UI scale.
+            const float role_label_space = 32.0f * getThemeDpiScale();
+            const auto& point_state = operation->pointState();
+            const bool pending_right = operation->pendingPairOnRight();
+            if (!alignment->preview) {
+                for (const auto panel : {SplitViewPanelId::Left, SplitViewPanelId::Right}) {
+                    const auto projection = pointPickOverlayFrame(*tool_context_, panel).panel;
+                    const auto& info = projection.info;
+                    const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect pane_clip(
+                        *overlay, {info.x, info.y}, {info.x + info.width, info.y + info.height});
+                    drawAlignmentPairs(*overlay, projection, *operation, panel, label_size);
                 }
-            }
-        }
-
-        if (picked_points.size() == 2 && rendering_manager) {
-            const glm::vec2 render_point = screenToRender(panel_proj, mouse_pos);
-            const float depth = rendering_manager->getDepthAtPixel(
-                static_cast<int>(render_point.x),
-                static_cast<int>(render_point.y),
-                panel_proj_opt ? std::optional<SplitViewPanelId>(panel_proj.info.panel) : std::nullopt);
-
-            if (depth > 0.0f && depth < 1e9f) {
-                const glm::vec3 p2 = panel_proj.viewport.unprojectPixel(
-                    render_point.x,
-                    render_point.y,
-                    depth,
-                    panel_proj.focal_length_mm,
-                    panel_proj.orthographic,
-                    panel_proj.ortho_scale);
-                if (Viewport::isValidWorldPosition(p2)) {
-                    const glm::vec3& p0 = picked_points[0];
-                    const glm::vec3& p1 = picked_points[1];
-
-                    const glm::vec3 v01 = p1 - p0;
-                    const glm::vec3 v02 = p2 - p0;
-                    const glm::vec3 cross_v = glm::cross(v01, v02);
-                    const float cross_len = glm::length(cross_v);
-                    if (cross_len > 1e-6f) {
-                        glm::vec3 normal = cross_v / cross_len;
-                        constexpr glm::vec3 kTargetUp(0.0f, 1.0f, 0.0f);
-                        if (glm::dot(normal, kTargetUp) < 0.0f)
-                            normal = -normal;
-
-                        const glm::vec3 center = (p0 + p1 + p2) / 3.0f;
-                        const float line_length = glm::max(glm::length(v01) * 0.5f, 0.1f);
-                        const glm::vec3 normal_end = center + normal * line_length;
-
-                        const glm::vec2 center_screen = projectToScreen(panel_proj, center);
-                        const glm::vec2 normal_screen = projectToScreen(panel_proj, normal_end);
-
-                        constexpr lfs::rendering::OverlayColor YELLOW{1.0f, 1.0f, 0.0f, 1.0f};
-                        constexpr lfs::rendering::OverlayColor TRI_RED{1.0f, 0.0f, 0.0f, 200.0f / 255.0f};
-                        constexpr lfs::rendering::OverlayColor TRI_GREEN{0.0f, 1.0f, 0.0f, 200.0f / 255.0f};
-                        constexpr lfs::rendering::OverlayColor TRI_BLUE{0.0f, 0.0f, 1.0f, 200.0f / 255.0f};
-
-                        overlay->addLine(center_screen, normal_screen, YELLOW, 4.0f);
-                        overlay->addCircleFilled(normal_screen, 10.0f, YELLOW);
-                        overlay->addText({normal_screen.x + 12.0f, normal_screen.y - 8.0f},
-                                         "UP", YELLOW, label_size);
-
-                        const glm::vec2 p0_screen = projectToScreen(panel_proj, p0);
-                        const glm::vec2 p1_screen = projectToScreen(panel_proj, p1);
-                        const glm::vec2 p2_screen = projectToScreen(panel_proj, p2);
-                        overlay->addLine(p0_screen, p1_screen, TRI_RED, 2.0f);
-                        overlay->addLine(p1_screen, p2_screen, TRI_GREEN, 2.0f);
-                        overlay->addLine(p2_screen, p0_screen, TRI_BLUE, 2.0f);
+                const auto count = picked_points.size();
+                if (pointPickHoverAvailable(frame)) {
+                    if (const auto point = operation->previewPoint(frame.mouse_pos)) {
+                        const auto& info = frame.panel.info;
+                        const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect pane_clip(
+                            *overlay, {info.x, info.y}, {info.x + info.width, info.y + info.height});
+                        drawPointPickPreview(*overlay, frame.panel, *point,
+                                             alignmentPairColor(operation->nextPointColorSlot()), label_size,
+                                             std::to_string(count / 2 + 1));
                     }
                 }
+                const auto next = count % 2 && !pending_right ? SplitViewPanelId::Right : SplitViewPanelId::Left;
+                auto projection = pointPickOverlayFrame(*tool_context_, next).panel;
+                projection.info.height -= role_label_space;
+                const char* hint = pending_right                        ? "align.pair_match_left"
+                                   : count % 2 != 0                     ? "align.pair_mobile"
+                                   : op::hasEnoughAlignmentPairs(count) ? "align.pair_ready"
+                                                                        : "align.pair_start_either";
+                drawPointPickHud(*overlay, projection, LOC(hint),
+                                 LOCF("align.pair_progress", count / 2),
+                                 point_state.getStatusMessage(),
+                                 count ? LOCF("align.pair_edit_help",
+                                              pointPickShortcut(input::Action::DELETE_SELECTED),
+                                              pointPickShortcut(input::Action::UNDO),
+                                              pointPickShortcut(input::Action::CANCEL_POLYGON))
+                                 : operation->canUndoPointEdit()
+                                     ? LOCF("align.pair_recover_help", pointPickShortcut(input::Action::UNDO))
+                                     : std::string{});
+            } else {
+                auto projection = pointPickOverlayFrame(
+                                      *tool_context_, alignment->compositePanel().value_or(SplitViewPanelId::Right))
+                                      .panel;
+                if (alignment->display_mode == op::ModelAlignmentDisplayMode::Wipe) {
+                    auto& info = projection.info;
+                    if (const auto divider = renderer->getSplitDividerScreenX({info.x, info.y}, {info.width, info.height})) {
+                        const float left_width = *divider - info.x;
+                        const float right_width = info.width - left_width;
+                        if (right_width > left_width)
+                            info.x = *divider;
+                        info.width = std::max(left_width, right_width);
+                    }
+                }
+                projection.info.height -= role_label_space;
+                drawPointPickHud(*overlay, projection, LOC("align.pair_preview"),
+                                 LOCF("align.pair_progress", picked_points.size() / 2),
+                                 &operation->feedback().summary);
+            }
+            return;
+        }
+        const bool in_review = picked_points.size() == 3;
+        const glm::vec3 camera_pos = in_review ? services().getAlignCameraPosition()
+                                               : panel_proj.viewport.camera.t;
+        const auto snap_target_world =
+            sm ? op::resolveAlignSnapTargetWorld(*sm) : std::optional<glm::mat4>{};
+
+        drawPointMarkers(*overlay, panel_proj, picked_points, selected_point, SPHERE_COLOR, label_size);
+
+        if (in_review) {
+            drawTrianglePreview(*overlay, panel_proj,
+                                picked_points[0], picked_points[1], picked_points[2],
+                                camera_pos, label_size, true, snap_target_world);
+        }
+
+        const auto cancel_key = pointPickShortcut(input::Action::CANCEL_POLYGON);
+        const auto hint = services().getAlignPreviewEnabled()
+                              ? LOCF("align.hint_preview", cancel_key)
+                          : in_review ? LOCF(lichtfeld::Strings::Align::HINT_REVIEW, cancel_key)
+                                      : LOCF(lichtfeld::Strings::Align::HINT_PICKING,
+                                             pointPickShortcut(input::Action::DELETE_SELECTED),
+                                             pointPickShortcut(input::Action::REMOVE_LAST_POINT), cancel_key);
+        drawPointPickHud(*overlay, panel_proj, hint,
+                         LOCF(lichtfeld::Strings::Align::POINTS_COUNT, lfs::core::format_count(picked_points.size())),
+                         services().alignPointPick().getStatusMessage(),
+                         in_review ? LOC(services().getAlignEdgeToAxisEnabled() ? "align.edge_on_help" : "align.edge_off_help") : "");
+
+        if (frame.over_gui)
+            return;
+
+        bool drew_live_triangle = false;
+        if (const auto hover = drawPointPickHover(*overlay, op::BuiltinOp::AlignPickPoint, frame,
+                                                  picked_points.size(),
+                                                  SPHERE_COLOR, label_size)) {
+            const auto& preview_point = *hover;
+            if (picked_points.size() == 2) {
+                drawTrianglePreview(*overlay, panel_proj,
+                                    picked_points[0], picked_points[1], preview_point,
+                                    camera_pos, label_size, false, snap_target_world);
+                drew_live_triangle = true;
             }
         }
 
-        const char* instruction = nullptr;
-        switch (picked_points.size()) {
-        case 0: instruction = "Click 1st point"; break;
-        case 1: instruction = "Click 2nd point"; break;
-        case 2: instruction = "Click 3rd point"; break;
-        default: break;
-        }
-        if (instruction) {
-            overlay->addText({mouse_pos.x + 15.0f, mouse_pos.y - 10.0f},
-                             instruction, CROSSHAIR_COLOR, label_size);
+        if (!in_review && !drew_live_triangle && picked_points.size() == 2) {
+            drawEdgeLengthLabels(*overlay, panel_proj,
+                                 {picked_points[0], picked_points[1]},
+                                 toOverlay(t.overlay.text), label_size);
         }
 
-        char count_text[16];
-        snprintf(count_text, sizeof(count_text), "Points: %zu/3", picked_points.size());
-        overlay->addTextWithShadow({bounds.x + 10.0f, bounds.y + 40.0f},
-                                   count_text, toOverlay(t.overlay.text), kShadow,
-                                   t.fonts.large_size);
+        const char* instruction_key = nullptr;
+        switch (picked_points.size()) {
+        case 0: instruction_key = lichtfeld::Strings::Align::CLICK_1ST; break;
+        case 1: instruction_key = lichtfeld::Strings::Align::CLICK_2ND; break;
+        case 2: instruction_key = lichtfeld::Strings::Align::CLICK_3RD; break;
+        default: break;
+        }
+        if (instruction_key) {
+            drawLabel(*overlay, {mouse_pos.x + 15.0f, mouse_pos.y - 10.0f},
+                      LOC(instruction_key), toOverlay(t.overlay.text), label_size);
+        }
     }
 
     void AlignTool::onEnabledChanged(bool enabled) {
-        if (!enabled) {
-            services().clearAlignPickedPoints();
+        if (tool_context_ && tool_context_->getRenderingManager())
+            tool_context_->getRenderingManager()->setExactSurfacePicking(enabled);
+        if (enabled) {
+            forceGridOn();
+        } else {
+            if (op::operators().activeModalId() == op::to_string(op::BuiltinOp::AlignPickPoint)) {
+                op::operators().cancelModalOperator();
+            }
+            restoreGridIfNeeded();
+            services().alignPointPick().clearPickedPoints();
         }
         if (tool_context_) {
             tool_context_->requestRender();

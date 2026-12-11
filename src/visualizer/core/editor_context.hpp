@@ -10,6 +10,7 @@
 #include "core/scene.hpp"
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace lfs::vis {
 
@@ -22,6 +23,21 @@ namespace lfs::vis {
 
     class SceneManager;
     class TrainerManager;
+
+    // The bound training model retains the pre-training ROI while training is active.
+    [[nodiscard]] LFS_VIS_API bool isTrainingRoi(const core::Scene& scene, const core::SceneNode& node);
+    // The dataset's untrained point cloud owns the pre-training ROI (primary) and Crop (secondary).
+    [[nodiscard]] LFS_VIS_API bool isPreTrainingPointCloud(const core::Scene& scene, const core::SceneNode& owner);
+    // That point cloud's primary volume is the training ROI: it never filters or crops the points.
+    [[nodiscard]] LFS_VIS_API bool isPointCloudRoi(const core::Scene& scene, const core::SceneNode& node);
+    // builtin.cropbox and its pre-training ROI form builtin.roi edit the primary volume; builtin.crop
+    // edits a point cloud's secondary Crop beside it.
+    [[nodiscard]] LFS_VIS_API bool isCropToolId(std::string_view id);
+    [[nodiscard]] LFS_VIS_API const char* cropToolIdForRole(core::CropRole role);
+    // The role the active crop tool edits under owner; secondary only for builtin.crop on a point cloud.
+    [[nodiscard]] LFS_VIS_API core::CropRole activeCropRole(const core::SceneNode* owner);
+    // Training ignores an ellipsoid ROI, so the dataset point cloud's primary volume cannot become one.
+    [[nodiscard]] LFS_VIS_API bool rejectsRoiEllipsoid(const core::Scene& scene, const core::SceneNode* owner, core::CropRole role);
 
     // Application editing mode
     enum class EditorMode : uint8_t {
@@ -41,7 +57,8 @@ namespace lfs::vis {
         Rotate,
         Scale,
         Mirror,
-        Align
+        Align,
+        ScaleDistance
     };
 
     // Selection sub-modes (for selection tool)
@@ -77,16 +94,11 @@ namespace lfs::vis {
         void update(const SceneManager* scene_manager, const TrainerManager* trainer_manager);
 
         // Mode queries
-        [[nodiscard]] EditorMode getMode() const { return mode_; }
-        [[nodiscard]] bool isPreTraining() const { return mode_ == EditorMode::PRE_TRAINING; }
         [[nodiscard]] bool isTraining() const { return mode_ == EditorMode::TRAINING; }
-        [[nodiscard]] bool isTrainingOrPaused() const {
-            return mode_ == EditorMode::TRAINING || mode_ == EditorMode::PAUSED;
-        }
-        [[nodiscard]] bool isFinished() const { return mode_ == EditorMode::FINISHED; }
         [[nodiscard]] bool isToolsDisabled() const {
-            return mode_ == EditorMode::TRAINING || mode_ == EditorMode::PAUSED || mode_ == EditorMode::FINISHED;
+            return vr_viewing_ || mode_ == EditorMode::TRAINING || mode_ == EditorMode::PAUSED || mode_ == EditorMode::FINISHED;
         }
+        void setVrViewing(bool enabled) { vr_viewing_ = enabled; }
         [[nodiscard]] bool isEmpty() const { return mode_ == EditorMode::EMPTY; }
 
         // Selection queries
@@ -100,13 +112,17 @@ namespace lfs::vis {
         // Capability queries
         [[nodiscard]] bool canTransformSelectedNode() const;
         [[nodiscard]] bool canSelectGaussians() const;
-        [[nodiscard]] bool hasGaussians() const { return has_gaussians_; }
         [[nodiscard]] bool forcePointCloudMode() const { return mode_ == EditorMode::PRE_TRAINING; }
 
         // Active tool management (legacy - will be removed)
         void setActiveTool(ToolType tool);
         [[nodiscard]] ToolType getActiveTool() const { return active_tool_; }
-        void validateActiveTool();
+        void armToolRestoreGuard() { tool_restore_guard_ = true; }
+        [[nodiscard]] bool consumeToolRestoreGuard() {
+            const bool armed = tool_restore_guard_;
+            tool_restore_guard_ = false;
+            return armed;
+        }
 
         // String-based operator system (Blender-style)
         void setActiveOperator(const std::string& id, const std::string& gizmo_type);
@@ -136,6 +152,16 @@ namespace lfs::vis {
         bool dispatchModalEvent(const ModalEvent& evt) const override { return modal_event_cb_ ? modal_event_cb_(evt) : false; }
 
     private:
+        bool vr_viewing_ = false;
+        std::uint64_t last_scene_generation_ = 0;
+        std::uint64_t last_selection_generation_ = 0;
+        bool last_has_scene_manager_ = false;
+        bool last_has_trainer_manager_ = false;
+        bool last_trainer_running_ = false;
+        bool last_trainer_paused_ = false;
+        bool last_trainer_finished_ = false;
+        std::size_t last_scene_node_count_ = 0;
+        bool state_initialized_ = false;
         EditorMode mode_ = EditorMode::EMPTY;
         core::NodeType selected_node_type_ = core::NodeType::SPLAT;
         ToolType active_tool_ = ToolType::None;
@@ -144,6 +170,9 @@ namespace lfs::vis {
         bool has_editable_transform_selection_ = false;
         bool has_splat_selection_ = false;
         bool has_editable_splat_selection_ = false;
+        bool has_editable_align_selection_ = false;
+        bool has_locked_align_selection_ = false;
+        bool tool_restore_guard_ = false;
         std::string transform_selection_error_;
 
         // String-based operator system

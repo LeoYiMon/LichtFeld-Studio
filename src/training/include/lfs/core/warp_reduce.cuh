@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "core/cuda/reduce_identity.cuh"
+
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <type_traits>
@@ -111,7 +113,31 @@ namespace lfs::core {
                 val = warp_reduce_sum(val);
             }
 
+            __syncthreads();
+
             return val;
+        }
+
+        // block_reduce_sum of N values at once, with two block syncs instead of 2N. Sums are valid only in thread 0.
+        template <int N>
+        __device__ void block_reduce_sum_n(float (&values)[N]) {
+            __shared__ float shared[32][N];
+            const int lane = threadIdx.x % 32;
+            const int warp_id = threadIdx.x / 32;
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                values[i] = warp_reduce_sum(values[i]);
+                if (lane == 0)
+                    shared[warp_id][i] = values[i];
+            }
+            __syncthreads();
+            if (warp_id == 0) {
+                const bool has_warp = threadIdx.x < (blockDim.x + 31) / 32;
+#pragma unroll
+                for (int i = 0; i < N; ++i)
+                    values[i] = warp_reduce_sum(has_warp ? shared[lane][i] : 0.0f);
+            }
+            __syncthreads();
         }
 
         /**
@@ -132,9 +158,11 @@ namespace lfs::core {
             __syncthreads();
 
             if (warp_id == 0) {
-                val = (threadIdx.x < (blockDim.x + 31) / 32) ? shared[lane] : -std::numeric_limits<T>::infinity();
+                val = (threadIdx.x < (blockDim.x + 31) / 32) ? shared[lane] : max_reduce_identity<T>();
                 val = warp_reduce_max(val);
             }
+
+            __syncthreads();
 
             return val;
         }
@@ -157,11 +185,109 @@ namespace lfs::core {
             __syncthreads();
 
             if (warp_id == 0) {
-                val = (threadIdx.x < (blockDim.x + 31) / 32) ? shared[lane] : std::numeric_limits<T>::infinity();
+                val = (threadIdx.x < (blockDim.x + 31) / 32) ? shared[lane] : min_reduce_identity<T>();
                 val = warp_reduce_min(val);
             }
 
+            __syncthreads();
+
             return val;
+        }
+
+        /**
+         * @brief Fused block min of float4 via __shfl_xor butterfly + one shared round.
+         *
+         * joint Adam bounds pack {u_min, -u_max, s_min, -s_max} so one
+         * min4 replace four alternating min/max block reduces (which raced on
+         * static __shared__ storage and cost 4 barriers). One barrier here;
+         * result valid in warp 0 (thread 0 reads for bounds write).
+         */
+        __device__ inline float4 block_reduce_min4(float4 val) {
+#pragma unroll
+            for (int offset = 16; offset > 0; offset /= 2) {
+                const float4 o = make_float4(
+                    __shfl_xor_sync(0xffffffff, val.x, offset),
+                    __shfl_xor_sync(0xffffffff, val.y, offset),
+                    __shfl_xor_sync(0xffffffff, val.z, offset),
+                    __shfl_xor_sync(0xffffffff, val.w, offset));
+                val.x = fminf(val.x, o.x);
+                val.y = fminf(val.y, o.y);
+                val.z = fminf(val.z, o.z);
+                val.w = fminf(val.w, o.w);
+            }
+
+            // __shared__ has static storage duration: one allocation for ALL inlined
+            // call sites of this function. Consecutive calls to the same block-reduce
+            // need an intervening __syncthreads() (or use a distinct function).
+            __shared__ float4 shared[32];
+            const int lane = static_cast<int>(threadIdx.x) % 32;
+            const int warp_id = static_cast<int>(threadIdx.x) / 32;
+            if (lane == 0) {
+                shared[warp_id] = val;
+            }
+            __syncthreads();
+
+            if (warp_id == 0) {
+                constexpr float kInf = 1e30f;
+                val = (threadIdx.x < (blockDim.x + 31u) / 32u)
+                          ? shared[lane]
+                          : make_float4(kInf, kInf, kInf, kInf);
+#pragma unroll
+                for (int offset = 16; offset > 0; offset /= 2) {
+                    const float4 o = make_float4(
+                        __shfl_xor_sync(0xffffffff, val.x, offset),
+                        __shfl_xor_sync(0xffffffff, val.y, offset),
+                        __shfl_xor_sync(0xffffffff, val.z, offset),
+                        __shfl_xor_sync(0xffffffff, val.w, offset));
+                    val.x = fminf(val.x, o.x);
+                    val.y = fminf(val.y, o.y);
+                    val.z = fminf(val.z, o.z);
+                    val.w = fminf(val.w, o.w);
+                }
+            }
+            return val; // valid in warp 0
+        }
+
+        /**
+         * @brief Fused block min of float2 via __shfl_xor butterfly + one shared round.
+         *
+         * Distinct function from block_reduce_min4 so its __shared__ float2[32] is a
+         * separate allocation. Safe to call adjacent to min4 without an extra barrier.
+         * Result valid in warp 0.
+         */
+        __device__ inline float2 block_reduce_min2(float2 val) {
+#pragma unroll
+            for (int offset = 16; offset > 0; offset /= 2) {
+                const float2 o = make_float2(
+                    __shfl_xor_sync(0xffffffff, val.x, offset),
+                    __shfl_xor_sync(0xffffffff, val.y, offset));
+                val.x = fminf(val.x, o.x);
+                val.y = fminf(val.y, o.y);
+            }
+
+            __shared__ float2 shared[32];
+            const int lane = static_cast<int>(threadIdx.x) % 32;
+            const int warp_id = static_cast<int>(threadIdx.x) / 32;
+            if (lane == 0) {
+                shared[warp_id] = val;
+            }
+            __syncthreads();
+
+            if (warp_id == 0) {
+                constexpr float kInf = 1e30f;
+                val = (threadIdx.x < (blockDim.x + 31u) / 32u)
+                          ? shared[lane]
+                          : make_float2(kInf, kInf);
+#pragma unroll
+                for (int offset = 16; offset > 0; offset /= 2) {
+                    const float2 o = make_float2(
+                        __shfl_xor_sync(0xffffffff, val.x, offset),
+                        __shfl_xor_sync(0xffffffff, val.y, offset));
+                    val.x = fminf(val.x, o.x);
+                    val.y = fminf(val.y, o.y);
+                }
+            }
+            return val; // valid in warp 0
         }
 
         /**
@@ -185,6 +311,8 @@ namespace lfs::core {
                 val = (threadIdx.x < (blockDim.x + 31) / 32) ? shared[lane] : T(1);
                 val = warp_reduce_prod(val);
             }
+
+            __syncthreads();
 
             return val;
         }
@@ -245,7 +373,7 @@ namespace lfs::core {
             size_t vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
             size_t idx = vec_idx * 4;
 
-            T val = -std::numeric_limits<T>::infinity();
+            T val = max_reduce_identity<T>();
             if constexpr (std::is_same_v<T, float>) {
                 bool is_aligned = (reinterpret_cast<uintptr_t>(input) % 16) == 0;
 
@@ -276,7 +404,7 @@ namespace lfs::core {
             size_t vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
             size_t idx = vec_idx * 4;
 
-            T val = std::numeric_limits<T>::infinity();
+            T val = min_reduce_identity<T>();
             if constexpr (std::is_same_v<T, float>) {
                 bool is_aligned = (reinterpret_cast<uintptr_t>(input) % 16) == 0;
 
@@ -383,7 +511,7 @@ namespace lfs::core {
             size_t vec_idx = threadIdx.x;
             size_t idx = vec_idx * 4;
 
-            T val = -std::numeric_limits<T>::infinity();
+            T val = max_reduce_identity<T>();
             if constexpr (std::is_same_v<T, float>) {
                 bool is_aligned = (reinterpret_cast<uintptr_t>(segment_start) % 16) == 0;
 
@@ -414,7 +542,7 @@ namespace lfs::core {
             size_t vec_idx = threadIdx.x;
             size_t idx = vec_idx * 4;
 
-            T val = std::numeric_limits<T>::infinity();
+            T val = min_reduce_identity<T>();
             if constexpr (std::is_same_v<T, float>) {
                 bool is_aligned = (reinterpret_cast<uintptr_t>(segment_start) % 16) == 0;
 

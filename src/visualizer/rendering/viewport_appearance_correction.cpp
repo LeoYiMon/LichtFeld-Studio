@@ -68,8 +68,10 @@ namespace lfs::vis {
             const int camera_uid,
             const PPISPOverrides& overrides,
             const lfs::training::PPISPRegion& region = {},
-            const lfs::core::Tensor& controller_params = {}) {
-            const bool was_hwc = (rgb.ndim() == 3 && rgb.shape()[2] == 3);
+            const lfs::core::Tensor& controller_params = {},
+            const bool training_viewport = false) {
+            const bool was_hwc = rgb.ndim() == 3 &&
+                                 (training_viewport ? rgb.shape()[0] != 3 : rgb.shape()[2] == 3);
             const auto input = was_hwc ? rgb.permute({2, 0, 1}).contiguous() : rgb;
             const bool is_training_camera = ppisp.is_known_frame(camera_uid);
             const int camera_idx = is_training_camera ? ppisp.camera_index(ppisp.camera_for_frame(camera_uid)) : 0;
@@ -92,15 +94,22 @@ namespace lfs::vis {
                              ? ppisp.apply(input, camera_id, camera_uid, region)
                              : ppisp.apply_with_overrides(
                                    input, camera_id, camera_uid, toRenderOverrides(overrides), region);
-            } else {
-                // Keep manual overrides active on novel views by anchoring them to any valid learned PPISP
-                // frame/camera pair when no controller is available.
+            } else if (training_viewport) {
                 const int fallback_camera = ppisp.any_camera_id();
                 const int fallback_frame = ppisp.any_frame_uid();
                 result = overrides.isIdentity()
                              ? ppisp.apply(input, fallback_camera, fallback_frame, region)
-                             : ppisp.apply_with_overrides(
-                                   input, fallback_camera, fallback_frame, toRenderOverrides(overrides), region);
+                             : ppisp.apply_with_overrides(input, fallback_camera, fallback_frame,
+                                                          toRenderOverrides(overrides), region);
+            } else {
+                // Eval convention: identity colour, 0 EV, camera-level vignetting/CRF
+                // (physical camera with the most registered frames). Manual overrides
+                // still apply on top.
+                const int fallback_camera = ppisp.majority_camera_id();
+                result = overrides.isIdentity()
+                             ? ppisp.apply_with_exposure(input, fallback_camera, 0.0f, region)
+                             : ppisp.apply_with_exposure_and_overrides(
+                                   input, fallback_camera, 0.0f, toRenderOverrides(overrides), region);
             }
 
             return (was_hwc && result.is_valid()) ? result.permute({1, 2, 0}).contiguous() : result;
@@ -119,6 +128,23 @@ namespace lfs::vis {
             auto* const pool = use_controller && scene_mgr.hasAppearanceController()
                                    ? scene_mgr.getAppearanceControllerPool()
                                    : nullptr;
+            if (scene_mgr.appearanceUsesTrainingViewport()) {
+                // Match the live trainer's viewport controls and novel-view fallback.
+                std::unique_lock<std::mutex> controller_lock;
+                if (pool) {
+                    controller_lock = std::unique_lock(pool->predict_mutex());
+                    const bool hwc = rgb.shape()[0] != 3;
+                    pool->allocate_buffers(rgb.shape()[hwc ? 0 : 1], rgb.shape()[hwc ? 1 : 2]);
+                }
+                PPISPOverrides training_overrides;
+                training_overrides.exposure_offset = overrides.exposure_offset;
+                training_overrides.vignette_enabled = overrides.vignette_enabled;
+                training_overrides.vignette_strength = overrides.vignette_strength;
+                training_overrides.wb_temperature = overrides.wb_temperature;
+                training_overrides.wb_tint = overrides.wb_tint;
+                training_overrides.gamma_multiplier = overrides.gamma_multiplier;
+                return applyPpispAppearance(*ppisp, pool, rgb, camera_uid, training_overrides, {}, {}, true);
+            }
             return applyPpispAppearance(*ppisp, pool, rgb, camera_uid, overrides);
         }
     } // namespace
@@ -128,7 +154,7 @@ namespace lfs::vis {
         SceneManager* const scene_manager,
         const RenderSettings& settings,
         const int camera_uid) {
-        if (!image || !scene_manager || !settings.apply_appearance_correction) {
+        if (!image || !scene_manager || !settings.apply_appearance_correction || normalViewEnabled(settings)) {
             return image;
         }
 
@@ -291,6 +317,10 @@ namespace lfs::vis {
             return std::unexpected(std::format(
                 "export post-process expects a contiguous CPU u8 HWC image with {} channels", expected_channels));
         }
+        // Preview exports disable GT comparison before rendering the selected mode.
+        if (viewportDisplayMode(settings) == ViewportDisplayMode::Normal) {
+            return needs_env ? image_u8_hwc_cpu.slice(2, 0, 3).contiguous() : image_u8_hwc_cpu;
+        }
         const int height = static_cast<int>(image_u8_hwc_cpu.size(0));
         const int width = static_cast<int>(image_u8_hwc_cpu.size(1));
 
@@ -340,13 +370,21 @@ namespace lfs::vis {
         }
 
         std::shared_ptr<const lfs::rendering::CudaEnvironmentMap> env_map;
+        const bool use_skybox_env =
+            needs_env && settings.environment_mode == EnvironmentBackgroundMode::Skysphere;
         lfs::rendering::EnvironmentCompositeBandParams env_params;
         if (needs_env) {
-            auto loaded = lfs::rendering::getOrLoadCudaEnvironmentMap(settings.environment_map_path);
-            if (!loaded) {
-                return std::unexpected(std::format("export environment map failed: {}", loaded.error()));
+            if (use_skybox_env) {
+                if (!view.skybox_sh) {
+                    return std::unexpected("export learned skybox is unavailable");
+                }
+            } else {
+                auto loaded = lfs::rendering::getOrLoadCudaEnvironmentMap(settings.environment_map_path);
+                if (!loaded) {
+                    return std::unexpected(std::format("export environment map failed: {}", loaded.error()));
+                }
+                env_map = std::move(*loaded);
             }
-            env_map = std::move(*loaded);
             const auto [focal_x, focal_y] =
                 lfs::rendering::computePixelFocalLengths({width, height}, view.focal_length_mm);
             env_params.camera_rotation = view.rotation;
@@ -356,8 +394,10 @@ namespace lfs::vis {
             env_params.center_x = static_cast<float>(width) * 0.5f;
             env_params.center_y = static_cast<float>(height) * 0.5f;
             env_params.equirectangular_view = view.equirectangular_view;
+            env_params.orthographic = view.orthographic;
             env_params.exposure = settings.environment_exposure;
             env_params.rotation_degrees = settings.environment_rotation_degrees;
+            env_params.skybox_world_to_data = view.skybox_world_to_data;
         }
 
         try {
@@ -423,9 +463,13 @@ namespace lfs::vis {
                 lfs::core::Tensor band_u8;
                 if (needs_env) {
                     env_params.y_offset = y0;
-                    if (auto composited = lfs::rendering::compositeEnvironmentBand(
-                            *env_map, env_params, corrected, alpha, band_u8);
-                        !composited) {
+                    const auto composited =
+                        use_skybox_env
+                            ? lfs::rendering::compositeSkyboxBand(
+                                  *view.skybox_sh, env_params, corrected, alpha, band_u8)
+                            : lfs::rendering::compositeEnvironmentBand(
+                                  *env_map, env_params, corrected, alpha, band_u8);
+                    if (!composited) {
                         return std::unexpected(
                             std::format("export environment composite failed: {}", composited.error()));
                     }

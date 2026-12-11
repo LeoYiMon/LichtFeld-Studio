@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/cuda/mask_normalization.cuh"
 #include "core/cuda_error.hpp"
 #include "image_format_kernels.cuh"
 #include <cassert>
@@ -11,8 +12,77 @@ namespace lfs::io::cuda {
         constexpr int BLOCK_SIZE = 256;
         constexpr float NORMALIZE_SCALE_U8 = 1.0f / 255.0f;
         constexpr float NORMALIZE_SCALE_U16 = 1.0f / 65535.f;
+
+        __device__ __forceinline__ uint8_t sentinel_byte(const size_t index, const uint32_t seed) {
+            uint32_t value = static_cast<uint32_t>(index) ^ seed;
+            value ^= value >> 16u;
+            value *= 0x7feb352du;
+            value ^= value >> 15u;
+            value *= 0x846ca68bu;
+            value ^= value >> 16u;
+            return static_cast<uint8_t>(value);
+        }
     } // namespace
 
+    __global__ void fill_u8_sentinel_kernel(
+        uint8_t* __restrict__ output,
+        const size_t byte_count,
+        const uint32_t seed) {
+        const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+        for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             idx < byte_count;
+             idx += stride) {
+            output[idx] = sentinel_byte(idx, seed);
+        }
+    }
+
+    __global__ void flag_u8_sentinel_unchanged_kernel(
+        const uint8_t* __restrict__ input,
+        const size_t byte_count,
+        const uint32_t seed,
+        uint32_t* unchanged) {
+        const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+        for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             idx < byte_count;
+             idx += stride) {
+            if (input[idx] != sentinel_byte(idx, seed)) {
+                atomicExch(unchanged, 0u);
+                return;
+            }
+        }
+    }
+
+    void launch_fill_u8_sentinel(
+        uint8_t* output,
+        const size_t byte_count,
+        const uint32_t seed,
+        cudaStream_t stream) {
+        assert(output != nullptr);
+        assert(byte_count > 0);
+        int num_blocks = static_cast<int>((byte_count + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        num_blocks = num_blocks > 1024 ? 1024 : num_blocks;
+        fill_u8_sentinel_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+            output, byte_count, seed);
+        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.fill_u8_sentinel");
+    }
+
+    void launch_flag_u8_sentinel_unchanged(
+        const uint8_t* input,
+        const size_t byte_count,
+        const uint32_t seed,
+        uint32_t* unchanged,
+        cudaStream_t stream) {
+        assert(input != nullptr);
+        assert(unchanged != nullptr);
+        assert(byte_count > 0);
+        int num_blocks = static_cast<int>((byte_count + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        num_blocks = num_blocks > 1024 ? 1024 : num_blocks;
+        flag_u8_sentinel_unchanged_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+            input, byte_count, seed, unchanged);
+        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.flag_u8_sentinel_unchanged");
+    }
+
+    template <bool ExactAlpha = false>
     __global__ void uint8_hwc_to_float32_chw_kernel(
         const uint8_t* __restrict__ input,
         float* __restrict__ output,
@@ -31,9 +101,26 @@ namespace lfs::io::cuda {
         const size_t h = tmp / W;
 
         const size_t out_idx = c * (H * W) + h * W + w;
-        output[out_idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U8;
+        if constexpr (ExactAlpha) {
+            output[out_idx] = c == 3 ? lfs::core::cuda::normalize_mask_byte(input[idx])
+                                     : static_cast<float>(input[idx]) * NORMALIZE_SCALE_U8;
+        } else {
+            output[out_idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U8;
+        }
     }
 
+    __global__ void uint8_chw_to_float32_chw_kernel(
+        const uint8_t* __restrict__ input,
+        float* __restrict__ output,
+        const size_t elements) {
+
+        const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= elements)
+            return;
+        output[idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U8;
+    }
+
+    template <bool ExactAlpha = false>
     __global__ void uint16_hwc_to_float32_chw_kernel(
         const uint16_t* __restrict__ input,
         float* __restrict__ output,
@@ -52,7 +139,12 @@ namespace lfs::io::cuda {
         const size_t h = tmp / W;
 
         const size_t out_idx = c * (H * W) + h * W + w;
-        output[out_idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
+        if constexpr (ExactAlpha) {
+            output[out_idx] = c == 3 ? lfs::core::cuda::normalize_mask_u16_value(input[idx])
+                                     : static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
+        } else {
+            output[out_idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
+        }
     }
 
     __global__ void float32_hwc_to_uint16_hwc_kernel(
@@ -68,6 +160,18 @@ namespace lfs::io::cuda {
         output[idx] = static_cast<uint16_t>(scaled + 0.5f);
     }
 
+    __global__ void uint8_to_uint16_kernel(
+        const uint8_t* __restrict__ input,
+        uint16_t* __restrict__ output,
+        const size_t total) {
+
+        const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= total)
+            return;
+        output[idx] = static_cast<uint16_t>(input[idx] * 257u);
+    }
+
+    template <bool ExactAlpha = false>
     __global__ void uint16_hwc_to_float_hwc_kernel(
         const uint16_t* __restrict__ input,
         float* __restrict__ output,
@@ -76,7 +180,12 @@ namespace lfs::io::cuda {
         const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= total)
             return;
-        output[idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
+        if constexpr (ExactAlpha) {
+            output[idx] = idx % 4 == 3 ? lfs::core::cuda::normalize_mask_u16_value(input[idx])
+                                       : static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
+        } else {
+            output[idx] = static_cast<float>(input[idx]) * NORMALIZE_SCALE_U16;
+        }
     }
 
     __global__ void normal_chw_to_jpeg2k_hwc_kernel(
@@ -130,7 +239,8 @@ namespace lfs::io::cuda {
         if (idx >= pixel_count)
             return;
 
-        constexpr float scale = sizeof(T) == 2 ? NORMALIZE_SCALE_U16 : NORMALIZE_SCALE_U8;
+        constexpr float scale = sizeof(T) == sizeof(float) ? 1.0f : sizeof(T) == 2 ? NORMALIZE_SCALE_U16
+                                                                                   : NORMALIZE_SCALE_U8;
         float n[3];
 #pragma unroll
         for (int c = 0; c < 3; ++c) {
@@ -224,14 +334,32 @@ namespace lfs::io::cuda {
         const size_t height,
         const size_t width,
         const size_t channels,
-        cudaStream_t stream) {
+        cudaStream_t stream, bool exact_mask_alpha) {
 
         const size_t total = height * width * channels;
         const int num_blocks = static_cast<int>((total + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
-        uint8_hwc_to_float32_chw_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(
-            input, output, height, width, channels);
-        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u8_hwc_to_f32_chw");
+        if (channels == 4 && exact_mask_alpha) {
+            uint8_hwc_to_float32_chw_kernel<true><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+                input, output, height, width, channels);
+            LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u8_hwc_to_f32_chw");
+        } else {
+            uint8_hwc_to_float32_chw_kernel<false><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+                input, output, height, width, channels);
+            LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u8_hwc_to_f32_chw");
+        }
+    }
+
+    void launch_uint8_chw_to_float32_chw(
+        const uint8_t* input,
+        float* output,
+        const size_t elements,
+        cudaStream_t stream) {
+
+        const int num_blocks = static_cast<int>((elements + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        uint8_chw_to_float32_chw_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+            input, output, elements);
+        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u8_chw_to_f32_chw");
     }
 
     void launch_uint16_hwc_to_float32_chw(
@@ -240,14 +368,20 @@ namespace lfs::io::cuda {
         size_t height,
         size_t width,
         size_t channels,
-        cudaStream_t stream) {
+        cudaStream_t stream, bool exact_mask_alpha) {
 
         const size_t total = height * width * channels;
         const int num_blocks = static_cast<int>((total + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
-        uint16_hwc_to_float32_chw_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(
-            input, output, height, width, channels);
-        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u16_hwc_to_f32_chw");
+        if (channels == 4 && exact_mask_alpha) {
+            uint16_hwc_to_float32_chw_kernel<true><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+                input, output, height, width, channels);
+            LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u16_hwc_to_f32_chw");
+        } else {
+            uint16_hwc_to_float32_chw_kernel<false><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+                input, output, height, width, channels);
+            LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u16_hwc_to_f32_chw");
+        }
     }
 
     void launch_normal_prior_u8_hwc_to_float32_chw(
@@ -282,6 +416,22 @@ namespace lfs::io::cuda {
         LFS_CUDA_LAUNCH_CHECK(stream, "io.image.normal_prior_u16");
     }
 
+    void launch_normal_prior_f32_hwc_to_float32_chw(
+        const float* input,
+        float* output,
+        size_t height,
+        size_t width,
+        const NormalPriorTransform& transform,
+        cudaStream_t stream) {
+
+        const size_t pixel_count = height * width;
+        const int num_blocks = static_cast<int>((pixel_count + BLOCK_SIZE - 1) / BLOCK_SIZE);
+
+        normal_prior_hwc_to_float32_chw_kernel<float><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+            input, output, pixel_count, transform);
+        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.normal_prior_f32");
+    }
+
     void launch_float32_hwc_to_uint16_hwc(
         const float* input,
         uint16_t* output,
@@ -298,20 +448,38 @@ namespace lfs::io::cuda {
         LFS_CUDA_LAUNCH_CHECK(stream, "io.image.f32_hwc_to_u16_hwc");
     }
 
+    void launch_uint8_to_uint16(
+        const uint8_t* input,
+        uint16_t* output,
+        const size_t elements,
+        cudaStream_t stream) {
+        if (elements == 0)
+            return;
+        const int num_blocks = static_cast<int>((elements + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        uint8_to_uint16_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(input, output, elements);
+        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u8_to_u16");
+    }
+
     void launch_uint16_hwc_to_float32_hwc(
         const uint16_t* input,
         float* output,
         size_t height,
         size_t width,
         size_t channels,
-        cudaStream_t stream) {
+        cudaStream_t stream, bool exact_mask_alpha) {
 
         const size_t total = height * width * channels;
         const int num_blocks = static_cast<int>((total + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
-        uint16_hwc_to_float_hwc_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(
-            input, output, total);
-        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u16_hwc_to_f32_hwc");
+        if (channels == 4 && exact_mask_alpha) {
+            uint16_hwc_to_float_hwc_kernel<true><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+                input, output, total);
+            LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u16_hwc_to_f32_hwc");
+        } else {
+            uint16_hwc_to_float_hwc_kernel<false><<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+                input, output, total);
+            LFS_CUDA_LAUNCH_CHECK(stream, "io.image.u16_hwc_to_f32_hwc");
+        }
     }
 
     void launch_normal_chw_to_jpeg2k_hwc(
@@ -433,7 +601,7 @@ namespace lfs::io::cuda {
         const float r = static_cast<float>(input[src + 0]) * NORMALIZE_SCALE_U8;
         const float g = static_cast<float>(input[src + 1]) * NORMALIZE_SCALE_U8;
         const float b = static_cast<float>(input[src + 2]) * NORMALIZE_SCALE_U8;
-        const float a = static_cast<float>(input[src + 3]) * NORMALIZE_SCALE_U8;
+        const float a = lfs::core::cuda::normalize_mask_byte(input[src + 3]);
 
         rgb_output[idx] = r;
         rgb_output[total + idx] = g;
@@ -455,7 +623,7 @@ namespace lfs::io::cuda {
         rgb_output[idx] = input[src + 0];
         rgb_output[total + idx] = input[src + 1];
         rgb_output[2 * total + idx] = input[src + 2];
-        alpha_output[idx] = static_cast<float>(input[src + 3]) * NORMALIZE_SCALE_U8;
+        alpha_output[idx] = lfs::core::cuda::normalize_mask_byte(input[src + 3]);
     }
 
     void launch_uint8_rgba_split_to_float32_rgb_and_alpha(
@@ -533,7 +701,7 @@ namespace lfs::io::cuda {
         if (idx >= total)
             return;
 
-        data[idx] = (data[idx] >= threshold) ? 1.0f : 0.0f;
+        data[idx] = lfs::core::cuda::mask_value_at_least(data[idx], threshold) ? 1.0f : 0.0f;
     }
 
     void launch_mask_threshold(

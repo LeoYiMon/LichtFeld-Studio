@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/error.hpp"
 #include "core/export.hpp"
 #include "core/tensor.hpp"
 #include "rendering/rendering.hpp"
@@ -16,6 +17,7 @@
 #include <glm/glm.hpp>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -57,6 +59,16 @@ namespace lfs::vis {
             bool desaturate = false;
         };
 
+        // Extruded polygon: the outline in local XY over |z| <= half_depth.
+        // The vertices must outlive the render call.
+        struct CropPolygon {
+            glm::mat4 to_local{1.0f};
+            std::span<const glm::vec2> vertices;
+            float half_depth = 1.0f;
+            bool inverse = false;
+            bool desaturate = false;
+        };
+
         struct RenderRequest {
             // Positions/colors are float [N, 3] tensors. Either CUDA or CPU; we
             // copy to Vulkan device-local on first use and cache by pointer plus
@@ -65,6 +77,8 @@ namespace lfs::vis {
             const lfs::core::Tensor* colors = nullptr;
             std::uint64_t positions_revision = 0;
             std::uint64_t colors_revision = 0;
+            const std::vector<std::pair<std::size_t, std::size_t>>* dirty_ranges = nullptr;
+            bool force_full_upload = false;
 
             // Optional model_transforms[K, 16] + per-point transform_indices[N];
             // empty/null disables the transform path.
@@ -91,6 +105,7 @@ namespace lfs::vis {
             // dropped (default) or rendered desaturated.
             std::optional<CropBox> crop;
             std::optional<CropEllipsoid> crop_ellipsoid;
+            std::optional<CropPolygon> crop_polygon;
 
             glm::mat4 view{1.0f};
             glm::mat4 view_projection{1.0f};
@@ -98,6 +113,7 @@ namespace lfs::vis {
             glm::vec3 background_color{0.0f};
             bool transparent_background = false;
             bool orthographic = false;
+            bool equirectangular = false;
             float ortho_scale = 1.0f;
             float focal_y = 1.0f;
             float voxel_size = 0.01f;
@@ -107,12 +123,23 @@ namespace lfs::vis {
             float depth_view_max = lfs::rendering::DEFAULT_DEPTH_VIEW_MAX;
             lfs::rendering::DepthVisualizationMode depth_visualization_mode =
                 lfs::rendering::DepthVisualizationMode::Palette;
+            // Disables screen-space LOD subsampling (keeps frustum/visibility culling).
+            bool disable_lod = false;
         };
 
         enum class OutputSlot : std::size_t {
             Main = 0,
             SplitLeft = 1,
             SplitRight = 2,
+        };
+
+        // Nonblocking sampling returns this while the GPU snapshot is in flight.
+        static constexpr float kDepthSamplePending = -2.0f;
+        struct DepthSampleRequest {
+            glm::ivec2 pixel{0, 0};
+            glm::ivec2 source_size{0, 0};
+            OutputSlot output_slot = OutputSlot::Main;
+            bool nonblocking = false;
         };
 
         PointCloudVulkanRenderer();
@@ -125,9 +152,15 @@ namespace lfs::vis {
             VulkanContext& context,
             const RenderRequest& request,
             OutputSlot output_slot = OutputSlot::Main);
+        // uint8_rgba copies the attachment. The default stays the float RGB readback.
         [[nodiscard]] std::expected<std::shared_ptr<lfs::core::Tensor>, std::string> readOutputImage(
             VulkanContext& context,
-            OutputSlot output_slot = OutputSlot::Main);
+            OutputSlot output_slot = OutputSlot::Main,
+            bool uint8_rgba = false);
+
+        [[nodiscard]] lfs::Result<float> sampleDepthAtPixel(
+            VulkanContext& context, const DepthSampleRequest& request);
+        [[nodiscard]] bool takeRefinementRequest();
 
         void reset();
 

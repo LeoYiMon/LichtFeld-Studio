@@ -9,11 +9,8 @@
 #include "image_layout.hpp"
 
 #include <algorithm>
-#include <cstring>
 #include <format>
 #include <limits>
-#include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -28,26 +25,6 @@
 
 namespace lfs::rendering {
     namespace {
-        std::mutex g_device_uuid_mutex;
-        std::optional<std::array<std::uint8_t, 16>> g_expected_vk_uuid;
-        bool g_device_match_resolved = false;
-        bool g_device_match_ok = false;
-        std::string g_device_match_error;
-
-        std::string formatUuid(const std::array<std::uint8_t, 16>& uuid) {
-            std::string s;
-            s.reserve(36);
-            for (std::size_t i = 0; i < uuid.size(); ++i) {
-                if (i == 4 || i == 6 || i == 8 || i == 10) {
-                    s.push_back('-');
-                }
-                std::array<char, 3> buf{};
-                std::snprintf(buf.data(), buf.size(), "%02x", uuid[i]);
-                s.append(buf.data(), 2);
-            }
-            return s;
-        }
-
         [[nodiscard]] std::string withSourceLocation(
             std::string message,
             const core::SourceSite location) {
@@ -98,58 +75,6 @@ namespace lfs::rendering {
             return 0;
         }
     } // namespace
-
-    void setExpectedVulkanDeviceUuid(const std::array<std::uint8_t, 16>& uuid) {
-        std::lock_guard lk(g_device_uuid_mutex);
-        g_expected_vk_uuid = uuid;
-        g_device_match_resolved = false;
-        g_device_match_ok = false;
-        g_device_match_error.clear();
-    }
-
-    std::optional<std::string> verifyCudaMatchesVulkanDevice() {
-        std::lock_guard lk(g_device_uuid_mutex);
-        if (g_device_match_resolved) {
-            if (g_device_match_ok) {
-                return std::nullopt;
-            }
-            return g_device_match_error;
-        }
-        g_device_match_resolved = true;
-        if (!g_expected_vk_uuid) {
-            g_device_match_error =
-                "Vulkan device UUID was not registered before CUDA/Vulkan interop init; "
-                "call setExpectedVulkanDeviceUuid() once at startup";
-            return g_device_match_error;
-        }
-        int cuda_device = 0;
-        cudaError_t status = cudaGetDevice(&cuda_device);
-        if (status != cudaSuccess) {
-            g_device_match_error = std::format("cudaGetDevice failed: {} ({})",
-                                               cudaGetErrorName(status), cudaGetErrorString(status));
-            return g_device_match_error;
-        }
-        cudaDeviceProp props{};
-        status = cudaGetDeviceProperties(&props, cuda_device);
-        if (status != cudaSuccess) {
-            g_device_match_error = std::format("cudaGetDeviceProperties failed: {} ({})",
-                                               cudaGetErrorName(status), cudaGetErrorString(status));
-            return g_device_match_error;
-        }
-        std::array<std::uint8_t, 16> cuda_uuid_bytes{};
-        std::memcpy(cuda_uuid_bytes.data(), props.uuid.bytes, 16);
-        if (cuda_uuid_bytes != *g_expected_vk_uuid) {
-            g_device_match_error = std::format(
-                "CUDA device {} (UUID {}) does not match the selected Vulkan physical device (UUID {}). "
-                "Set CUDA_VISIBLE_DEVICES to expose the same GPU to both APIs.",
-                cuda_device,
-                formatUuid(cuda_uuid_bytes),
-                formatUuid(*g_expected_vk_uuid));
-            return g_device_match_error;
-        }
-        g_device_match_ok = true;
-        return std::nullopt;
-    }
 
     CudaVulkanUploadStream::~CudaVulkanUploadStream() {
         reset();
@@ -318,12 +243,18 @@ namespace lfs::rendering {
             const int width = imageWidth(tensor, layout);
             const int height = imageHeight(tensor, layout);
             const int channels = imageChannels(tensor, layout);
-            if (width != static_cast<int>(extent.width) || height != static_cast<int>(extent.height)) {
-                error = std::format("CUDA/Vulkan image copy size mismatch: tensor {}x{}, target {}x{}",
-                                    width,
-                                    height,
-                                    extent.width,
-                                    extent.height);
+            // Bucketed interop surfaces may be larger than the tensor (top-left valid region).
+            if (width <= 0 || height <= 0 ||
+                !cudaVulkanTensorFitsImport(static_cast<std::uint32_t>(width),
+                                            static_cast<std::uint32_t>(height),
+                                            extent.width,
+                                            extent.height)) {
+                error = std::format(
+                    "CUDA/Vulkan image copy size mismatch: tensor {}x{} must fit in target {}x{}",
+                    width,
+                    height,
+                    extent.width,
+                    extent.height);
                 return false;
             }
             if (channels != 1 && channels != 3 && channels != 4) {
@@ -380,13 +311,6 @@ namespace lfs::rendering {
             bool flip_y,
             const cudaStream_t stream);
     } // namespace detail
-
-    CudaVulkanInterop::CudaVulkanInterop(CudaVulkanExternalImageImport image,
-                                         CudaVulkanExternalSemaphoreImport semaphore) {
-        if (!init(std::move(image), std::move(semaphore))) {
-            throw std::runtime_error(last_error_);
-        }
-    }
 
     CudaVulkanInterop::~CudaVulkanInterop() {
         reset();
@@ -670,6 +594,10 @@ namespace lfs::rendering {
         }
 
         upload_source_.sync_to_stream(stream);
+        // Kernels iterate the TENSOR extent and write the top-left subrect of the surface.
+        // Padding pixels are never written (display UV clamp excludes them).
+        const std::uint32_t copy_width = static_cast<std::uint32_t>(prepared.width);
+        const std::uint32_t copy_height = static_cast<std::uint32_t>(prepared.height);
         cudaError_t status = cudaSuccess;
         if (format_ == CudaVulkanImageFormat::R32Sfloat) {
             if (prepared.element_type != detail::CudaVulkanTensorElementType::Float32) {
@@ -684,8 +612,8 @@ namespace lfs::rendering {
             status = detail::launchCudaVulkanCopyTensorToSurfaceR32f(
                 surface_,
                 static_cast<const float*>(data),
-                extent_.width,
-                extent_.height,
+                copy_width,
+                copy_height,
                 prepared.channels,
                 prepared.layout,
                 flip_y,
@@ -694,8 +622,8 @@ namespace lfs::rendering {
             status = detail::launchCudaVulkanCopyTensorToSurface(
                 surface_,
                 data,
-                extent_.width,
-                extent_.height,
+                copy_width,
+                copy_height,
                 prepared.channels,
                 prepared.layout,
                 prepared.element_type,
@@ -929,189 +857,6 @@ namespace lfs::rendering {
         }
         last_waited_ = value;
         return true;
-    }
-
-    // ===== CudaVulkanBufferInterop ===============================================
-
-    CudaVulkanBufferInterop::CudaVulkanBufferInterop(CudaVulkanExternalBufferImport buffer) {
-        if (!init(std::move(buffer))) {
-            throw std::runtime_error(last_error_);
-        }
-    }
-
-    CudaVulkanBufferInterop::~CudaVulkanBufferInterop() {
-        reset();
-    }
-
-    CudaVulkanBufferInterop::CudaVulkanBufferInterop(CudaVulkanBufferInterop&& other) noexcept {
-        *this = std::move(other);
-    }
-
-    CudaVulkanBufferInterop& CudaVulkanBufferInterop::operator=(CudaVulkanBufferInterop&& other) noexcept {
-        if (this == &other) {
-            return *this;
-        }
-        reset();
-        cuda_mem_ = std::exchange(other.cuda_mem_, nullptr);
-        device_ptr_ = std::exchange(other.device_ptr_, nullptr);
-        allocation_size_ = std::exchange(other.allocation_size_, 0);
-        size_ = std::exchange(other.size_, 0);
-        upload_source_ = std::move(other.upload_source_);
-        last_error_ = std::move(other.last_error_);
-        return *this;
-    }
-
-    bool CudaVulkanBufferInterop::init(CudaVulkanExternalBufferImport buffer) {
-        reset();
-        last_error_.clear();
-
-        if (auto err = verifyCudaMatchesVulkanDevice(); err) {
-            return setFailure(last_error_, *err);
-        }
-        if (!nativeHandleValid(buffer.memory_handle)) {
-            return setFailure(last_error_, std::format(
-                                               "CUDA/Vulkan external buffer import requires a valid memory handle (memory_handle={}, allocation_size={}, cuda_visible_size={}, dedicated={})",
-                                               nativeHandleString(buffer.memory_handle),
-                                               buffer.allocation_size,
-                                               buffer.size,
-                                               buffer.dedicated_allocation));
-        }
-        if (buffer.allocation_size == 0 || buffer.size == 0 || buffer.size > buffer.allocation_size) {
-            return setFailure(last_error_, std::format(
-                                               "CUDA/Vulkan external buffer import requires a non-zero CUDA-visible size within the Vulkan allocation (vulkan_allocation_size={}, cuda_visible_size={}, memory_handle={}, dedicated={})",
-                                               buffer.allocation_size,
-                                               buffer.size,
-                                               nativeHandleString(buffer.memory_handle),
-                                               buffer.dedicated_allocation));
-        }
-
-        NativeHandleOwner memory_handle(buffer.memory_handle);
-
-        cudaExternalMemoryHandleDesc memory_desc{};
-        memory_desc.type = kCudaExternalMemoryHandleType;
-        memory_desc.size = buffer.allocation_size;
-        if (buffer.dedicated_allocation) {
-            memory_desc.flags = cudaExternalMemoryDedicated;
-        }
-#ifdef _WIN32
-        memory_desc.handle.win32.handle = memory_handle.get();
-#else
-        memory_desc.handle.fd = memory_handle.get();
-#endif
-
-        cudaError_t status = cudaImportExternalMemory(&cuda_mem_, &memory_desc);
-        if (status != cudaSuccess) {
-            reset();
-            return setCudaFailure(last_error_, "cudaImportExternalMemory(buffer)", status);
-        }
-#ifndef _WIN32
-        memory_handle.release();
-#endif
-
-        cudaExternalMemoryBufferDesc buffer_desc{};
-        buffer_desc.offset = 0;
-        buffer_desc.size = buffer.size;
-        status = cudaExternalMemoryGetMappedBuffer(&device_ptr_, cuda_mem_, &buffer_desc);
-        if (status != cudaSuccess) {
-            reset();
-            return setCudaFailure(last_error_, "cudaExternalMemoryGetMappedBuffer", status);
-        }
-
-        allocation_size_ = buffer.allocation_size;
-        size_ = buffer.size;
-        return true;
-    }
-
-    void CudaVulkanBufferInterop::reset() {
-        upload_source_ = {};
-        if (device_ptr_ != nullptr) {
-            cudaFree(device_ptr_);
-            device_ptr_ = nullptr;
-        }
-        if (cuda_mem_ != nullptr) {
-            cudaDestroyExternalMemory(cuda_mem_);
-            cuda_mem_ = nullptr;
-        }
-        allocation_size_ = 0;
-        size_ = 0;
-    }
-
-    bool CudaVulkanBufferInterop::valid() const {
-        return cuda_mem_ != nullptr && device_ptr_ != nullptr && size_ > 0;
-    }
-
-    bool CudaVulkanBufferInterop::copyFromTensor(const lfs::core::Tensor& tensor,
-                                                 const std::size_t byte_count,
-                                                 const cudaStream_t stream) const {
-        return copyFromTensor(tensor, byte_count, 0, stream);
-    }
-
-    bool CudaVulkanBufferInterop::copyFromTensor(const lfs::core::Tensor& tensor,
-                                                 const std::size_t byte_count,
-                                                 const std::size_t dst_offset,
-                                                 const cudaStream_t stream) const {
-        last_error_.clear();
-        if (!valid()) {
-            return setFailure(last_error_, std::format(
-                                               "CUDA/Vulkan buffer copy requires a complete imported buffer (cuda_memory={:#x}, device_pointer={:#x}, cuda_visible_size={}, vulkan_allocation_size={}, requested_bytes={}, dst_offset={})",
-                                               reinterpret_cast<std::uintptr_t>(cuda_mem_),
-                                               reinterpret_cast<std::uintptr_t>(device_ptr_),
-                                               size_,
-                                               allocation_size_,
-                                               byte_count,
-                                               dst_offset));
-        }
-        if (stream == nullptr) {
-            return setFailure(last_error_, std::format(
-                                               "CUDA/Vulkan buffer copy requires an explicit non-default stream (stream={:#x}, requested_bytes={}, dst_offset={}, cuda_visible_size={}, vulkan_allocation_size={})",
-                                               reinterpret_cast<std::uintptr_t>(stream),
-                                               byte_count,
-                                               dst_offset,
-                                               size_,
-                                               allocation_size_));
-        }
-        if (byte_count == 0 || dst_offset > size_ || byte_count > size_ - dst_offset) {
-            return setFailure(last_error_, std::format(
-                                               "CUDA/Vulkan buffer copy range exceeds the CUDA-visible import (dst_offset={}, requested_bytes={}, range_end={}, cuda_visible_size={}, vulkan_allocation_size={})",
-                                               dst_offset,
-                                               byte_count,
-                                               dst_offset <= std::numeric_limits<std::size_t>::max() - byte_count
-                                                   ? dst_offset + byte_count
-                                                   : std::numeric_limits<std::size_t>::max(),
-                                               size_,
-                                               allocation_size_));
-        }
-        if (!tensor.is_valid() || tensor.data_ptr() == nullptr) {
-            return setFailure(last_error_, std::format(
-                                               "CUDA/Vulkan buffer copy requires valid tensor storage (tensor_valid={}, tensor_pointer={:#x}, tensor_bytes={}, requested_bytes={}, dst_offset={})",
-                                               tensor.is_valid(),
-                                               reinterpret_cast<std::uintptr_t>(tensor.data_ptr()),
-                                               tensor.is_valid() ? tensor.bytes() : 0,
-                                               byte_count,
-                                               dst_offset));
-        }
-
-        upload_source_ = tensor;
-        if (upload_source_.device() != lfs::core::Device::CUDA) {
-            upload_source_ = upload_source_.to(lfs::core::Device::CUDA, stream);
-        }
-        if (!upload_source_.is_contiguous()) {
-            upload_source_ = upload_source_.contiguous();
-        }
-        if (byte_count > upload_source_.bytes()) {
-            return setFailure(
-                last_error_,
-                std::format("CUDA/Vulkan buffer copy requested {} bytes from {} byte tensor",
-                            byte_count,
-                            upload_source_.bytes()));
-        }
-
-        upload_source_.sync_to_stream(stream);
-        auto* const dst = static_cast<std::uint8_t*>(device_ptr_) + dst_offset;
-        const cudaError_t status = cudaMemcpyAsync(
-            dst, upload_source_.data_ptr(), byte_count, cudaMemcpyDeviceToDevice, stream);
-        return setCudaFailure(
-            last_error_, "cudaMemcpyAsync(CUDA tensor -> Vulkan buffer)", status);
     }
 
 } // namespace lfs::rendering

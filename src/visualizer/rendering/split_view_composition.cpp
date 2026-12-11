@@ -28,6 +28,7 @@ namespace lfs::vis {
             lfs::rendering::SplitViewPanelContent content{
                 .type = lfs::rendering::PanelContentType::Model3D,
                 .model = &model,
+                .point_cloud = nullptr,
                 .model_transform = model_transform,
                 .gaussian_render = std::nullopt,
                 .point_cloud_render = std::nullopt,
@@ -50,7 +51,7 @@ namespace lfs::vis {
             return content;
         }
 
-        [[nodiscard]] lfs::rendering::SplitViewPanelContent buildMaskedPLYComparisonPanelContent(
+        [[nodiscard]] lfs::rendering::SplitViewPanelContent buildMaskedNodeComparisonPanelContent(
             const FrameContext& ctx,
             const Viewport& viewport,
             const glm::ivec2 render_size,
@@ -58,13 +59,13 @@ namespace lfs::vis {
             const size_t visible_node_index) {
             LFS_VK_DEBUG_ASSERT(
                 ctx.model != nullptr,
-                "PLY comparison panel requires a combined scene model (model={:#x}, visible_node_index={}, visible_node_count={})",
+                "Node comparison panel requires a combined scene model (model={:#x}, visible_node_index={}, visible_node_count={})",
                 reinterpret_cast<std::uintptr_t>(ctx.model),
                 visible_node_index,
                 visible_node_count);
             LFS_VK_DEBUG_ASSERT(
                 visible_node_index < visible_node_count,
-                "PLY comparison panel node index must be inside the visibility mask (visible_node_index={}, visible_node_count={})",
+                "Node comparison panel node index must be inside the visibility mask (visible_node_index={}, visible_node_count={})",
                 visible_node_index,
                 visible_node_count);
 
@@ -96,7 +97,6 @@ namespace lfs::vis {
             const std::array<SplitViewPanelPlan, 2>& panels,
             const glm::ivec2 output_size,
             const glm::vec3& background_color,
-            const bool prefer_batched_gaussian_render,
             const bool letterbox = false,
             const glm::ivec2 content_size = {0, 0}) {
             return SplitViewCompositionPlan{
@@ -108,7 +108,6 @@ namespace lfs::vis {
                     {.divider_color = kSplitDividerColor,
                      .letterbox = letterbox,
                      .content_size = content_size},
-                .prefer_batched_gaussian_render = prefer_batched_gaussian_render,
             };
         }
 
@@ -122,8 +121,7 @@ namespace lfs::vis {
 
             std::string gt_label = LOC(lichtfeld::Strings::StatusBar::GROUND_TRUTH);
             if (ctx.scene_manager && ctx.current_camera_id >= 0) {
-                const auto disabled_uids = ctx.scene_manager->getScene().getTrainingDisabledCameraUids();
-                if (disabled_uids.count(ctx.current_camera_id) > 0) {
+                if (!ctx.scene_manager->getScene().isCameraTrainingEnabled(ctx.current_camera_id)) {
                     gt_label = LOC(lichtfeld::Strings::StatusBar::GROUND_TRUTH_EXCLUDED);
                 }
             }
@@ -143,6 +141,7 @@ namespace lfs::vis {
                             {.content =
                                  {.type = lfs::rendering::PanelContentType::Image2D,
                                   .model = nullptr,
+                                  .point_cloud = nullptr,
                                   .model_transform = glm::mat4(1.0f),
                                   .gaussian_render = std::nullopt,
                                   .point_cloud_render = std::nullopt,
@@ -159,6 +158,7 @@ namespace lfs::vis {
                             {.content =
                                  {.type = lfs::rendering::PanelContentType::CachedRender,
                                   .model = nullptr,
+                                  .point_cloud = nullptr,
                                   .model_transform = glm::mat4(1.0f),
                                   .gaussian_render = std::nullopt,
                                   .point_cloud_render = std::nullopt,
@@ -170,7 +170,6 @@ namespace lfs::vis {
                                   .flip_y = std::nullopt}}}},
                 ctx.render_size,
                 ctx.settings.background_color,
-                false,
                 true,
                 res.gt_context->dimensions);
             plan.mode_label = LOC(lichtfeld::Strings::StatusBar::GT_COMPARE);
@@ -178,92 +177,156 @@ namespace lfs::vis {
             return plan;
         }
 
-        [[nodiscard]] std::optional<SplitViewCompositionPlan> buildPLYComparisonPlan(
+        [[nodiscard]] lfs::rendering::SplitViewPanelContent buildOwnedNodeComparisonPanelContent(
+            const FrameContext& ctx,
+            const Viewport& viewport,
+            const glm::ivec2 render_size,
+            const core::Scene& scene,
+            const core::SceneNode& node,
+            const int visible_index) {
+            LFS_VK_DEBUG_ASSERT(
+                node.model != nullptr,
+                "Node comparison splat node must own a renderable model (node_id={}, model={:#x})",
+                node.id,
+                reinterpret_cast<std::uintptr_t>(node.model.get()));
+
+            auto content = buildModelPanelContent(
+                ctx,
+                viewport,
+                render_size,
+                *node.model,
+                scene_coords::nodeVisualizerWorldTransform(scene, node.id),
+                false,
+                std::nullopt);
+
+            if (content.gaussian_render.has_value()) {
+                applyNodeComparisonNodeScope(
+                    content.gaussian_render->scene,
+                    content.gaussian_render->filters,
+                    content.gaussian_render->overlay,
+                    ctx,
+                    node,
+                    visible_index);
+            }
+            return content;
+        }
+
+        [[nodiscard]] lfs::rendering::SplitViewPanelContent buildPointCloudNodeComparisonPanelContent(
+            const FrameContext& ctx,
+            const glm::ivec2 render_size,
+            const core::Scene& scene,
+            const core::SceneNode& node) {
+            const glm::mat4 world_transform = scene_coords::nodeVisualizerWorldTransform(scene, node.id);
+            const std::vector<glm::mat4> transforms{world_transform};
+            auto request = buildPointCloudNodeRenderRequest(ctx, scene, node, render_size, transforms);
+            request.scene = {};
+            return lfs::rendering::SplitViewPanelContent{
+                .type = lfs::rendering::PanelContentType::Model3D,
+                .model = node.point_cloud ? nullptr : node.model.get(),
+                .point_cloud = node.point_cloud.get(),
+                .model_transform = world_transform,
+                .gaussian_render = std::nullopt,
+                .point_cloud_render =
+                    lfs::rendering::SplitViewPointCloudPanelRenderState{
+                        .frame_view = std::move(request.frame_view),
+                        .render = request.render,
+                        .scene = std::move(request.scene),
+                        .filters = std::move(request.filters),
+                        .overlay = std::move(request.overlay),
+                    },
+                .image_handle = 0};
+        }
+
+        [[nodiscard]] std::optional<SplitViewCompositionPlan> buildNodeComparisonPlan(
             const FrameContext& ctx) {
             if (!ctx.scene_manager) {
                 return std::nullopt;
             }
 
             const auto& scene = ctx.scene_manager->getScene();
-            const auto visible_nodes = scene.getVisibleNodes();
-            if (visible_nodes.size() < 2) {
+            const auto resolved = resolveNodeComparisonPair(
+                scene,
+                ctx.settings.split_view_offset,
+                ctx.settings.split_view_left_node_id,
+                ctx.settings.split_view_right_node_id);
+            if (!resolved || !resolved->left.node || !resolved->right.node) {
                 return std::nullopt;
             }
 
-            const size_t left_idx = ctx.settings.split_view_offset % visible_nodes.size();
-            const size_t right_idx = (ctx.settings.split_view_offset + 1) % visible_nodes.size();
-            LFS_VK_DEBUG_ASSERT(
-                visible_nodes[left_idx]->model != nullptr,
-                "PLY comparison left node must own a renderable model (left_index={}, visible_node_count={}, node_id={}, model={:#x})",
-                left_idx,
-                visible_nodes.size(),
-                visible_nodes[left_idx]->id,
-                reinterpret_cast<std::uintptr_t>(visible_nodes[left_idx]->model.get()));
-            LFS_VK_DEBUG_ASSERT(
-                visible_nodes[right_idx]->model != nullptr,
-                "PLY comparison right node must own a renderable model (right_index={}, visible_node_count={}, node_id={}, model={:#x})",
-                right_idx,
-                visible_nodes.size(),
-                visible_nodes[right_idx]->id,
-                reinterpret_cast<std::uintptr_t>(visible_nodes[right_idx]->model.get()));
+            const auto combined_splats = scene.getCombinedSplatNodeSlots();
+            const size_t mask_slot_count = std::max(combined_splats.size(),
+                                                    ctx.scene_state.node_visibility_mask.size());
 
-            const bool use_combined_scene_masks = ctx.model && !ctx.settings.point_cloud_mode;
+            const auto build_panel_content = [&](const NodeComparisonNode& entry)
+                -> std::optional<lfs::rendering::SplitViewPanelContent> {
+                const auto& node = *entry.node;
+                if (node.type == core::NodeType::POINTCLOUD) {
+                    if (!node.point_cloud || node.point_cloud->size() == 0) {
+                        return std::nullopt;
+                    }
+                    return buildPointCloudNodeComparisonPanelContent(ctx, ctx.render_size, scene, node);
+                }
+
+                if (node.type == core::NodeType::SPLAT) {
+                    if (node.point_cloud_source && node.model && node.model->size() > 0) {
+                        return buildPointCloudNodeComparisonPanelContent(ctx, ctx.render_size, scene, node);
+                    }
+                    if (node.model && node.model->size() > 0) {
+                        const int visible_index = entry.splat_slot ? static_cast<int>(*entry.splat_slot) : -1;
+                        return buildOwnedNodeComparisonPanelContent(
+                            ctx, ctx.viewport, ctx.render_size, scene, node, visible_index);
+                    }
+                    // Consolidated splat node without owned storage: use combined-scene mask.
+                    if (!ctx.model || ctx.settings.point_cloud_mode || !entry.splat_slot ||
+                        *entry.splat_slot >= mask_slot_count) {
+                        return std::nullopt;
+                    }
+                    return buildMaskedNodeComparisonPanelContent(
+                        ctx, ctx.viewport, ctx.render_size, mask_slot_count, *entry.splat_slot);
+                }
+
+                if (node.type == core::NodeType::MESH && node.mesh) {
+                    return lfs::rendering::SplitViewPanelContent{
+                        .type = lfs::rendering::PanelContentType::Model3D,
+                        .model = nullptr,
+                        .point_cloud = nullptr,
+                        .model_transform = scene_coords::nodeVisualizerWorldTransform(scene, node.id),
+                        .gaussian_render = std::nullopt,
+                        .point_cloud_render = std::nullopt,
+                        .image_handle = 0};
+                }
+
+                return std::nullopt;
+            };
+
+            auto left_content = build_panel_content(resolved->left);
+            auto right_content = build_panel_content(resolved->right);
+            if (!left_content || !right_content) {
+                return std::nullopt;
+            }
 
             auto plan = makePlan(
                 std::array<SplitViewPanelPlan, 2>{
                     SplitViewPanelPlan{
-                        .label = visible_nodes[left_idx]->name,
+                        .label = resolved->left.node->name,
                         .panel =
-                            {.content =
-                                 use_combined_scene_masks
-                                     ? buildMaskedPLYComparisonPanelContent(
-                                           ctx,
-                                           ctx.viewport,
-                                           ctx.render_size,
-                                           visible_nodes.size(),
-                                           left_idx)
-                                     : buildModelPanelContent(
-                                           ctx,
-                                           ctx.viewport,
-                                           ctx.render_size,
-                                           *visible_nodes[left_idx]->model,
-                                           scene_coords::nodeVisualizerWorldTransform(
-                                               scene, visible_nodes[left_idx]->id),
-                                           false,
-                                           std::nullopt),
+                            {.content = std::move(*left_content),
                              .presentation =
                                  {.start_position = 0.0f,
                                   .end_position = ctx.settings.split_position,
                                   .texcoord_scale = glm::vec2(1.0f, 1.0f),
                                   .flip_y = std::nullopt}}},
                     SplitViewPanelPlan{
-                        .label = visible_nodes[right_idx]->name,
+                        .label = resolved->right.node->name,
                         .panel =
-                            {.content =
-                                 use_combined_scene_masks
-                                     ? buildMaskedPLYComparisonPanelContent(
-                                           ctx,
-                                           ctx.viewport,
-                                           ctx.render_size,
-                                           visible_nodes.size(),
-                                           right_idx)
-                                     : buildModelPanelContent(
-                                           ctx,
-                                           ctx.viewport,
-                                           ctx.render_size,
-                                           *visible_nodes[right_idx]->model,
-                                           scene_coords::nodeVisualizerWorldTransform(
-                                               scene, visible_nodes[right_idx]->id),
-                                           false,
-                                           std::nullopt),
+                            {.content = std::move(*right_content),
                              .presentation =
                                  {.start_position = ctx.settings.split_position,
                                   .end_position = 1.0f,
                                   .texcoord_scale = glm::vec2(1.0f, 1.0f),
                                   .flip_y = std::nullopt}}}},
                 ctx.makeViewportData().size,
-                ctx.settings.background_color,
-                false);
+                ctx.settings.background_color);
             plan.mode_label = LOC(lichtfeld::Strings::StatusBar::SPLIT_VIEW);
             plan.detail_label = std::format("{} | {}", plan.panels[0].label, plan.panels[1].label);
             return plan;
@@ -320,32 +383,12 @@ namespace lfs::vis {
                                   .flip_y = std::nullopt,
                                   .normalize_x_to_panel = true}}}},
                 ctx.render_size,
-                ctx.settings.background_color,
-                true);
+                ctx.settings.background_color);
             plan.mode_label = LOC(lichtfeld::Strings::StatusBar::SPLIT_VIEW);
             plan.detail_label = std::format("{} | {}", plan.panels[0].label, plan.panels[1].label);
             return plan;
         }
     } // namespace
-
-    lfs::rendering::SplitViewRequest SplitViewCompositionPlan::toRequest() const {
-        return lfs::rendering::SplitViewRequest{
-            .panels = {panels[0].panel, panels[1].panel},
-            .composite = composite,
-            .presentation = presentation,
-            .prefer_batched_gaussian_render = prefer_batched_gaussian_render,
-        };
-    }
-
-    SplitViewInfo SplitViewCompositionPlan::toInfo() const {
-        return SplitViewInfo{
-            .enabled = true,
-            .mode_label = mode_label,
-            .detail_label = detail_label,
-            .left_name = panels[0].label,
-            .right_name = panels[1].label,
-        };
-    }
 
     std::optional<SplitViewCompositionPlan> buildSplitViewCompositionPlan(
         const FrameContext& ctx,
@@ -353,8 +396,8 @@ namespace lfs::vis {
         switch (ctx.settings.split_view_mode) {
         case SplitViewMode::GTComparison:
             return buildGTComparisonPlan(ctx, res);
-        case SplitViewMode::PLYComparison:
-            return buildPLYComparisonPlan(ctx);
+        case SplitViewMode::NodeComparison:
+            return buildNodeComparisonPlan(ctx);
         case SplitViewMode::IndependentDual:
             return buildIndependentDualPlan(ctx);
         case SplitViewMode::Disabled:

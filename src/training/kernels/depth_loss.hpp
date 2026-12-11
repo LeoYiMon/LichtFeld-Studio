@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cuda_runtime.h>
 #include <vector>
@@ -90,6 +91,14 @@ namespace lfs::training::kernels {
     // GPU half of fit_depth_anchor: projects the anchor cloud into the prior and
     // returns the raw (prior value, camera-space depth) sample pairs. Empty when
     // too few samples land in view. Synchronizes the stream; startup use only.
+    struct DepthCameraProjection {
+        int model = 0; // CameraModelType: pinhole=0, fisheye=2, equi=3, thin-prism=4
+        float radial[6] = {};
+        float tangential[2] = {};
+        float thin_prism[4] = {};
+        bool pinhole_ray_distance = false;
+    };
+
     [[nodiscard]] std::vector<float2> collect_depth_anchor_samples(
         const float* points_xyz, // [N,3] CUDA
         size_t num_points,
@@ -104,13 +113,25 @@ namespace lfs::training::kernels {
         float near_plane,
         const float aabb_lo[3],
         const float aabb_hi[3],
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const DepthCameraProjection& projection = {});
 
     // CPU half of fit_depth_anchor: robust affine fits over collected samples.
     // Pure host work — safe to run across a worker thread pool.
-    [[nodiscard]] DepthAnchor fit_depth_anchor_from_samples(const std::vector<float2>& pairs);
+    [[nodiscard]] DepthAnchor fit_depth_anchor_from_samples(const std::vector<float2>& pairs,
+                                                            std::size_t min_samples = 256);
 
     [[nodiscard]] size_t depth_loss_partial_count(size_t num_pixels);
+
+    struct DepthRayGrid {
+        float fx, fy, cx, cy;
+
+        __host__ __device__ float ray_length(const int x, const int y) const {
+            const float nx = (static_cast<float>(x) + 0.5f - cx) / fx;
+            const float ny = (static_cast<float>(y) + 0.5f - cy) / fy;
+            return sqrtf(nx * nx + ny * ny + 1.0f);
+        }
+    };
 
     // Scale-and-shift-invariant depth supervision on alpha-normalized expected
     // depth in inverse-depth space using a fixed per-camera anchor alignment.
@@ -137,6 +158,8 @@ namespace lfs::training::kernels {
         float gradient_term_weight,
         float prior_quantization_step = 0.0f,
         const DepthAnchor* anchor = nullptr,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* pixel_weight = nullptr,
+        const DepthRayGrid* ray_grid = nullptr);
 
 } // namespace lfs::training::kernels

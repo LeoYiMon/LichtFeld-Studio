@@ -3,36 +3,65 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/rml_viewport_overlay.hpp"
+#include "core/event_bridge/localization_manager.hpp"
+#include "core/events.hpp"
 #include "core/logger.hpp"
 #include "gui/gui_focus_state.hpp"
 #include "gui/panel_layout.hpp"
 #include "gui/rmlui/rml_document_utils.hpp"
+#include "gui/rmlui/rml_input_utils.hpp"
 #include "gui/rmlui/rml_theme.hpp"
 #include "gui/rmlui/rml_tooltip.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
+#include "gui/rmlui/rmlui_system_interface.hpp"
+#include "gui/rmlui/rmlui_vk_backend.hpp"
 #include "gui/rmlui/sdl_rml_key_mapping.hpp"
+#include "gui/sequencer_ui_manager.hpp"
+#include "gui/viewport_gizmo_geometry.hpp"
+#include "input/input_controller.hpp"
 #include "internal/resource_paths.hpp"
+#include "preferences.hpp"
 #include "python/python_runtime.hpp"
 #include "python/ui_hooks.hpp"
 #include "theme/theme.hpp"
 
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Element.h>
+#include <RmlUi/Core/Elements/ElementFormControlInput.h>
 #include <RmlUi/Core/Input.h>
+#include <RmlUi/Core/StringUtilities.h>
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <charconv>
+#include <cmath>
 #include <format>
+#include <limits>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lfs::vis::gui {
     namespace {
+        // Below this the empty-scene hint no longer fits beside the tool rail.
+        constexpr float kCrampedViewportWidthDp = 360.0f;
+        constexpr float kCrampedViewportHeightDp = 240.0f;
+
         [[nodiscard]] bool isInteractiveViewportOverlayElement(const Rml::Element* const element) {
-            return element && element->GetTagName() != "body" &&
+            if (!element)
+                return false;
+            for (auto* node = element; node; node = node->GetParentNode()) {
+                if (node->GetId() == "project-drop-overlay" || node->GetId() == "empty-state-hint" ||
+                    node->GetId() == "gamepad-navigation-indicator")
+                    return false;
+            }
+            return element->GetTagName() != "body" &&
                    element->GetTagName() != "#root" &&
                    element->GetId() != "overlay-body" &&
                    element->GetId() != "dm-root" &&
+                   element->GetId() != "viewport-content" &&
                    !element->IsClassSet("viewport-split-divider") &&
-                   !element->IsClassSet("left-dock-resize-indicator");
+                   !element->IsClassSet("comparison-name");
         }
 
         [[nodiscard]] bool isViewportOverlayHoverRoot(const Rml::Element* const element) {
@@ -43,8 +72,10 @@ namespace lfs::vis::gui {
             return tag == "button" || tag == "input" || tag == "textarea" || tag == "select" ||
                    element->IsClassSet("icon-btn") ||
                    element->IsClassSet("toolbar-group-container") ||
+                   element->IsClassSet("toolbar-drag-handle") ||
                    element->IsClassSet("viewport-transform-option") ||
                    element->IsClassSet("viewport-transform-action") ||
+                   element->IsClassSet("viewport-transfer-queue") ||
                    element->IsClassSet("vram-hud-tree-row") ||
                    element->IsClassSet("vram-hud-expand-toggle") ||
                    element->IsClassSet("vram-hud-tab") ||
@@ -54,8 +85,10 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] const Rml::Element* viewportOverlayHoverRoot(
             const Rml::Element* const element) {
-            for (auto* node = element; isInteractiveViewportOverlayElement(node);
-                 node = node->GetParentNode()) {
+            // Walk parents with an explicit null stop (matches isElementOrDescendantOf).
+            for (auto* node = element; node; node = node->GetParentNode()) {
+                if (!isInteractiveViewportOverlayElement(node))
+                    break;
                 if (isViewportOverlayHoverRoot(node))
                     return node;
             }
@@ -71,10 +104,23 @@ namespace lfs::vis::gui {
             return false;
         }
 
+        // Keep guiFocusState in sync with the overlay's live RmlUi focus so
+        // InputController shortcut dispatch sees text editing on the next key.
+        bool publishOverlayTextFocus(Rml::Element* focused) {
+            if (!rml_input::wantsTextInput(focused))
+                return false;
+            auto& focus = guiFocusState();
+            focus.want_capture_keyboard = true;
+            focus.want_text_input = true;
+            return true;
+        }
+
     } // namespace
 
     RmlViewportOverlay::RmlViewportOverlay()
-        : vram_hud_(std::make_unique<VramHudOverlay>()) {}
+        : vram_hud_(std::make_unique<VramHudOverlay>()) {
+        toolbar_drag_listener_.owner = this;
+    }
 
     RmlViewportOverlay::~RmlViewportOverlay() = default;
 
@@ -111,7 +157,8 @@ namespace lfs::vis::gui {
         append(RenderReason::PointerDrag, "pointer_drag");
         append(RenderReason::Keyboard, "keyboard");
         append(RenderReason::LodStats, "lod_stats");
-        append(RenderReason::LeftDockResize, "left_dock_resize");
+        append(RenderReason::ProjectDrag, "project_drag");
+        append(RenderReason::ThemePresentation, "theme_presentation");
         return sources.empty() ? "unknown" : sources;
     }
 
@@ -132,11 +179,17 @@ namespace lfs::vis::gui {
                 LOG_ERROR("RmlViewportOverlay: failed to load viewport_overlay.rml");
                 return;
             }
+            document_->AddEventListener(Rml::EventId::Click, &side_dock_listener_);
+            document_->AddEventListener(Rml::EventId::Keydown, &side_dock_listener_);
             cacheBodyTemplate();
             document_->Show();
             bindReactiveStore();
             refreshGTMetricsOverlayFromStore();
             applyLodStatsOverlay();
+            applyProjectDragOverlay();
+            applySideDocks();
+            attachToolbarDragListeners();
+            updateSourceTransport();
             if (vram_hud_)
                 vram_hud_->onDocumentLoaded(document_);
         } catch (const std::exception& e) {
@@ -149,13 +202,14 @@ namespace lfs::vis::gui {
     }
 
     void RmlViewportOverlay::shutdown() {
+        lfs::python::notify_viewport_overlay_document_unloaded();
         if (doc_registered_)
             lfs::python::unregister_rml_document("viewport_overlay");
         doc_registered_ = false;
         gt_metrics_config_subscription_.reset();
         camera_metrics_subscription_.reset();
-        vram_hud_subscription_.reset();
         document_sync_subscriptions_.clear();
+        resetToolbarDragListeners();
 
         if (vram_hud_)
             vram_hud_->onDocumentDestroyed();
@@ -176,6 +230,7 @@ namespace lfs::vis::gui {
         if (!rml_context_)
             return;
 
+        lfs::python::notify_viewport_overlay_document_unloaded();
         if (doc_registered_)
             lfs::python::unregister_rml_document("viewport_overlay");
         doc_registered_ = false;
@@ -183,13 +238,15 @@ namespace lfs::vis::gui {
         if (rml_manager_)
             rml_manager_->releaseCachedVulkanContext(direct_cache_);
 
+        if (vram_hud_)
+            vram_hud_->onDocumentDestroyed();
+
         if (document_) {
+            resetToolbarDragListeners();
             rml_context_->UnloadDocument(document_);
             rml_context_->Update();
         }
 
-        if (vram_hud_)
-            vram_hud_->onDocumentDestroyed();
         document_ = nullptr;
         body_el_ = nullptr;
         base_rcss_.clear();
@@ -214,12 +271,17 @@ namespace lfs::vis::gui {
                 LOG_ERROR("RmlViewportOverlay: failed to reload viewport_overlay.rml");
                 return;
             }
+            document_->AddEventListener(Rml::EventId::Click, &side_dock_listener_);
+            document_->AddEventListener(Rml::EventId::Keydown, &side_dock_listener_);
             cacheBodyTemplate();
             document_->Show();
             applyGTMetricsOverlay();
             applySplitDividerOverlay();
-            applyLeftDockResizeIndicator();
             applyLodStatsOverlay();
+            applyProjectDragOverlay();
+            applySideDocks();
+            attachToolbarDragListeners();
+            updateSourceTransport();
             if (vram_hud_)
                 vram_hud_->onDocumentLoaded(document_);
             updateToolbarRoots();
@@ -252,6 +314,7 @@ namespace lfs::vis::gui {
             return false;
         last_theme_signature_ = theme_signature;
         has_theme_signature_ = true;
+        viewport_chrome_style_ = loadViewportChromeStylePreference();
 
         if (base_rcss_.empty())
             base_rcss_ = rml_theme::loadBaseRCSS("rmlui/viewport_overlay.rcss");
@@ -282,14 +345,17 @@ namespace lfs::vis::gui {
     }
 
     bool RmlViewportOverlay::syncBuiltinDocument(const bool force) {
-        if (!document_ || (!force && !document_sync_dirty_))
+        const bool requested = std::exchange(document_sync_requested_, false);
+        if (!document_ || (!force && !document_sync_dirty_ && !requested))
             return false;
 
         LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.builtin_document_sync", 0.25);
         const bool dirty = lfs::python::sync_viewport_overlay_document(document_);
         document_sync_dirty_ = false;
-        if (dirty)
+        if (dirty) {
+            toolbar_rail_layout_dirty_ = true;
             markRenderNeeded(RenderReason::DocumentSync);
+        }
         return dirty;
     }
 
@@ -304,25 +370,260 @@ namespace lfs::vis::gui {
             last_hover_element_ = nullptr;
         if (context_size_changed)
             markRenderNeeded(RenderReason::ViewportResize);
+        if (context_size_changed)
+            toolbar_roots_dirty_ = true;
+        if (context_size_changed)
+            toolbar_rail_layout_dirty_ = true;
         vp_pos_ = pos;
         vp_size_ = size;
         screen_origin_ = screen_origin;
+        if (vram_hud_)
+            vram_hud_->setViewportGeometry(
+                viewport_content_offset_, 0.0f,
+                vp_size_.x - viewport_content_offset_, vp_size_.y);
+        if (context_size_changed && project_drag_overlay_.visible)
+            applyProjectDragOverlay();
     }
 
     void RmlViewportOverlay::setViewportContentOffset(const float x) {
         if (std::abs(viewport_content_offset_ - x) > 0.5f) {
             viewport_content_offset_ = x;
             viewport_content_offset_dirty_ = true;
+            toolbar_roots_dirty_ = true;
             markRenderNeeded(RenderReason::ViewportResize);
         }
+        if (vram_hud_)
+            vram_hud_->setViewportGeometry(
+                viewport_content_offset_, 0.0f,
+                vp_size_.x - viewport_content_offset_, vp_size_.y);
+    }
+
+    void RmlViewportOverlay::setSourceTransport(SequencerUIManager& manager,
+                                                std::optional<PlySourceTransport> state) {
+        source_transport_manager_ = &manager;
+        if (source_transport_ == state)
+            return;
+        if (document_ && source_transport_ &&
+            (!state || source_transport_->uuid != state->uuid)) {
+            syncing_source_transport_ = true;
+            for (const char* id : {"ply-source-frame-number", "ply-source-fps"}) {
+                if (auto* field = document_->GetElementById(id); field && field->IsPseudoClassSet("focus"))
+                    field->Blur();
+            }
+            syncing_source_transport_ = false;
+        }
+        source_transport_ = std::move(state);
+        updateSourceTransport();
+        markRenderNeeded(RenderReason::DocumentSync);
+    }
+
+    void RmlViewportOverlay::SourceTransportListener::ProcessEvent(Rml::Event& event) {
+        auto* el = event.GetCurrentElement();
+        if (!owner || !el || !owner->source_transport_manager_)
+            return;
+        const auto& id = el->GetId();
+        if (!owner->source_transport_ || owner->syncing_source_transport_)
+            return;
+        const auto& source = *owner->source_transport_;
+        if (source.frame_count == 0)
+            return;
+        PlySourceTransportCommand command;
+        if (id == "ply-source-play")
+            command.toggle = true;
+        else if (id == "ply-source-reverse")
+            command.reverse = !source.reverse;
+        else if (id == "ply-source-first")
+            command.frame = 0;
+        else if (id == "ply-source-previous")
+            command.frame = source.requested_frame > 0 ? source.requested_frame - 1 : 0;
+        else if (id == "ply-source-next")
+            command.frame = std::min(source.requested_frame + 1, source.frame_count - 1);
+        else if (id == "ply-source-last")
+            command.frame = source.frame_count - 1;
+        else if (id == "ply-source-repeat")
+            command.loop = source.loop == LoopMode::ONCE   ? LoopMode::LOOP
+                           : source.loop == LoopMode::LOOP ? LoopMode::PING_PONG
+                                                           : LoopMode::ONCE;
+        else if (auto* input = dynamic_cast<Rml::ElementFormControlInput*>(el)) {
+            const bool scrub = id == "ply-source-frame";
+            if (!scrub && event.GetId() == Rml::EventId::Change &&
+                !event.GetParameter<bool>("linebreak", false))
+                return;
+            const auto value = input->GetValue();
+            if (id == "ply-source-fps") {
+                const auto fps = parsePlySequenceFps(value);
+                if (fps && *fps != source.fps)
+                    command.fps = *fps;
+            } else if (scrub) {
+                const float frame = std::round(event.GetParameter<float>("value", -1.0f));
+                if (std::isfinite(frame) && frame >= 0.0f && static_cast<double>(frame) < static_cast<double>(source.frame_count))
+                    command.frame = static_cast<size_t>(frame);
+            } else {
+                size_t frame = 0;
+                const auto end = value.data() + value.size();
+                const auto converted = std::from_chars(value.data(), end, frame);
+                if (converted.ec == std::errc{} && converted.ptr == end && frame > 0 &&
+                    frame <= source.frame_count && frame - 1 != source.requested_frame)
+                    command.frame = frame - 1;
+            }
+            if (!scrub) {
+                owner->syncing_source_transport_ = true;
+                if (id == "ply-source-fps")
+                    input->SetValue(std::format("{:g}", command.fps.value_or(source.fps)));
+                else
+                    input->SetValue(std::format("{}", command.frame.value_or(source.requested_frame) + 1));
+                if (event.GetId() == Rml::EventId::Change)
+                    input->Blur();
+                owner->syncing_source_transport_ = false;
+            }
+        }
+        if (command.toggle || command.frame || command.fps || command.loop || command.reverse) {
+            if (auto state = owner->source_transport_manager_->applyPlySourceTransport(source.uuid, command)) {
+                owner->setSourceTransport(*owner->source_transport_manager_, std::move(state));
+            } else if (id == "ply-source-frame-number" || id == "ply-source-fps") {
+                auto* input = static_cast<Rml::ElementFormControlInput*>(el);
+                owner->syncing_source_transport_ = true;
+                input->SetValue(id == "ply-source-fps" ? std::format("{:g}", source.fps)
+                                                       : std::format("{}", source.requested_frame + 1));
+                owner->syncing_source_transport_ = false;
+            }
+        }
+        event.StopPropagation();
+    }
+
+    void RmlViewportOverlay::updateSourceTransport() {
+        if (!document_)
+            return;
+        auto* group = document_->GetElementById("ply-source-transport");
+        if (!group)
+            return;
+        if (!group->HasAttribute("data-transport-ready")) {
+            group->SetAttribute("data-transport-ready", true);
+            source_transport_listener_.owner = this;
+            for (const char* id : {"ply-source-first", "ply-source-previous", "ply-source-reverse", "ply-source-play",
+                                   "ply-source-next", "ply-source-last", "ply-source-repeat"}) {
+                if (auto* button = document_->GetElementById(id))
+                    button->AddEventListener(Rml::EventId::Click, &source_transport_listener_);
+            }
+            if (auto* frame = document_->GetElementById("ply-source-frame"))
+                frame->AddEventListener(Rml::EventId::Change, &source_transport_listener_);
+            for (const char* id : {"ply-source-frame-number", "ply-source-fps"}) {
+                if (auto* field = document_->GetElementById(id)) {
+                    field->AddEventListener(Rml::EventId::Change, &source_transport_listener_);
+                    field->AddEventListener(Rml::EventId::Blur, &source_transport_listener_);
+                }
+            }
+        }
+        group->SetClass("hidden", !source_transport_);
+        if (!source_transport_)
+            return;
+
+        const auto& state = *source_transport_;
+        auto* play = document_->GetElementById("ply-source-play");
+        auto* icon = document_->GetElementById("ply-source-play-icon");
+        auto* reverse = document_->GetElementById("ply-source-reverse");
+        auto* repeat = document_->GetElementById("ply-source-repeat");
+        auto* range = static_cast<Rml::ElementFormControlInput*>(document_->GetElementById("ply-source-frame"));
+        if (!play || !icon || !reverse || !repeat || !range)
+            return;
+        const auto set_attribute = [](Rml::Element& element, const char* name, const char* value) {
+            if (element.GetAttribute<Rml::String>(name, "") != value)
+                element.SetAttribute(name, value);
+        };
+        set_attribute(*play, "data-tooltip", state.playing ? "tooltip.seq_pause" : "tooltip.seq_play");
+        set_attribute(*icon, "src", state.playing ? "../icon/sequencer/pause.png" : "../icon/sequencer/play.png");
+        reverse->SetClass("active", state.reverse);
+        set_attribute(*reverse, "aria-pressed", state.reverse ? "true" : "false");
+        repeat->SetClass("active", state.loop != LoopMode::ONCE);
+        repeat->SetClass("ping-pong", state.loop == LoopMode::PING_PONG);
+        set_attribute(*repeat, "aria-pressed", state.loop != LoopMode::ONCE ? "true" : "false");
+        const auto* loop_tooltip = state.loop == LoopMode::ONCE   ? "sequencer.source_once"
+                                   : state.loop == LoopMode::LOOP ? "sequencer.source_loop"
+                                                                  : "sequencer.source_pingpong";
+        set_attribute(*repeat, "data-tooltip", loop_tooltip);
+        syncing_source_transport_ = true;
+        const auto max_frame = std::format("{}", state.frame_count > 1 ? state.frame_count - 1 : 1);
+        if (range->GetAttribute<Rml::String>("max", "") != max_frame)
+            range->SetAttribute("max", max_frame);
+        if (range->IsDisabled() != (state.frame_count < 2))
+            range->SetDisabled(state.frame_count < 2);
+        const auto frame_value = std::format("{}", state.requested_frame);
+        if (range->GetValue() != frame_value)
+            range->SetValue(frame_value);
+        auto update_field = [&](const char* id, const std::string& value) {
+            auto* field = static_cast<Rml::ElementFormControlInput*>(document_->GetElementById(id));
+            if (field && !field->IsPseudoClassSet("focus") && field->GetValue() != value)
+                field->SetValue(value);
+        };
+        update_field("ply-source-frame-number", std::format("{}", state.requested_frame + 1));
+        update_field("ply-source-fps", std::format("{:g}", state.fps));
+        syncing_source_transport_ = false;
+        auto* total = document_->GetElementById("ply-source-frame-total");
+        const auto count = std::format("/ {}", state.frame_count);
+        if (total && total->GetInnerRML() != count)
+            total->SetInnerRML(count);
+    }
+
+    void RmlViewportOverlay::SideDockListener::ProcessEvent(Rml::Event& event) {
+        auto* target = event.GetTargetElement();
+        while (target && target->GetId() != "left-side-dock-toggle" && target->GetId() != "right-side-dock-toggle" &&
+               target->GetId() != "bottom-dock-toggle")
+            target = target->GetParentNode();
+        if (!target)
+            return;
+        if (event.GetId() == Rml::EventId::Keydown) {
+            const auto key = event.GetParameter<int>("key_identifier", 0);
+            if (!target->IsPseudoClassSet("focus-visible") ||
+                (key != Rml::Input::KI_RETURN && key != Rml::Input::KI_SPACE))
+                return;
+        }
+        const auto side = target->GetId() == "bottom-dock-toggle"       ? lfs::core::SideDock::Bottom
+                          : target->GetId() == "right-side-dock-toggle" ? lfs::core::SideDock::Right
+                                                                        : lfs::core::SideDock::Left;
+        lfs::core::events::ui::ToggleSideDock{.side = side}.emit();
+        event.StopPropagation();
+    }
+
+    void RmlViewportOverlay::setSideDocks(const bool left_visible, const bool left_collapsed,
+                                          const bool right_visible, const bool right_collapsed,
+                                          const bool bottom_visible, const bool bottom_collapsed) {
+        if (left_dock_available_ == left_visible && left_dock_collapsed_ == left_collapsed &&
+            right_dock_available_ == right_visible && right_dock_collapsed_ == right_collapsed &&
+            bottom_dock_available_ == bottom_visible && bottom_dock_collapsed_ == bottom_collapsed)
+            return;
+        left_dock_available_ = left_visible;
+        left_dock_collapsed_ = left_collapsed;
+        right_dock_available_ = right_visible;
+        right_dock_collapsed_ = right_collapsed;
+        bottom_dock_available_ = bottom_visible;
+        bottom_dock_collapsed_ = bottom_collapsed;
+        applySideDocks();
+        markRenderNeeded(RenderReason::ToolbarLayout);
+    }
+
+    void RmlViewportOverlay::applySideDocks() {
+        if (!document_)
+            return;
+        const auto apply = [&](const char* id, const bool available, const bool collapsed) {
+            if (auto* element = document_->GetElementById(id)) {
+                element->SetClass("hidden", !available);
+                element->SetClass("collapsed", collapsed);
+                element->SetAttribute("aria-expanded", collapsed ? "false" : "true");
+            }
+        };
+        apply("left-side-dock-toggle", left_dock_available_, left_dock_collapsed_);
+        apply("right-side-dock-toggle", right_dock_available_, right_dock_collapsed_);
+        apply("bottom-dock-toggle", bottom_dock_available_, bottom_dock_collapsed_);
     }
 
     void RmlViewportOverlay::setToolbarPanels(const float primary_x,
                                               const float primary_width,
+                                              const float inset,
                                               const bool show_secondary,
                                               const float secondary_x,
                                               const float secondary_width) {
         const bool changed =
+            std::abs(toolbar_inset_ - inset) > 0.5f ||
             std::abs(primary_toolbar_x_ - primary_x) > 0.5f ||
             std::abs(primary_toolbar_width_ - primary_width) > 0.5f ||
             show_secondary_toolbar_ != show_secondary ||
@@ -332,6 +633,7 @@ namespace lfs::vis::gui {
             return;
         }
 
+        toolbar_inset_ = inset;
         primary_toolbar_x_ = primary_x;
         primary_toolbar_width_ = primary_width;
         show_secondary_toolbar_ = show_secondary;
@@ -339,11 +641,18 @@ namespace lfs::vis::gui {
         secondary_toolbar_width_ = secondary_width;
         markRenderNeeded(RenderReason::ToolbarLayout);
         toolbar_roots_dirty_ = true;
+        toolbar_rail_layout_dirty_ = true;
         updateToolbarRoots();
     }
 
     void RmlViewportOverlay::setSplitDividerOverlay(SplitDividerOverlayState state) {
         const bool changed =
+            split_divider_overlay_.left_name != state.left_name ||
+            split_divider_overlay_.right_name != state.right_name ||
+            split_divider_overlay_.left_name_right != state.left_name_right ||
+            split_divider_overlay_.right_name_right != state.right_name_right ||
+            split_divider_overlay_.name_bottom != state.name_bottom ||
+            split_divider_overlay_.name_max_width != state.name_max_width ||
             split_divider_overlay_.visible != state.visible ||
             std::abs(split_divider_overlay_.x - state.x) > 0.5f ||
             std::abs(split_divider_overlay_.y - state.y) > 0.5f ||
@@ -358,22 +667,6 @@ namespace lfs::vis::gui {
         markRenderNeeded(RenderReason::SplitDivider);
     }
 
-    void RmlViewportOverlay::setLeftDockResizeIndicator(
-        const bool visible, const bool active, const float thickness) {
-        const float clamped_thickness = std::max(thickness, 0.0f);
-        if (left_dock_resize_visible_ == visible &&
-            left_dock_resize_active_ == active &&
-            std::abs(left_dock_resize_thickness_ - clamped_thickness) <= 0.5f) {
-            return;
-        }
-
-        left_dock_resize_visible_ = visible;
-        left_dock_resize_active_ = active;
-        left_dock_resize_thickness_ = clamped_thickness;
-        applyLeftDockResizeIndicator();
-        markRenderNeeded(RenderReason::LeftDockResize);
-    }
-
     void RmlViewportOverlay::setGTMetricsOverlay(GTMetricsOverlayState state) {
         const bool changed =
             gt_metrics_overlay_.visible != state.visible ||
@@ -381,7 +674,8 @@ namespace lfs::vis::gui {
             std::abs(gt_metrics_overlay_.y - state.y) > 0.5f ||
             gt_metrics_overlay_.psnr_text != state.psnr_text ||
             gt_metrics_overlay_.show_ssim != state.show_ssim ||
-            gt_metrics_overlay_.ssim_text != state.ssim_text;
+            gt_metrics_overlay_.ssim_text != state.ssim_text ||
+            gt_metrics_overlay_.metrics_status != state.metrics_status;
         if (!changed) {
             return;
         }
@@ -423,8 +717,8 @@ namespace lfs::vis::gui {
         if (!vram_hud_)
             return;
         const bool was_visible = vram_hud_->isVisible();
-        vram_hud_->setState(std::move(state));
-        if (was_visible || vram_hud_->isVisible())
+        const bool changed = vram_hud_->setState(std::move(state));
+        if (changed && (was_visible || vram_hud_->isVisible()))
             markRenderNeeded(RenderReason::VramHud);
     }
 
@@ -432,14 +726,6 @@ namespace lfs::vis::gui {
         auto& store = lfs::vis::app_store();
         gt_metrics_config_ = store.gt_metrics_overlay_config.get();
         camera_metrics_ = store.camera_metrics.get();
-
-        const auto vram_hud_state = store.vram_hud.get();
-        RmlViewportOverlay::VramHudOverlayState overlay_state;
-        if (vram_hud_state.visible && vram_hud_state.snapshot) {
-            overlay_state.visible = true;
-            overlay_state.snapshot = *vram_hud_state.snapshot;
-        }
-        setVramHudOverlay(std::move(overlay_state));
 
         gt_metrics_config_subscription_ = store.gt_metrics_overlay_config.subscribe(
             [this](const lfs::vis::AppStore::GTMetricsOverlayConfig& config) {
@@ -451,16 +737,6 @@ namespace lfs::vis::gui {
                 camera_metrics_ = metrics;
                 refreshGTMetricsOverlayFromStore();
             });
-        vram_hud_subscription_ = store.vram_hud.subscribe(
-            [this](const lfs::vis::AppStore::VramHud& state) {
-                RmlViewportOverlay::VramHudOverlayState overlay;
-                if (state.visible && state.snapshot) {
-                    overlay.visible = true;
-                    overlay.snapshot = *state.snapshot;
-                }
-                setVramHudOverlay(std::move(overlay));
-            });
-
         auto mark_document_dirty = [this](const auto&) {
             markDocumentSyncDirty();
         };
@@ -468,14 +744,27 @@ namespace lfs::vis::gui {
         document_sync_subscriptions_.push_back(store.scene_generation.subscribe(mark_document_dirty));
         document_sync_subscriptions_.push_back(store.selection_generation.subscribe(mark_document_dirty));
         document_sync_subscriptions_.push_back(store.active_tool.subscribe(mark_document_dirty));
+        document_sync_subscriptions_.push_back(store.align_state_generation.subscribe(mark_document_dirty));
+        document_sync_subscriptions_.push_back(store.scale_distance_state_generation.subscribe(mark_document_dirty));
         document_sync_subscriptions_.push_back(store.active_submode.subscribe(mark_document_dirty));
         document_sync_subscriptions_.push_back(store.transform_space.subscribe(mark_document_dirty));
         document_sync_subscriptions_.push_back(store.pivot_mode.subscribe(mark_document_dirty));
         document_sync_subscriptions_.push_back(store.multi_transform_mode.subscribe(mark_document_dirty));
-        document_sync_subscriptions_.push_back(store.render_settings_generation.subscribe(mark_document_dirty));
-        document_sync_subscriptions_.push_back(store.viewport_toolbar_generation.subscribe(mark_document_dirty));
-        document_sync_subscriptions_.push_back(store.import_overlay_state.subscribe(mark_document_dirty));
+        document_sync_subscriptions_.push_back(
+            store.render_settings_generation.subscribe(mark_document_dirty));
+        document_sync_subscriptions_.push_back(
+            store.viewport_toolbar_generation.subscribe([this](const auto&) {
+                toolbar_position_preference_dirty_ = true;
+                toolbar_roots_dirty_ = true;
+                markDocumentSyncDirty();
+                markRenderNeeded(RenderReason::ToolbarLayout);
+            }));
+        document_sync_subscriptions_.push_back(
+            store.language_generation.subscribe(mark_document_dirty));
+        document_sync_subscriptions_.push_back(
+            store.import_overlay_state.subscribe(mark_document_dirty));
         document_sync_subscriptions_.push_back(store.video_export_overlay_state.subscribe(mark_document_dirty));
+        document_sync_subscriptions_.push_back(store.gallery_state.subscribe(mark_document_dirty));
     }
 
     void RmlViewportOverlay::refreshGTMetricsOverlayFromStore() {
@@ -486,12 +775,16 @@ namespace lfs::vis::gui {
         state.show_ssim = gt_metrics_config_.show_ssim;
         state.psnr_text = "--";
         state.ssim_text = "--";
+        state.metrics_status = gt_metrics_config_.metrics_status;
 
         if (state.visible && camera_metrics_ &&
             camera_metrics_->camera_id == gt_metrics_config_.current_camera_id) {
-            state.psnr_text = std::format("{:.2f}", camera_metrics_->psnr);
-            if (state.show_ssim && camera_metrics_->ssim.has_value())
-                state.ssim_text = std::format("{:.4f}", *camera_metrics_->ssim);
+            state.metrics_status = camera_metrics_->status;
+            if (state.metrics_status == lfs::vis::AppStore::CameraMetricsStatus::Available) {
+                state.psnr_text = std::format("{:.2f}", camera_metrics_->psnr);
+                if (state.show_ssim && camera_metrics_->ssim.has_value())
+                    state.ssim_text = std::format("{:.4f}", *camera_metrics_->ssim);
+            }
         }
 
         setGTMetricsOverlay(std::move(state));
@@ -500,6 +793,16 @@ namespace lfs::vis::gui {
     bool RmlViewportOverlay::updateToolbarRoots() {
         if (!document_) {
             return false;
+        }
+
+        if (toolbar_position_preference_dirty_) {
+            viewport_toolbar_position_ = loadViewportToolbarPositionPreference();
+            viewport_toolbar_free_y_ = loadViewportToolbarFreeYPreference();
+            toolbar_position_preference_dirty_ = false;
+            if (viewport_toolbar_position_ != "free") {
+                toolbar_drag_active_ = false;
+                toolbar_drag_moved_ = false;
+            }
         }
 
         const bool changed =
@@ -512,12 +815,15 @@ namespace lfs::vis::gui {
         if (!changed)
             return false;
 
+        if (auto* const content = document_->GetElementById("viewport-content"))
+            content->SetClass("split-view", show_secondary_toolbar_);
+
         const auto apply_root = [&](const char* element_id,
                                     const float x,
                                     const float width,
                                     const bool visible) {
             if (auto* const element = document_->GetElementById(element_id)) {
-                element->SetProperty("left", std::format("{:.1f}px", x));
+                element->SetProperty("left", std::format("{:.1f}px", x - viewport_content_offset_));
                 element->SetProperty("width", std::format("{:.1f}px", std::max(width, 0.0f)));
                 element->SetClass("hidden", !visible);
             }
@@ -533,14 +839,304 @@ namespace lfs::vis::gui {
                 element->SetProperty("left", std::format("{:.1f}px", x));
             }
         };
-        apply_left_toolbar_offset("primary-utility-toolbar", -primary_toolbar_x_);
+        apply_left_toolbar_offset("primary-utility-toolbar", toolbar_inset_);
+        apply_left_toolbar_offset("secondary-utility-toolbar", toolbar_inset_);
+        attachToolbarDragListeners();
+        updateSourceTransport();
+        applyToolbarPosition();
         applied_primary_toolbar_x_ = primary_toolbar_x_;
         applied_primary_toolbar_width_ = primary_toolbar_width_;
         applied_show_secondary_toolbar_ = show_secondary_toolbar_;
         applied_secondary_toolbar_x_ = secondary_toolbar_x_;
         applied_secondary_toolbar_width_ = secondary_toolbar_width_;
         toolbar_roots_dirty_ = false;
+        toolbar_rail_layout_dirty_ = true;
         return true;
+    }
+
+    bool RmlViewportOverlay::updateToolbarRailLayout() {
+        if (!document_ || !rml_context_ || !toolbar_rail_layout_dirty_)
+            return false;
+
+        const float available_height = std::max(0.0f, vp_size_.y - 2.0f * toolbar_inset_);
+        auto* const primary_toolbar = document_->GetElementById("primary-utility-toolbar");
+        auto* const secondary_toolbar = document_->GetElementById("secondary-utility-toolbar");
+        auto* const primary_tools = document_->GetElementById("primary-rail-tools");
+        auto* const primary_panels = document_->GetElementById("primary-rail-panels");
+        auto* const secondary_tools = document_->GetElementById("secondary-rail-tools");
+        auto* const secondary_panels = document_->GetElementById("secondary-rail-panels");
+
+        auto* toolbar = primary_toolbar;
+        auto* tools = primary_tools;
+        auto* panels = primary_panels;
+        if (primary_toolbar_width_ <= 0.0f && show_secondary_toolbar_ && secondary_toolbar) {
+            toolbar = secondary_toolbar;
+            tools = secondary_tools;
+            panels = secondary_panels;
+        }
+        if (!toolbar || !tools || !panels)
+            return false;
+
+        const bool tools_empty = tools->GetNumChildren() == 0;
+        const bool panels_empty = panels->GetNumChildren() == 0;
+        const bool both_groups_non_empty = !tools_empty && !panels_empty;
+        bool changed = false;
+
+        const auto set_class_on_roots = [&](const char* class_name, const bool enabled) {
+            bool class_changed = false;
+            const auto set_class = [&](Rml::Element* element) {
+                if (!element || element->IsClassSet(class_name) == enabled)
+                    return;
+                element->SetClass(class_name, enabled);
+                changed = true;
+                class_changed = true;
+            };
+            set_class(primary_toolbar);
+            set_class(secondary_toolbar);
+            return class_changed;
+        };
+
+        bool classes_changed = false;
+        classes_changed |= set_class_on_roots("rail-tools-empty", tools_empty);
+        classes_changed |= set_class_on_roots("rail-panels-empty", panels_empty);
+        classes_changed |= set_class_on_roots("rail-two-column", false);
+        classes_changed |= set_class_on_roots("rail-compact", false);
+        if (classes_changed)
+            rml_context_->Update();
+
+        const auto natural_height = [&]() {
+            return toolbar->GetBox().GetSize(Rml::BoxArea::Border).y;
+        };
+        if (natural_height() > available_height + 0.5f) {
+            if (both_groups_non_empty) {
+                if (set_class_on_roots("rail-two-column", true))
+                    rml_context_->Update();
+                if (natural_height() > available_height + 0.5f) {
+                    if (set_class_on_roots("rail-compact", true))
+                        rml_context_->Update();
+                }
+            } else {
+                if (set_class_on_roots("rail-compact", true))
+                    rml_context_->Update();
+            }
+        }
+
+        toolbar_rail_layout_dirty_ = false;
+        return changed;
+    }
+
+    bool RmlViewportOverlay::updateViewportOverlayPanelLayout() {
+        if (!document_ || !rml_context_)
+            return false;
+
+        auto* const content = document_->GetElementById("viewport-content");
+        if (!content)
+            return false;
+
+        const float content_left = content->GetAbsoluteOffset(Rml::BoxArea::Border).x;
+        float toolbar_right = -1.0f;
+        for (const char* const id : {"primary-utility-toolbar", "secondary-utility-toolbar"}) {
+            auto* const toolbar = document_->GetElementById(id);
+            if (!toolbar || !toolbar->GetParentNode() || toolbar->GetParentNode()->IsClassSet("hidden"))
+                continue;
+
+            const auto offset = toolbar->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto size = toolbar->GetBox().GetSize(Rml::BoxArea::Border);
+            toolbar_right = std::max(toolbar_right, offset.x + size.x);
+        }
+
+        const float panel_left = toolbar_right < 0.0f
+                                     ? -1.0f
+                                     : toolbar_right - content_left +
+                                           8.0f * std::max(rml_context_->GetDensityIndependentPixelRatio(), 0.01f);
+        bool changed = false;
+        for (const char* const id : {"transform-block",
+                                     "selection-block",
+                                     "depth-view-block",
+                                     "gt-compare-mode-block",
+                                     "viewport-export-block"}) {
+            auto* const overlay = document_->GetElementById(id);
+            if (!overlay)
+                continue;
+
+            if (panel_left < 0.0f) {
+                const auto* const current = overlay->GetProperty("left");
+                if (!current || current->ToString() != "12dp") {
+                    overlay->SetProperty("left", "12dp");
+                    changed = true;
+                }
+            } else {
+                const auto value = std::format("{:.1f}px", panel_left);
+                const auto* const current = overlay->GetProperty("left");
+                if (!current || current->ToString() != value) {
+                    overlay->SetProperty("left", value);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    float RmlViewportOverlay::toolbarFreeGap(const float toolbar_height) const {
+        return std::min(toolbar_inset_,
+                        std::max(0.0f, (vp_size_.y - std::max(toolbar_height, 0.0f)) * 0.5f));
+    }
+
+    float RmlViewportOverlay::toolbarFreeTravel(const float toolbar_height) const {
+        const float gap = toolbarFreeGap(toolbar_height);
+        return std::max(0.0f, vp_size_.y - 2.0f * gap - std::max(toolbar_height, 0.0f));
+    }
+
+    float RmlViewportOverlay::toolbarFreeTop(const float toolbar_height) const {
+        return toolbarFreeGap(toolbar_height) +
+               std::clamp(viewport_toolbar_free_y_, 0.0f, 1.0f) *
+                   toolbarFreeTravel(toolbar_height);
+    }
+
+    bool RmlViewportOverlay::applyToolbarPosition() {
+        if (!document_)
+            return false;
+
+        const bool mode_changed =
+            applied_viewport_toolbar_position_ != viewport_toolbar_position_;
+        const bool drag_state_changed =
+            applied_toolbar_drag_active_ != toolbar_drag_active_;
+        bool changed = mode_changed || drag_state_changed;
+
+        if (mode_changed || drag_state_changed) {
+            const auto apply_root_classes = [&](const char* element_id) {
+                if (auto* const root = document_->GetElementById(element_id)) {
+                    root->SetClass("toolbar-position-top", viewport_toolbar_position_ == "top");
+                    root->SetClass("toolbar-position-centered", viewport_toolbar_position_ == "centered");
+                    root->SetClass("toolbar-position-free", viewport_toolbar_position_ == "free");
+                    root->SetClass("toolbar-dragging", toolbar_drag_active_);
+                }
+            };
+            apply_root_classes("primary-toolbar-root");
+            apply_root_classes("secondary-toolbar-root");
+        }
+
+        float fallback_height = 0.0f;
+        if (auto* const primary = document_->GetElementById("primary-utility-toolbar"))
+            fallback_height = primary->GetBox().GetSize(Rml::BoxArea::Border).y;
+
+        const auto apply_toolbar = [&](const char* element_id, float& applied_top) {
+            auto* const toolbar = document_->GetElementById(element_id);
+            if (!toolbar)
+                return;
+
+            if (viewport_toolbar_position_ == "centered") {
+                if (mode_changed)
+                    toolbar->RemoveProperty("margin-top");
+                applied_top = std::numeric_limits<float>::quiet_NaN();
+                return;
+            }
+
+            float height = toolbar->GetBox().GetSize(Rml::BoxArea::Border).y;
+            if (height <= 0.0f)
+                height = fallback_height;
+            const float top = viewport_toolbar_position_ == "free" ? toolbarFreeTop(height) : toolbar_inset_;
+            if (!std::isfinite(applied_top) || std::abs(applied_top - top) > 0.25f) {
+                toolbar->SetProperty("margin-top", std::format("{:.1f}px", top));
+                applied_top = top;
+                changed = true;
+            }
+        };
+        apply_toolbar("primary-utility-toolbar", applied_primary_toolbar_top_);
+        apply_toolbar("secondary-utility-toolbar", applied_secondary_toolbar_top_);
+
+        applied_viewport_toolbar_position_ = viewport_toolbar_position_;
+        applied_toolbar_drag_active_ = toolbar_drag_active_;
+        return changed;
+    }
+
+    void RmlViewportOverlay::attachToolbarDragListeners() {
+        if (!document_)
+            return;
+
+        const auto attach = [&](const char* element_id, Rml::Element*& cached) {
+            auto* const handle = document_->GetElementById(element_id);
+            if (!handle || handle == cached)
+                return;
+            handle->AddEventListener(Rml::EventId::Dragstart, &toolbar_drag_listener_);
+            handle->AddEventListener(Rml::EventId::Drag, &toolbar_drag_listener_);
+            handle->AddEventListener(Rml::EventId::Dragend, &toolbar_drag_listener_);
+            cached = handle;
+        };
+        attach("primary-utility-toolbar-handle", primary_toolbar_drag_handle_);
+        attach("secondary-utility-toolbar-handle", secondary_toolbar_drag_handle_);
+    }
+
+    void RmlViewportOverlay::resetToolbarDragListeners() {
+        if (toolbar_drag_moved_ && viewport_toolbar_position_ == "free")
+            saveViewportToolbarFreeYPreference(viewport_toolbar_free_y_);
+        primary_toolbar_drag_handle_ = nullptr;
+        secondary_toolbar_drag_handle_ = nullptr;
+        toolbar_drag_active_ = false;
+        applied_toolbar_drag_active_ = false;
+        toolbar_drag_moved_ = false;
+        applied_viewport_toolbar_position_.clear();
+        applied_primary_toolbar_top_ = std::numeric_limits<float>::quiet_NaN();
+        applied_secondary_toolbar_top_ = std::numeric_limits<float>::quiet_NaN();
+    }
+
+    void RmlViewportOverlay::ToolbarDragListener::ProcessEvent(Rml::Event& event) {
+        if (owner)
+            owner->onToolbarDrag(event);
+    }
+
+    void RmlViewportOverlay::onToolbarDrag(Rml::Event& event) {
+        if (viewport_toolbar_position_ != "free")
+            return;
+
+        const auto type = event.GetId();
+        const float mouse_y = event.GetParameter("mouse_y", 0.0f);
+        if (type == Rml::EventId::Dragstart) {
+            auto* const handle = event.GetCurrentElement();
+            auto* const toolbar = handle ? handle->GetParentNode() : nullptr;
+            if (!toolbar ||
+                (toolbar->GetId() != "primary-utility-toolbar" &&
+                 toolbar->GetId() != "secondary-utility-toolbar")) {
+                return;
+            }
+            toolbar_drag_active_ = true;
+            toolbar_drag_moved_ = false;
+            toolbar_drag_start_top_ = toolbar->GetAbsoluteOffset().y;
+            toolbar_drag_start_mouse_y_ = mouse_y;
+            applyToolbarPosition();
+            markRenderNeeded(RenderReason::PointerDrag);
+            event.StopPropagation();
+        } else if (type == Rml::EventId::Drag && toolbar_drag_active_) {
+            auto* const handle = event.GetCurrentElement();
+            auto* const toolbar = handle ? handle->GetParentNode() : nullptr;
+            if (!toolbar)
+                return;
+            const float height = toolbar->GetBox().GetSize(Rml::BoxArea::Border).y;
+            const float travel = toolbarFreeTravel(height);
+            const float desired_top = toolbar_drag_start_top_ +
+                                      (mouse_y - toolbar_drag_start_mouse_y_);
+            const float next_y = travel > 0.0f
+                                     ? std::clamp(
+                                           (desired_top - toolbarFreeGap(height)) / travel,
+                                           0.0f,
+                                           1.0f)
+                                     : 0.5f;
+            if (std::abs(next_y - viewport_toolbar_free_y_) > 0.0001f) {
+                viewport_toolbar_free_y_ = next_y;
+                toolbar_drag_moved_ = true;
+                applyToolbarPosition();
+                markRenderNeeded(RenderReason::PointerDrag);
+            }
+            event.StopPropagation();
+        } else if (type == Rml::EventId::Dragend && toolbar_drag_active_) {
+            toolbar_drag_active_ = false;
+            applyToolbarPosition();
+            if (toolbar_drag_moved_)
+                saveViewportToolbarFreeYPreference(viewport_toolbar_free_y_);
+            toolbar_drag_moved_ = false;
+            markRenderNeeded(RenderReason::PointerDrag);
+            event.StopPropagation();
+        }
     }
 
     void RmlViewportOverlay::updateViewportContentOffset() {
@@ -549,7 +1145,27 @@ namespace lfs::vis::gui {
         if (auto* const element = document_->GetElementById("viewport-content")) {
             element->SetProperty("left", std::format("{:.1f}px", viewport_content_offset_));
         }
+        if (auto* const border = document_->GetElementById("left-frame-border"))
+            border->SetProperty("left", std::format("{:.1f}px", viewport_content_offset_));
+        applySplitDividerOverlay();
+        applyProjectDragOverlay();
         viewport_content_offset_dirty_ = false;
+    }
+
+    void RmlViewportOverlay::updateViewportContentClasses(const float dp_ratio) {
+        auto* const content = document_ ? document_->GetElementById("viewport-content") : nullptr;
+        if (!content)
+            return;
+        const float width_dp = (vp_size_.x - viewport_content_offset_) / dp_ratio;
+        const float height_dp = vp_size_.y / dp_ratio;
+        content->SetClass("viewport-cramped",
+                          width_dp < kCrampedViewportWidthDp || height_dp < kCrampedViewportHeightDp);
+        const auto update_gizmo = [&](const char* id, const float width) {
+            if (auto* root = document_->GetElementById(id))
+                root->SetClass("gizmo-cramped", !viewportGizmoFits(width, vp_size_.y, dp_ratio));
+        };
+        update_gizmo("primary-toolbar-root", primary_toolbar_width_);
+        update_gizmo("secondary-toolbar-root", secondary_toolbar_width_);
     }
 
     void RmlViewportOverlay::applySplitDividerOverlay() {
@@ -559,26 +1175,54 @@ namespace lfs::vis::gui {
 
         if (auto* const overlay = document_->GetElementById("split-divider-overlay")) {
             overlay->SetClass("hidden", !split_divider_overlay_.visible);
-            overlay->SetProperty("left", std::format("{:.1f}px", split_divider_overlay_.x));
-            overlay->SetProperty("top", std::format("{:.1f}px", split_divider_overlay_.y));
+            overlay->SetProperty("left", std::format("{:.1f}px", split_divider_overlay_.x - viewport_content_offset_));
+            overlay->SetProperty("top", std::format("{:.1f}px", split_divider_overlay_.y + split_divider_toolbar_clearance_));
             overlay->SetProperty("width", std::format("{:.1f}px", std::max(split_divider_overlay_.width, 0.0f)));
-            overlay->SetProperty("height", std::format("{:.1f}px", std::max(split_divider_overlay_.height, 0.0f)));
+            overlay->SetProperty("height", std::format("{:.1f}px",
+                                                       std::max(split_divider_overlay_.height - split_divider_toolbar_clearance_, 0.0f)));
             markRenderNeeded(RenderReason::SplitDivider);
         }
+        const auto apply_name = [&](const char* id, const std::string& name, float right) {
+            if (auto* element = document_->GetElementById(id)) {
+                element->SetClass("hidden", name.empty());
+                element->SetInnerRML(Rml::StringUtilities::EncodeRml(name));
+                element->SetProperty("right", std::format("{:.1f}px", vp_size_.x - right));
+                element->SetProperty("bottom", std::format("{:.1f}px", vp_size_.y - split_divider_overlay_.name_bottom));
+                element->SetProperty("max-width", std::format("{:.1f}px", split_divider_overlay_.name_max_width));
+            }
+        };
+        apply_name("comparison-name-left", split_divider_overlay_.left_name, split_divider_overlay_.left_name_right);
+        apply_name("comparison-name-right", split_divider_overlay_.right_name, split_divider_overlay_.right_name_right);
     }
 
-    void RmlViewportOverlay::applyLeftDockResizeIndicator() {
-        if (!document_)
-            return;
+    bool RmlViewportOverlay::updateSplitDividerToolbarClearance() {
+        if (!document_ || !split_divider_overlay_.visible)
+            return false;
+        auto* divider = document_->GetElementById("split-divider-overlay");
+        if (!divider)
+            return false;
 
-        if (auto* const indicator =
-                document_->GetElementById("left-dock-resize-indicator")) {
-            indicator->SetClass("hidden", !left_dock_resize_visible_);
-            indicator->SetClass("active", left_dock_resize_active_);
-            indicator->SetProperty(
-                "width",
-                std::format("{:.1f}px", left_dock_resize_thickness_));
+        const auto divider_offset = divider->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const float top = divider_offset.y - split_divider_toolbar_clearance_;
+        float clearance = 0.0f;
+        for (const auto* id : {"primary-align-toolbar", "primary-scale-distance-toolbar",
+                               "secondary-align-toolbar", "secondary-scale-distance-toolbar"}) {
+            auto* toolbar = document_->GetElementById(id);
+            if (!toolbar || !toolbar->IsVisible(true))
+                continue;
+            const auto offset = toolbar->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto size = toolbar->GetBox().GetSize(Rml::BoxArea::Border);
+            if (offset.x < divider_offset.x + split_divider_overlay_.width &&
+                offset.x + size.x > divider_offset.x) {
+                clearance = std::max(clearance, offset.y + size.y - top);
+            }
         }
+
+        if (std::abs(clearance - split_divider_toolbar_clearance_) < 0.5f)
+            return false;
+        split_divider_toolbar_clearance_ = clearance;
+        applySplitDividerOverlay();
+        return true;
     }
 
     void RmlViewportOverlay::applyGTMetricsOverlay() {
@@ -606,6 +1250,16 @@ namespace lfs::vis::gui {
         }
         if (auto* const ssim = document_->GetElementById("gt-metrics-ssim")) {
             ssim->SetInnerRML(metric_text(gt_metrics_overlay_.ssim_text));
+            touched = true;
+        }
+        if (auto* const reason = document_->GetElementById("gt-metrics-training-required")) {
+            reason->SetClass("hidden", gt_metrics_overlay_.metrics_status !=
+                                           lfs::vis::AppStore::CameraMetricsStatus::NeedsInitializedTrainingSession);
+            touched = true;
+        }
+        if (auto* const reason = document_->GetElementById("gt-metrics-calculation-failed")) {
+            reason->SetClass("hidden", gt_metrics_overlay_.metrics_status !=
+                                           lfs::vis::AppStore::CameraMetricsStatus::CalculationFailed);
             touched = true;
         }
 
@@ -653,10 +1307,44 @@ namespace lfs::vis::gui {
             markRenderNeeded(RenderReason::LodStats);
     }
 
-    void RmlViewportOverlay::processInput(const PanelInputState& input) {
+    void RmlViewportOverlay::setProjectDragOverlay(ProjectDragOverlayState state) {
+        if (project_drag_overlay_.visible == state.visible &&
+            project_drag_overlay_.gallery_scene == state.gallery_scene &&
+            project_drag_overlay_.label == state.label) {
+            return;
+        }
+        project_drag_overlay_ = std::move(state);
+        applyProjectDragOverlay();
+        markRenderNeeded(RenderReason::ProjectDrag);
+    }
+
+    void RmlViewportOverlay::applyProjectDragOverlay() {
+        if (!document_)
+            return;
+
+        if (auto* const overlay = document_->GetElementById("project-drop-overlay")) {
+            overlay->SetClass("hidden", !project_drag_overlay_.visible);
+        }
+        if (auto* const title = document_->GetElementById("project-drop-title"))
+            title->SetClass("hidden", project_drag_overlay_.gallery_scene);
+        if (auto* const title = document_->GetElementById("gallery-drop-title"))
+            title->SetClass("hidden", !project_drag_overlay_.gallery_scene);
+        if (auto* const label = document_->GetElementById("project-drop-label")) {
+            label->SetInnerRML(
+                Rml::StringUtilities::EncodeRml(project_drag_overlay_.label));
+        }
+    }
+
+    void RmlViewportOverlay::processInput(const PanelInputState& input, std::function<bool(float, float)> pointer_blocker) {
+        if (rml_manager_ && rml_context_ && rml_manager_->routeInput(rml_context_, input, [this](const PanelInputState& event) { processInput(event); }, false, std::move(pointer_blocker)))
+            return;
         wants_input_ = false;
+        cursor_request_ = {};
         if (!rml_context_ || !document_)
             return;
+        // The pointer rests on the dragged field; its tooltip would cover the panel.
+        const auto* const input_controller = InputController::instance();
+        const bool value_drag = input_controller && input_controller->isValueDragActive();
         if (vp_size_.x <= 0 || vp_size_.y <= 0)
             return;
         if (rml_manager_) {
@@ -687,32 +1375,37 @@ namespace lfs::vis::gui {
             input.mouse_clicked[1] || input.mouse_released[1] ||
             input.mouse_clicked[2] || input.mouse_released[2] ||
             input.mouse_wheel != 0.0f;
-        const bool pointer_drag =
+        const bool any_mouse_down =
             input.mouse_down[0] || input.mouse_down[1] || input.mouse_down[2];
+        if (!any_mouse_down && !mouse_clicked)
+            overlay_owns_pointer_drag_ = false;
         const bool keyboard_event =
-            !input.keys_pressed.empty() || !input.keys_released.empty() ||
-            !input.keys_repeated.empty() || !input.text_codepoints.empty() ||
-            !input.text_inputs.empty() || input.has_text_editing;
-        const bool vram_drag_capture = vram_hud_ && vram_hud_->isCapturingPointer();
+            !input.keys_pressed.empty() || !input.input_events.empty();
+        bool vram_drag_capture = vram_hud_ && vram_hud_->isCapturingPointer();
+        bool toolbar_drag_capture = toolbar_drag_active_;
+        const bool pointer_drag =
+            any_mouse_down &&
+            (overlay_owns_pointer_drag_ || vram_drag_capture || toolbar_drag_capture);
         auto* const focused_before = rml_context_->GetFocusElement();
-        const bool focused_text_target =
-            focused_before &&
-            (focused_before->GetTagName() == "input" ||
-             focused_before->GetTagName() == "textarea");
+        const bool focused_text_target = rml_input::wantsTextInput(focused_before);
         if (mouse_pos_valid_ && !mouse_moved && !pointer_event && !pointer_drag &&
-            !keyboard_event && !vram_drag_capture) {
+            !keyboard_event && !vram_drag_capture && !toolbar_drag_capture) {
             wants_input_ = hovered_interactive_ || focused_text_target;
             auto* const hover = hovered_interactive_ ? rml_context_->GetHoverElement() : nullptr;
             const auto* const hover_root = viewportOverlayHoverRoot(hover);
             if (hovered_interactive_) {
                 guiFocusState().want_capture_mouse = true;
-                if (hover)
-                    tooltip_.setHover(resolveRmlTooltip(hover), hover_root ? hover_root : hover);
+                if (hover) {
+                    cursor_request_ = rmlCursorRequestForName(hover->GetProperty<Rml::String>("cursor"));
+                    if (value_drag)
+                        tooltip_.setHover({}, nullptr);
+                    else
+                        tooltip_.setHover(resolveRmlTooltip(hover), hover_root ? hover_root : hover);
+                }
             } else {
                 tooltip_.setHover({}, nullptr);
             }
-            if (focused_text_target)
-                guiFocusState().want_capture_keyboard = true;
+            publishOverlayTextFocus(focused_before);
             return;
         }
         auto* const point_element = is_inside
@@ -721,6 +1414,27 @@ namespace lfs::vis::gui {
                                               static_cast<float>(rml_my)))
                                         : nullptr;
         const bool point_interactive = viewportOverlayHoverRoot(point_element) != nullptr;
+        bool has_interactive_button_down = false;
+        const bool has_interactive_button_event = std::any_of(
+            input.mouse_button_events.begin(), input.mouse_button_events.end(), [&](const auto& event) {
+                if (event.button >= 3)
+                    return false;
+                const float event_x = event.x - vp_pos_.x;
+                const float event_y = event.y - vp_pos_.y;
+                if (event_x < 0.0f || event_y < 0.0f ||
+                    event_x >= vp_size_.x || event_y >= vp_size_.y)
+                    return false;
+                const bool interactive = viewportOverlayHoverRoot(rml_context_->GetElementAtPoint(
+                                             Rml::Vector2f(event_x, event_y))) != nullptr;
+                if (interactive && event.down)
+                    has_interactive_button_down = true;
+                return interactive;
+            });
+        if (has_interactive_button_down || (mouse_clicked && point_interactive))
+            overlay_owns_pointer_drag_ = true;
+        const bool effective_pointer_drag =
+            any_mouse_down &&
+            (overlay_owns_pointer_drag_ || vram_drag_capture || toolbar_drag_capture);
         const bool hover_target_changed = point_element != last_hover_element_;
         if (focused_text_target &&
             mouse_clicked &&
@@ -730,17 +1444,18 @@ namespace lfs::vis::gui {
             markRenderNeeded(RenderReason::Keyboard);
         }
         if (external_mouse_capture && !point_interactive && !hovered_interactive_ &&
-            !vram_drag_capture) {
+            !vram_drag_capture && !toolbar_drag_capture && !has_interactive_button_event) {
             tooltip_.setHover({}, nullptr);
             return;
         }
         const bool should_process_mouse_move =
             (mouse_moved || pointer_event) &&
-            (was_inside || is_inside || vram_drag_capture) &&
-            (pointer_event || pointer_drag || hover_target_changed ||
-             hovered_interactive_ || was_inside != is_inside || vram_drag_capture) &&
+            (was_inside || is_inside || vram_drag_capture || toolbar_drag_capture) &&
+            (pointer_event || effective_pointer_drag || hover_target_changed ||
+             hovered_interactive_ || was_inside != is_inside || vram_drag_capture ||
+             toolbar_drag_capture) &&
             (is_inside || hovered_interactive_ || was_inside != is_inside ||
-             vram_drag_capture);
+             vram_drag_capture || toolbar_drag_capture);
         if (should_process_mouse_move) {
             mouse_pos_valid_ = true;
             last_mouse_x_ = rml_mx;
@@ -750,20 +1465,23 @@ namespace lfs::vis::gui {
             rml_context_->ProcessMouseMove(rml_mx, rml_my, mods);
             auto* const next_hover = rml_context_->GetHoverElement();
             const auto* const next_hover_root = viewportOverlayHoverRoot(next_hover);
-            if (pointer_event || pointer_drag || vram_drag_capture ||
+            if (pointer_event || effective_pointer_drag || vram_drag_capture || toolbar_drag_capture ||
                 was_inside != is_inside || next_hover_root != prev_hover_root) {
-                if (input.mouse_wheel != 0.0f)
+                if (input.mouse_wheel != 0.0f && (point_interactive || hovered_interactive_ || effective_pointer_drag))
                     markRenderNeeded(RenderReason::PointerWheel);
-                if (input.mouse_clicked[0] || input.mouse_released[0] ||
-                    input.mouse_clicked[1] || input.mouse_released[1] ||
-                    input.mouse_clicked[2] || input.mouse_released[2])
+                if (has_interactive_button_event ||
+                    ((point_interactive || hovered_interactive_ || effective_pointer_drag) &&
+                     (input.mouse_clicked[0] || input.mouse_released[0] ||
+                      input.mouse_clicked[1] || input.mouse_released[1] ||
+                      input.mouse_clicked[2] || input.mouse_released[2])))
                     markRenderNeeded(RenderReason::PointerButton);
-                if (pointer_drag || vram_drag_capture)
+                if (effective_pointer_drag || vram_drag_capture || toolbar_drag_capture)
                     markRenderNeeded(RenderReason::PointerDrag);
                 if (was_inside != is_inside || next_hover_root != prev_hover_root)
                     markRenderNeeded(RenderReason::PointerHover);
             }
-        } else if (mouse_moved && (was_inside || is_inside || vram_drag_capture)) {
+        } else if (mouse_moved &&
+                   (was_inside || is_inside || vram_drag_capture || toolbar_drag_capture)) {
             mouse_pos_valid_ = true;
             last_mouse_x_ = rml_mx;
             last_mouse_y_ = rml_my;
@@ -775,78 +1493,100 @@ namespace lfs::vis::gui {
         const auto* const hover_root = viewportOverlayHoverRoot(hover);
         const bool over_interactive = is_inside && hover_root != nullptr;
         hovered_interactive_ = over_interactive;
+        if (over_interactive && hover)
+            cursor_request_ = rmlCursorRequestForName(hover->GetProperty<Rml::String>("cursor"));
 
-        if (over_interactive || vram_drag_capture) {
+        bool replayed_button_events = false;
+        for (const auto& event : input.mouse_button_events) {
+            if (event.button >= 3)
+                continue;
+            const float event_x = event.x - vp_pos_.x;
+            const float event_y = event.y - vp_pos_.y;
+            const bool event_inside = event_x >= 0.0f && event_x < vp_size_.x &&
+                                      event_y >= 0.0f && event_y < vp_size_.y;
+            const auto* const event_element = event_inside
+                                                  ? rml_context_->GetElementAtPoint(
+                                                        Rml::Vector2f(event_x, event_y))
+                                                  : nullptr;
+            if (event.down && event.button == 0 && event_inside &&
+                !rml_input::isSelectRelatedElement(event_element)) {
+                if (rml_input::hideOpenSelectBoxes(*rml_context_))
+                    markRenderNeeded(RenderReason::PointerButton);
+            }
+            if (!vram_drag_capture && !toolbar_drag_capture &&
+                viewportOverlayHoverRoot(event_element) == nullptr)
+                continue;
+            rml_context_->ProcessMouseMove(static_cast<int>(event_x),
+                                           static_cast<int>(event_y), mods);
+            markRenderNeeded(RenderReason::PointerButton);
+            if (event.down)
+                rml_context_->ProcessMouseButtonDown(event.button, mods);
+            else
+                rml_context_->ProcessMouseButtonUp(event.button, mods);
+            replayed_button_events = true;
+        }
+
+        if (!replayed_button_events && input.mouse_clicked[0] && is_inside &&
+            !rml_input::isSelectRelatedElement(point_element)) {
+            if (rml_input::hideOpenSelectBoxes(*rml_context_))
+                markRenderNeeded(RenderReason::PointerButton);
+        }
+
+        if (over_interactive || vram_drag_capture || toolbar_drag_capture ||
+            replayed_button_events) {
             wants_input_ = true;
             guiFocusState().want_capture_mouse = true;
 
-            if (input.mouse_clicked[0]) {
-                markRenderNeeded(RenderReason::PointerButton);
-                rml_context_->ProcessMouseButtonDown(0, mods);
-            }
-            if (input.mouse_released[0]) {
-                markRenderNeeded(RenderReason::PointerButton);
-                rml_context_->ProcessMouseButtonUp(0, mods);
-            }
-            if (input.mouse_clicked[1]) {
-                markRenderNeeded(RenderReason::PointerButton);
-                rml_context_->ProcessMouseButtonDown(1, mods);
-            }
-            if (input.mouse_released[1]) {
-                markRenderNeeded(RenderReason::PointerButton);
-                rml_context_->ProcessMouseButtonUp(1, mods);
+            if (!replayed_button_events &&
+                (over_interactive || vram_drag_capture || toolbar_drag_capture)) {
+                if (input.mouse_clicked[0]) {
+                    markRenderNeeded(RenderReason::PointerButton);
+                    rml_context_->ProcessMouseButtonDown(0, mods);
+                }
+                if (input.mouse_released[0]) {
+                    markRenderNeeded(RenderReason::PointerButton);
+                    rml_context_->ProcessMouseButtonUp(0, mods);
+                }
+                if (input.mouse_clicked[1]) {
+                    markRenderNeeded(RenderReason::PointerButton);
+                    rml_context_->ProcessMouseButtonDown(1, mods);
+                }
+                if (input.mouse_released[1]) {
+                    markRenderNeeded(RenderReason::PointerButton);
+                    rml_context_->ProcessMouseButtonUp(1, mods);
+                }
             }
             if (input.mouse_wheel != 0.0f) {
                 markRenderNeeded(RenderReason::PointerWheel);
-                rml_context_->ProcessMouseWheel(Rml::Vector2f(0.0f, -input.mouse_wheel), mods);
+                rml_context_->ProcessMouseWheel(
+                    Rml::Vector2f(-input.mouse_wheel_x, -input.mouse_wheel), mods);
             }
 
-            if (hover)
+            if (value_drag)
+                tooltip_.setHover({}, nullptr);
+            else if (hover)
                 tooltip_.setHover(resolveRmlTooltip(hover), hover_root ? hover_root : hover);
         } else {
             tooltip_.setHover({}, nullptr);
         }
 
-        // Forward keyboard + text input whenever an RmlUi element on this context owns focus
-        // (e.g. the Annotations / Drill-down filter <input>). This must run regardless of
-        // over_interactive, because a text input keeps focus even when the mouse roams away.
+        // Focused scrub fields and selects need keys too, including when the
+        // pointer leaves the overlay. Only text controls request text input.
         if (auto* focused = rml_context_->GetFocusElement()) {
-            const auto tag = focused->GetTagName();
-            const bool is_text_target = tag == "input" || tag == "textarea";
-            if (is_text_target) {
+            if (publishOverlayTextFocus(focused) ||
+                (keyboard_event && rml_input::hasFocusedKeyboardTarget(focused))) {
                 wants_input_ = true;
-                guiFocusState().want_capture_keyboard = true;
-                // Numpad digit and period scancodes must be suppressed from
-                // ProcessKeyDown / ProcessKeyUp when a text input is focused,
-                // otherwise RmlUi treats them as navigation keys (Home, End,
-                // arrows, etc.). The actual digit text arrives via
-                // ProcessTextInput below. This mirrors the fix in
-                // rml_panel_host.cpp for the sidebar text inputs.
-                auto isNumpadTextKey = [](int sc) {
-                    return (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_0) ||
-                           sc == SDL_SCANCODE_KP_PERIOD;
-                };
-                for (const int sc : input.keys_pressed) {
-                    if (isNumpadTextKey(sc))
-                        continue;
-                    const auto rml_key = sdlScancodeToRml(static_cast<SDL_Scancode>(sc));
-                    if (rml_key != Rml::Input::KI_UNKNOWN) {
+                auto* const handler = rml_manager_ ? rml_manager_->getTextInputHandler() : nullptr;
+                for (const auto& event : input.input_events) {
+                    const bool composing = handler && handler->isComposing();
+                    if (event.kind == FrameInputEventKind::KeyDown &&
+                        event.scancode == SDL_SCANCODE_ESCAPE &&
+                        rml_input::shouldCancelOnEscape(rml_context_->GetFocusElement(), composing)) {
+                        if (rml_input::cancelFocusedElement(*rml_context_))
+                            markRenderNeeded(RenderReason::Keyboard);
+                    } else if (rml_input::processKeyboardEvent(*rml_context_, event, handler)) {
                         markRenderNeeded(RenderReason::Keyboard);
-                        rml_context_->ProcessKeyDown(rml_key, mods);
                     }
-                }
-                for (const int sc : input.keys_released) {
-                    if (isNumpadTextKey(sc))
-                        continue;
-                    const auto rml_key = sdlScancodeToRml(static_cast<SDL_Scancode>(sc));
-                    if (rml_key != Rml::Input::KI_UNKNOWN) {
-                        markRenderNeeded(RenderReason::Keyboard);
-                        rml_context_->ProcessKeyUp(rml_key, mods);
-                    }
-                }
-                for (uint32_t cp : input.text_codepoints) {
-                    markRenderNeeded(RenderReason::Keyboard);
-                    rml_context_->ProcessTextInput(static_cast<Rml::Character>(cp));
                 }
             }
         }
@@ -884,6 +1624,7 @@ namespace lfs::vis::gui {
             // Restore the original unbound body markup instead of recycling
             // the live subtree, which may already contain expanded data-for views.
             if (!body_template_rml_.empty()) {
+                resetToolbarDragListeners();
                 body->SetInnerRML(Rml::String(body_template_rml_));
                 toolbar_roots_dirty_ = true;
             } else {
@@ -903,6 +1644,10 @@ namespace lfs::vis::gui {
         wrapper_ptr->SetProperty("width", "100%");
         wrapper_ptr->SetProperty("height", "100%");
         auto* wrapper = body->AppendChild(std::move(wrapper_ptr));
+        if (!wrapper) {
+            LOG_ERROR("RmlViewportOverlay: AppendChild failed for data-model wrapper");
+            return;
+        }
         markRenderNeeded(RenderReason::DataModelBinding);
 
         std::vector<Rml::Element*> children_to_move;
@@ -915,10 +1660,16 @@ namespace lfs::vis::gui {
         for (auto* child : children_to_move)
             wrapper->AppendChild(body->RemoveChild(child));
 
+        viewport_content_offset_dirty_ = true;
+        toolbar_roots_dirty_ = true;
+        updateViewportContentOffset();
         applyGTMetricsOverlay();
         applySplitDividerOverlay();
-        applyLeftDockResizeIndicator();
         applyLodStatsOverlay();
+        applyProjectDragOverlay();
+        applySideDocks();
+        attachToolbarDragListeners();
+        updateSourceTransport();
         if (vram_hud_)
             vram_hud_->onDocumentLoaded(document_);
     }
@@ -962,25 +1713,157 @@ namespace lfs::vis::gui {
         });
     }
 
+    void RmlViewportOverlay::renderFrostedGlass() {
+        if (viewport_chrome_style_ != "frosted" || !document_ || !rml_manager_)
+            return;
+        auto* const renderer = rml_manager_->getVulkanRenderInterface();
+        if (!renderer)
+            return;
+
+        std::vector<RenderInterface_VK::FrostedGlassRegion> regions;
+        const auto is_visible = [](Rml::Element* element) {
+            for (auto* node = element; node; node = node->GetParentNode()) {
+                if (node->GetDisplay() == Rml::Style::Display::None)
+                    return false;
+            }
+            return element != nullptr;
+        };
+        const float framebuffer_x = vp_pos_.x - screen_origin_.x;
+        const float framebuffer_y = vp_pos_.y - screen_origin_.y;
+        const auto append_region = [&](Rml::Element* element, const float radius) {
+            if (!is_visible(element))
+                return;
+            const auto offset = element->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto size = element->GetBox().GetSize(Rml::BoxArea::Border);
+            if (size.x <= 0.0f || size.y <= 0.0f)
+                return;
+            regions.push_back({
+                .x = framebuffer_x + offset.x,
+                .y = framebuffer_y + offset.y,
+                .width = size.x,
+                .height = size.y,
+                .radius = radius,
+            });
+        };
+
+        constexpr std::array<std::string_view, 8> toolbar_ids = {
+            "primary-utility-toolbar",
+            "secondary-utility-toolbar",
+            "primary-transform-toolbar",
+            "primary-mirror-toolbar",
+            "primary-crop-toolbar",
+            "secondary-transform-toolbar",
+            "secondary-mirror-toolbar",
+            "secondary-crop-toolbar",
+        };
+        for (const std::string_view id : toolbar_ids)
+            append_region(document_->GetElementById(std::string(id)), 9.0f);
+
+        Rml::ElementList gizmo_containers;
+        document_->GetElementsByClassName(gizmo_containers, "viewport-gizmo-controls");
+        for (Rml::Element* container : gizmo_containers) {
+            if (!is_visible(container))
+                continue;
+            Rml::ElementList buttons;
+            container->GetElementsByClassName(buttons, "icon-btn");
+            for (Rml::Element* button : buttons)
+                append_region(button, 5.0f);
+        }
+
+        Rml::ElementList panels;
+        document_->GetElementsByClassName(panels, "viewport-transform-panel");
+        for (Rml::Element* panel : panels)
+            append_region(panel, 8.0f);
+
+        if (regions.empty())
+            return;
+
+        const bool rendered = renderer->RenderFrostedGlass({regions.data(), regions.size()});
+        if (!rml_theme::setFrostedGlassAvailable(rendered))
+            return;
+
+        if (rendered) {
+            LOG_INFO("Frosted viewport chrome is available; restoring frosted theme tokens");
+        } else {
+            LOG_WARN("Frosted viewport chrome is unavailable; using translucent theme tokens");
+        }
+        markRenderNeeded(RenderReason::ThemePresentation);
+    }
+
+    void RmlViewportOverlay::syncGamepadIndicator() {
+        const auto* controller = InputController::instance();
+        const bool enabled = controller && controller->gamepadNavigationSettings().enabled;
+        if (!enabled && !gamepad_indicator_visible_)
+            return;
+        auto* element = document_ ? document_->GetElementById("gamepad-navigation-indicator") : nullptr;
+        if (!element)
+            return;
+        gamepad_indicator_visible_ = enabled;
+        if (element->IsClassSet("hidden") == enabled) {
+            element->SetClass("hidden", !enabled);
+            markRenderNeeded(RenderReason::DocumentHook);
+        }
+        if (!enabled)
+            return;
+        const std::string_view status = controller->gamepadNavigationStatus();
+        const bool ready = status == "ready" || status == "moving";
+        const auto set_class = [&](Rml::Element* target, const char* name, bool value) {
+            if (target && target->IsClassSet(name) != value) {
+                target->SetClass(name, value);
+                markRenderNeeded(RenderReason::DocumentHook);
+            }
+        };
+        const auto set_text = [&](const char* id, const std::string& text) {
+            if (auto* target = document_->GetElementById(id)) {
+                const auto encoded = Rml::StringUtilities::EncodeRml(text);
+                if (target->GetInnerRML() != encoded) {
+                    target->SetInnerRML(encoded);
+                    markRenderNeeded(RenderReason::DocumentHook);
+                }
+            }
+        };
+        set_text("gamepad-indicator-label", LOC("preferences.input_gamepad"));
+        set_class(element, "is-ready", ready);
+        set_class(element, "needs-action", !ready && status != "suspended");
+        const auto mode_key = controller->cameraNavigationMode() == InputController::CameraNavigationMode::Walk
+                                  ? std::string("collision.walk")
+                                  : std::string("preferences.navigation_") + InputController::cameraNavigationModeName(controller->cameraNavigationMode());
+        set_text("gamepad-indicator-mode", LOC(mode_key));
+        const bool split = split_divider_overlay_.visible;
+        set_class(document_->GetElementById("gamepad-indicator-panel"), "hidden", !split);
+        if (split)
+            set_text("gamepad-indicator-panel", controller->gamepadNavigationPanel() == SplitViewPanelId::Right
+                                                    ? LOC("gamepad.indicator.right")
+                                                    : LOC("gamepad.indicator.left"));
+        set_class(document_->GetElementById("gamepad-indicator-status"), "hidden", ready);
+        if (!ready) {
+            const auto key = "gamepad.indicator." + std::string(status);
+            set_text("gamepad-indicator-status", LOC(key));
+        }
+    }
+
     void RmlViewportOverlay::renderCached() {
         if (!rml_context_ || !document_)
             return;
         if (vp_size_.x <= 0 || vp_size_.y <= 0)
             return;
 
+        syncGamepadIndicator();
+
         const int w = static_cast<int>(vp_size_.x);
         const int h = static_cast<int>(vp_size_.y);
         const bool theme_current =
             has_theme_signature_ && rml_theme::currentThemeSignature() == last_theme_signature_;
         const bool document_hooks_due = shouldRunAnyDocumentHooks(false);
-        const bool builtin_document_sync_due = document_sync_dirty_;
+        const bool builtin_document_sync_due = document_sync_dirty_ || document_sync_requested_ ||
+                                               lfs::python::has_pending_rml_document_updates(document_);
         bool tooltip_changed = false;
         if (tooltip_.hasActiveState()) {
             LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.tooltip", 0.25);
             tooltip_changed = applyFrameTooltip();
         }
         if (rml_manager_) {
-            rml_manager_->setContextNeedsPassiveMouseMoveFrames(rml_context_, tooltip_.needsFrame());
+            rml_manager_->setContextNeedsPassiveMouseMoveFrames(rml_context_, tooltip_.hasActiveState());
             rml_manager_->setContextTooltipRevealDeadline(rml_context_, tooltip_.revealDeadline());
         }
         const bool can_update_tooltip_only =
@@ -995,7 +1878,9 @@ namespace lfs::vis::gui {
             rml_context_->SetDimensions(Rml::Vector2i(w, h));
             rml_context_->Update();
             queueCachedVulkanContext(true);
-            animation_active_ = (rml_context_->GetNextUpdateDelay() == 0);
+            const double next_delay = rml_context_->GetNextUpdateDelay();
+            next_update_delay_ = next_delay;
+            animation_active_ = (next_delay == 0.0);
             return;
         }
         const bool can_reuse = theme_current && !render_needed_ && !animation_active_ &&
@@ -1018,6 +1903,8 @@ namespace lfs::vis::gui {
         if (vp_size_.x <= 0 || vp_size_.y <= 0)
             return;
 
+        syncGamepadIndicator();
+
         if (!doc_registered_) {
             lfs::python::register_rml_document("viewport_overlay", document_);
             doc_registered_ = true;
@@ -1027,13 +1914,21 @@ namespace lfs::vis::gui {
             return;
 
         const bool theme_changed = updateTheme();
+        const float toolbar_dpi = std::max(rml_context_->GetDensityIndependentPixelRatio(), 0.01f);
+        const bool dpi_changed = std::abs(last_toolbar_dpi_ - toolbar_dpi) > 0.001f;
+        if (theme_changed || dpi_changed)
+            toolbar_rail_layout_dirty_ = true;
         const int w = static_cast<int>(vp_size_.x);
         const int h = static_cast<int>(vp_size_.y);
         const bool size_changed = (w != last_render_w_ || h != last_render_h_);
         const bool toolbar_changed = updateToolbarRoots();
+        const bool content_offset_changed = viewport_content_offset_dirty_;
         updateViewportContentOffset();
+        updateViewportContentClasses(toolbar_dpi);
+        const bool python_document_dirty = lfs::python::consume_pending_rml_document_updates(document_);
         const bool document_force = theme_changed || size_changed || toolbar_changed;
         bool document_dirty = syncBuiltinDocument(document_force);
+        document_dirty |= python_document_dirty;
         const bool run_prepend_document_hooks = shouldRunDocumentHooks(document_force, true);
         const bool run_append_document_hooks = shouldRunDocumentHooks(document_force, false);
         if (run_prepend_document_hooks || run_append_document_hooks) {
@@ -1067,12 +1962,12 @@ namespace lfs::vis::gui {
             tooltip_changed = applyFrameTooltip();
         }
         if (rml_manager_) {
-            rml_manager_->setContextNeedsPassiveMouseMoveFrames(rml_context_, tooltip_.needsFrame());
+            rml_manager_->setContextNeedsPassiveMouseMoveFrames(rml_context_, tooltip_.hasActiveState());
             rml_manager_->setContextTooltipRevealDeadline(rml_context_, tooltip_.revealDeadline());
         }
 
         const bool needs_render = render_needed_ || animation_active_ || document_dirty ||
-                                  theme_changed || size_changed || toolbar_changed ||
+                                  theme_changed || size_changed || dpi_changed || toolbar_changed ||
                                   tooltip_changed || had_data_model_binding_dirty;
         if (!needs_render) {
             queueCachedVulkanContext(direct_cache_.texture == 0 ||
@@ -1099,7 +1994,7 @@ namespace lfs::vis::gui {
                                                 static_cast<int>(vp_pos_.x - screen_origin_.x),
                                                 static_cast<int>(vp_pos_.y - screen_origin_.y));
             }
-            {
+            if (size_changed) {
                 LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.update.set_dimensions", 0.25);
                 rml_context_->SetDimensions(Rml::Vector2i(w, h));
             }
@@ -1107,17 +2002,111 @@ namespace lfs::vis::gui {
                 LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.update.context_update", 0.25);
                 rml_context_->Update();
             }
+            if (vram_hud_ && vram_hud_->initializeGeometryAfterLayout())
+                rml_context_->Update();
+            const bool rail_layout_changed = updateToolbarRailLayout();
+            if (viewport_toolbar_position_ == "free" && applyToolbarPosition()) {
+                LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.update.toolbar_position", 0.25);
+                rml_context_->Update();
+            }
+            if (toolbar_changed || content_offset_changed || size_changed || dpi_changed || rail_layout_changed) {
+                if (updateViewportOverlayPanelLayout())
+                    rml_context_->Update();
+            }
+            if (auto* bar = document_->GetElementById("primary-align-toolbar")) {
+                auto* row = bar->GetParentNode();
+                const float dpi = rml_context_->GetDensityIndependentPixelRatio();
+                const bool model_alignment = row->IsClassSet("model-align-active") && bar->IsVisible(true);
+                float bar_width = 0.0f;
+                bool bar_size_changed = false;
+                if (model_alignment) {
+                    const auto& box = bar->GetBox();
+                    bar_width = box.GetSize(Rml::BoxArea::Border).x - box.GetSize(Rml::BoxArea::Content).x;
+                    for (int i = 0; i < bar->GetNumChildren(); ++i) {
+                        auto* child = bar->GetChild(i);
+                        if (child->IsVisible(true))
+                            bar_width += child->GetBox().GetSize(Rml::BoxArea::Margin).x;
+                    }
+                    if (std::abs(box.GetSize(Rml::BoxArea::Border).x - bar_width) > 0.5f) {
+                        bar->SetProperty("width", std::format("{:.1f}px", bar_width));
+                        bar_size_changed = true;
+                    }
+                } else {
+                    bar->RemoveProperty("width");
+                }
+                auto* primary_controls = document_->GetElementById("primary-viewport-gizmo-controls");
+                const float left = row->GetParentNode()->GetAbsoluteOffset(Rml::BoxArea::Border).x;
+                const float margin = 8.0f * dpi;
+                float lane_width = primary_toolbar_width_;
+                if (primary_controls && primary_controls->IsVisible(true))
+                    lane_width = primary_controls->GetAbsoluteOffset(Rml::BoxArea::Border).x - left;
+                const bool wide = bar_width + 2.0f * margin > lane_width;
+                if (model_alignment) {
+                    float top = 5.0f * dpi;
+                    float width = lane_width;
+                    if (wide) {
+                        width = show_secondary_toolbar_
+                                    ? secondary_toolbar_x_ + secondary_toolbar_width_ - primary_toolbar_x_
+                                    : primary_toolbar_width_;
+                        for (const auto* id : {"primary-viewport-gizmo-controls", "secondary-viewport-gizmo-controls"}) {
+                            if (auto* controls = document_->GetElementById(id); controls && controls->IsVisible(true)) {
+                                top = std::max(top, controls->GetAbsoluteOffset(Rml::BoxArea::Border).y -
+                                                        row->GetParentNode()->GetAbsoluteOffset(Rml::BoxArea::Border).y +
+                                                        controls->GetBox().GetSize(Rml::BoxArea::Border).y + 5.0f * dpi);
+                            }
+                        }
+                    }
+                    const float current_top = row->GetAbsoluteOffset(Rml::BoxArea::Border).y -
+                                              row->GetParentNode()->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+                    if (bar_size_changed || !row->IsClassSet("alignment-positioned") ||
+                        std::abs(row->GetBox().GetSize(Rml::BoxArea::Border).x - width) > 0.5f ||
+                        std::abs(current_top - top) > 0.5f) {
+                        row->SetClass("alignment-positioned", true);
+                        row->SetProperty("width", std::format("{:.1f}px", width));
+                        row->SetProperty("top", std::format("{:.1f}px", top));
+                        rml_context_->Update();
+                    }
+                } else if (row->IsClassSet("alignment-positioned")) {
+                    row->SetClass("alignment-positioned", false);
+                    row->RemoveProperty("width");
+                    row->RemoveProperty("top");
+                    rml_context_->Update();
+                }
+            }
+            if (updateSplitDividerToolbarClearance())
+                rml_context_->Update();
         }
 
         queueCachedVulkanContext(true);
         {
             LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.update.next_delay", 0.25);
-            animation_active_ = (rml_context_->GetNextUpdateDelay() == 0);
+            const double next_delay = rml_context_->GetNextUpdateDelay();
+            next_update_delay_ = next_delay;
+            animation_active_ = (next_delay == 0.0);
         }
         render_needed_ = false;
         render_reason_bits_ = 0;
         last_render_w_ = w;
         last_render_h_ = h;
+        last_toolbar_dpi_ = toolbar_dpi;
+    }
+
+    std::optional<double> RmlViewportOverlay::nextScheduledUpdateDelay() const {
+        std::optional<double> delay;
+        if (std::isfinite(next_update_delay_) && next_update_delay_ > 0.0)
+            delay = next_update_delay_;
+
+        // Passive document hooks poll toolbar state even when Rml itself has
+        // no animation deadline. Keep that poll alive while the frame loop idles.
+        if (document_ && vp_size_.x > 0 && vp_size_.y > 0 &&
+            (lfs::python::has_python_hooks("viewport_overlay", "document", true) ||
+             lfs::python::has_python_hooks("viewport_overlay", "document", false))) {
+            const auto elapsed = std::chrono::steady_clock::now() - last_document_hook_run_;
+            const double hook_delay = std::max(
+                0.001, std::chrono::duration<double>(kDocumentHookPollInterval - elapsed).count());
+            delay = delay ? std::min(*delay, hook_delay) : hook_delay;
+        }
+        return delay;
     }
 
 } // namespace lfs::vis::gui

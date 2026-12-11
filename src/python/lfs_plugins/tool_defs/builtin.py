@@ -11,7 +11,7 @@ from __future__ import annotations
 from .definition import ToolDef, SubmodeDef, PivotModeDef
 
 
-_CROP_VOLUME_TYPES = {"CROPBOX", "ELLIPSOID"}
+_CROP_VOLUME_TYPES = {"CROPBOX", "ELLIPSOID", "CROP_POLYGON"}
 _CROPBOX_TARGET_TYPES = {"SPLAT", "POINTCLOUD"} | _CROP_VOLUME_TYPES
 
 
@@ -117,20 +117,20 @@ def _poll_has_gaussians(context) -> bool:
     )
 
 
-def _poll_can_select(context) -> bool:
-    return _poll_has_gaussians(context) and not _selection_is_crop_volume()
-
-
 def _poll_can_transform(context) -> bool:
-    return bool(getattr(context, "can_transform", False)) and not _selection_is_crop_volume()
+    return bool(getattr(context, "can_transform", False))
 
 
 def _poll_can_mirror(_context) -> bool:
-    return _poll_builtin_tool_available("builtin.mirror") and not _selection_is_crop_volume()
+    return _poll_builtin_tool_available("builtin.mirror")
 
 
 def _poll_can_align(_context) -> bool:
-    return _poll_builtin_tool_available("builtin.align") and not _selection_is_crop_volume()
+    return _poll_builtin_tool_available("builtin.align")
+
+
+def _poll_can_scale_distance(_context) -> bool:
+    return _poll_builtin_tool_available("builtin.scale_distance")
 
 
 def _poll_can_cropbox(context) -> bool:
@@ -143,30 +143,40 @@ def _poll_can_cropbox(context) -> bool:
     return _selection_has_cropbox_target()
 
 
+def _poll_can_second_crop(context) -> bool:
+    try:
+        import lichtfeld as lf
+        return lf.ui.is_point_cloud_forced() and _poll_can_cropbox(context)
+    except Exception:
+        return False
+
+
 BUILTIN_TOOLS: tuple[ToolDef, ...] = (
     ToolDef(
         id="builtin.select",
         label="Select",
+        label_key="tool_defs.select",
         icon="selection",
         group="select",
         order=10,
         description="Select gaussians",
         shortcut="1",
         submodes=(
-            SubmodeDef("centers", "Centers", "circle-dot"),
+            SubmodeDef("centers", "Centers", "select-centers"),
             SubmodeDef("rectangle", "Rectangle", "rectangle"),
             SubmodeDef("polygon", "Polygon", "polygon"),
             SubmodeDef("lasso", "Lasso", "lasso"),
-            SubmodeDef("rings", "Rings", "ring"),
+            SubmodeDef("rings", "Rings", "select-rings"),
             SubmodeDef("color", "Color", "color-picker"),
             SubmodeDef("box", "Box", "box"),
             SubmodeDef("sphere", "Sphere", "sphere"),
         ),
-        poll=_poll_can_select,
+        poll=_poll_has_gaussians,
     ),
     ToolDef(
         id="builtin.translate",
         label="Move",
+        label_key="tool_defs.move",
         icon="translation",
         group="transform",
         order=20,
@@ -186,6 +196,7 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
     ToolDef(
         id="builtin.rotate",
         label="Rotate",
+        label_key="tool_defs.rotate",
         icon="rotation",
         group="transform",
         order=30,
@@ -205,6 +216,7 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
     ToolDef(
         id="builtin.scale",
         label="Scale",
+        label_key="tool_defs.scale",
         icon="scaling",
         group="transform",
         order=40,
@@ -224,6 +236,7 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
     ToolDef(
         id="builtin.mirror",
         label="Mirror",
+        label_key="tool_defs.mirror",
         icon="mirror",
         group="transform",
         order=50,
@@ -237,8 +250,20 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
         poll=_poll_can_mirror,
     ),
     ToolDef(
+        id="builtin.roi",
+        label="ROI",
+        label_key="tool_defs.roi",
+        icon="roi",
+        group="utility",
+        order=70,
+        description="Training region of interest",
+        gizmo="translate",
+        poll=_poll_can_second_crop,
+    ),
+    ToolDef(
         id="builtin.cropbox",
         label="Crop",
+        label_key="tool_defs.crop",
         icon="cropbox",
         group="utility",
         order=70,
@@ -247,14 +272,37 @@ BUILTIN_TOOLS: tuple[ToolDef, ...] = (
         poll=_poll_can_cropbox,
     ),
     ToolDef(
+        id="builtin.crop",
+        label="Crop",
+        label_key="tool_defs.crop",
+        icon="cropbox",
+        group="utility",
+        order=71,
+        description="Crop objects",
+        gizmo="translate",
+        poll=_poll_can_second_crop,
+    ),
+    ToolDef(
         id="builtin.align",
         label="Align",
+        label_key="tool_defs.align",
         icon="align",
         group="utility",
         order=80,
         description="Align to world axes",
         shortcut="6",
         poll=_poll_can_align,
+    ),
+    ToolDef(
+        id="builtin.scale_distance",
+        label="Scale Distance",
+        label_key="tool_defs.scale_distance",
+        icon="bounds",
+        group="utility",
+        order=90,
+        description="Scale scene by measured distance",
+        shortcut="7",
+        poll=_poll_can_scale_distance,
     ),
 )
 

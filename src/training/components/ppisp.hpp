@@ -8,8 +8,10 @@
 #include <cmath>
 #include <expected>
 #include <istream>
+#include <optional>
 #include <ostream>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lfs::training {
@@ -54,12 +56,16 @@ namespace lfs::training {
         double final_lr_factor = 0.01;
 
         // Regularization weights (matching Python PPISP)
-        float exposure_mean = 1.0f; // Encourage exposure mean ~ 0 (resolve SH ambiguity)
-        float vig_center = 0.02f;   // Encourage vignetting optical center near image center
-        float vig_channel = 0.1f;   // Encourage similar vignetting across RGB channels
-        float vig_non_pos = 0.01f;  // Penalize positive vignetting alpha coefficients
-        float color_mean = 1.0f;    // Encourage color correction mean ~ 0
-        float crf_channel = 0.1f;   // Encourage similar CRF across RGB channels
+        float exposure_mean = 1.0f;     // Encourage exposure mean ~ 0 (resolve SH ambiguity)
+        float vig_center = 0.02f;       // Encourage vignetting optical center near image center
+        float vig_channel = 0.1f;       // Encourage similar vignetting across RGB channels
+        float vig_non_pos = 0.01f;      // Penalize positive vignetting alpha coefficients
+        float color_mean = 1.0f;        // Encourage color correction mean ~ 0
+        float crf_channel = 0.1f;       // Encourage similar CRF across RGB channels
+        bool train_crf = true;          // When false, CRF stays at identity and is not stepped
+        bool sparse_frame_adam = false; // Only step active per-frame params with per-param step bias correction
+        double exposure_lr_scale = 1.0; // Multiplier on current_lr_ for per-frame exposure
+        double color_lr_scale = 1.0;    // Multiplier on current_lr_ for per-frame color
     };
 
     /// Full-width row band of a larger image: vignetting is evaluated in full-image
@@ -83,8 +89,54 @@ namespace lfs::training {
         /// Finalize registration and allocate tensors (must call after all register_frame calls)
         void finalize();
 
+        /// Write 0.5 * (ev - mean) into exposure_params_ for known UIDs. Moments unchanged.
+        void seed_exposure(const std::vector<std::pair<int, float>>& uid_ev);
+
+        void set_exif_exposure_mean(std::optional<float> mean) { exif_exposure_mean_ = mean; }
+        [[nodiscard]] std::optional<float> exif_exposure_mean() const { return exif_exposure_mean_; }
+        void set_train_crf(bool train) { config_.train_crf = train; }
+        [[nodiscard]] bool train_crf() const { return config_.train_crf; }
+        void set_train_vignetting(bool train) { train_vignetting_ = train; }
+        [[nodiscard]] bool train_vignetting() const { return train_vignetting_; }
+        void set_sparse_frame_adam(bool enabled) { config_.sparse_frame_adam = enabled; }
+        [[nodiscard]] bool sparse_frame_adam() const { return config_.sparse_frame_adam; }
+        void set_exposure_lr_scale(double scale) { config_.exposure_lr_scale = scale; }
+        [[nodiscard]] double exposure_lr_scale() const { return config_.exposure_lr_scale; }
+        void set_color_lr_scale(double scale) { config_.color_lr_scale = scale; }
+        [[nodiscard]] double color_lr_scale() const { return config_.color_lr_scale; }
+        [[nodiscard]] const lfs::core::Tensor& exposure_steps() const { return exposure_steps_; }
+        [[nodiscard]] const lfs::core::Tensor& color_steps() const { return color_steps_; }
+
+        /// One-shot analytical GPU warm-start of exposure_params_ from unclipped opaque pixels on early draws.
+        /// No-op if the frame was seeded from EXIF, resumed from checkpoint/sidecar, or already initialized.
+        void warm_start_exposure_from_render(int uid, const lfs::core::Tensor& raw_rgb, const lfs::core::Tensor& gt_rgb,
+                                             const lfs::core::Tensor& alpha = {}, const lfs::core::Tensor& mask = {},
+                                             const lfs::core::Tensor& roi_weight = {}, bool segment_and_ignore = false,
+                                             float damping = 0.80f, float max_abs_ev = 3.5f);
+
+        /// Per-frame exposure in EV (same units as the optimiser).
+        [[nodiscard]] lfs::core::Tensor& exposure_params() { return exposure_params_; }
+        [[nodiscard]] const lfs::core::Tensor& exposure_params() const { return exposure_params_; }
+        /// Device pointer to a single frame's exposure EV scalar (nullptr if unknown/unallocated).
+        [[nodiscard]] const float* frame_exposure_ev_ptr(const int uid) const {
+            const auto it = uid_to_frame_idx_.find(uid);
+            if (it == uid_to_frame_idx_.end() || !exposure_params_.is_valid() ||
+                it->second < 0 || static_cast<size_t>(it->second) >= exposure_params_.numel()) {
+                return nullptr;
+            }
+            return exposure_params_.ptr<float>() + it->second;
+        }
+        [[nodiscard]] lfs::core::Tensor& color_params() { return color_params_; }
+        [[nodiscard]] const lfs::core::Tensor& color_params() const { return color_params_; }
+        [[nodiscard]] const lfs::core::Tensor& vignetting_params() const { return vignetting_params_; }
+        [[nodiscard]] const lfs::core::Tensor& crf_params() const { return crf_params_; }
+
         /// Check if a frame UID is registered
         bool is_known_frame(int uid) const;
+
+        /// Gives frames new uids (old -> new; others keep theirs). False, and nothing changes, if two frames would
+        /// share a uid.
+        [[nodiscard]] bool rename_frames(const std::unordered_map<int, int>& renamed);
 
         /// Check if a camera ID is registered
         bool is_known_camera(int camera_id) const;
@@ -100,6 +152,25 @@ namespace lfs::training {
         /// @param uid Original frame UID (translated internally)
         lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int camera_id, int uid,
                                 const PPISPRegion& region = {});
+
+        lfs::core::Tensor apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
+                                                    int left_uid, int right_uid, float fraction);
+
+        lfs::core::Tensor apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
+                                                    int left_uid, int right_uid, float fraction, float exposure_delta);
+        [[nodiscard]] std::vector<std::pair<int, float>> frame_exposures_by_uid() const;
+
+        /// Same as apply(), but exposure comes from the argument instead of
+        /// exposure_params_[frame]. Camera-level vignetting/CRF come from camera_id;
+        /// per-frame colour is identity (held-out frames have no colour latent).
+        lfs::core::Tensor apply_with_exposure(const lfs::core::Tensor& rgb, int camera_id,
+                                              float exposure_ev, const PPISPRegion& region = {});
+
+        /// Identity colour, given EV, camera vig/CRF, then user overrides on top.
+        lfs::core::Tensor apply_with_exposure_and_overrides(const lfs::core::Tensor& rgb, int camera_id,
+                                                            float exposure_ev,
+                                                            const PPISPRenderOverrides& overrides,
+                                                            const PPISPRegion& region = {});
 
         /// Apply ISP with controller-predicted params (for novel view synthesis)
         /// @param rgb input image [C,H,W]
@@ -130,6 +201,8 @@ namespace lfs::training {
         /// @param uid Original frame UID (translated internally)
         lfs::core::Tensor backward(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output, int camera_id,
                                    int uid);
+        /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
+        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid);
 
         /// Backward pass through ISP using controller-predicted params.
         /// Returns gradient w.r.t. controller_params [1,9] for controller backward.
@@ -158,6 +231,15 @@ namespace lfs::training {
         /// Update learning rate schedule
         void scheduler_step();
 
+        /// Subtract the mean over frames from exposure and colour latents.
+        void project_mean();
+
+        /// Mean per-frame exposure EV (CPU; for eval diagnostics).
+        [[nodiscard]] float mean_exposure_ev() const;
+        /// Max absolute mean of the 8 colour offsets after ZCA (CPU; for eval diagnostics).
+        [[nodiscard]] float max_abs_color_offset_mean() const;
+        void log_eval_diagnostics() const;
+
         // Accessors
         int num_cameras() const { return num_cameras_; }
         int num_frames() const { return num_frames_; }
@@ -172,16 +254,14 @@ namespace lfs::training {
             return camera_id_to_idx_.begin()->first;
         }
 
+        /// Physical camera with the most registered frames (ties: smallest id).
+        [[nodiscard]] int majority_camera_id() const;
+
         /// Get any valid frame UID (for fallback rendering)
         int any_frame_uid() const {
             assert(!uid_to_frame_idx_.empty());
             return uid_to_frame_idx_.begin()->first;
         }
-
-        /// Get learned parameters for a specific frame as [1,9] tensor
-        /// Returns: [exposure, color_params[0:8]] for distillation target
-        /// @param uid Original frame UID (translated internally)
-        lfs::core::Tensor get_params_for_frame(int uid) const;
 
         /// Return camera ids ordered by the contiguous camera index used by internal tensors.
         [[nodiscard]] std::vector<int> ordered_camera_ids() const;
@@ -196,6 +276,9 @@ namespace lfs::training {
         // Serialization (full state for checkpoints)
         void serialize(std::ostream& os) const;
         void deserialize(std::istream& is);
+        [[nodiscard]] bool has_sparse_step_state() const noexcept;
+        void serialize_sparse_steps(std::ostream& os) const;
+        void deserialize_sparse_steps(std::istream& is);
         void adopt_checkpoint_state(PPISP& loaded) noexcept;
 
         // Inference-only serialization (weights only, no Adam state)
@@ -213,7 +296,12 @@ namespace lfs::training {
         int translate_camera(int camera_id) const;
         int translate_frame(int uid) const;
 
+        lfs::core::Tensor apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
+                                        const float* exposure, const float* color, int num_frames,
+                                        const PPISPRegion& region);
+
         void allocate_tensors();
+        void init_color_pinv_block_diag();
 
         // Parameter tensors (all on GPU)
         // Exposure: [num_frames] - per-frame exposure in log-space
@@ -243,6 +331,10 @@ namespace lfs::training {
         lfs::core::Tensor crf_exp_avg_sq_;
         lfs::core::Tensor crf_grad_;
 
+        // Scratch for apply_with_exposure: 1-element exposure + identity colour.
+        lfs::core::Tensor override_exposure_;
+        lfs::core::Tensor override_color_;
+
         // Scratch buffers for backward_with_controller_params (preallocated)
         lfs::core::Tensor ctrl_bwd_exposure_;
         lfs::core::Tensor ctrl_bwd_color_;
@@ -252,6 +344,15 @@ namespace lfs::training {
         lfs::core::Tensor ctrl_bwd_output_;
         size_t ctrl_bwd_rgb_h_ = 0;
         size_t ctrl_bwd_rgb_w_ = 0;
+
+        // Persistent GPU scalar for the fused vignetting regulariser (EC path).
+        lfs::core::Tensor vig_reg_loss_;
+
+        // Per-parameter step counts for sparse per-frame Adam + one-shot warm-start tracking (runtime only).
+        lfs::core::Tensor exposure_steps_;
+        lfs::core::Tensor color_steps_;
+        lfs::core::Tensor exposure_warm_started_;
+        std::vector<uint8_t> warm_start_attempts_;
 
         Config config_;
         int64_t step_ = 0;
@@ -266,6 +367,8 @@ namespace lfs::training {
         std::unordered_map<int, int> uid_to_frame_idx_;
         std::unordered_map<int, int> uid_to_camera_id_;
         bool finalized_ = false;
+        bool train_vignetting_ = true;
+        std::optional<float> exif_exposure_mean_;
 
         // ZCA pinv block-diagonal matrix for color mean regularization [8x8]
         lfs::core::Tensor color_pinv_block_diag_;

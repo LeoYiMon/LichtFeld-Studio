@@ -9,20 +9,65 @@
 #include "python_panel_adapter.hpp"
 #include "rml_im_mode_panel_adapter.hpp"
 #include "rml_python_panel_adapter.hpp"
+#include "visualizer/gui/gui_manager.hpp"
 #include "visualizer/gui/panel_registry.hpp"
 #include "visualizer/gui/rmlui/rml_theme.hpp"
+#include "visualizer/post_work_utils.hpp"
+#include "visualizer/preferences.hpp"
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace lfs::python {
 
     namespace gui = lfs::vis::gui;
 
     namespace {
+        template <typename F>
+            requires(!std::is_void_v<std::invoke_result_t<F>>)
+        auto invoke_on_viewer(F&& fn, std::invoke_result_t<F> fallback) {
+            auto* const viewer = get_visualizer();
+            if (!viewer || viewer->isOnViewerThread())
+                return std::invoke(std::forward<F>(fn));
+            if (!viewer->acceptsPostedWork())
+                return fallback;
+
+            nb::gil_scoped_release release;
+            return vis::post_work_and_wait(
+                [viewer](vis::Visualizer::WorkItem work) {
+                    return viewer->postWork(std::move(work));
+                },
+                std::forward<F>(fn),
+                [fallback]() { return fallback; });
+        }
+
+        template <typename F>
+            requires(std::is_void_v<std::invoke_result_t<F>>)
+        void invoke_on_viewer(F&& fn) {
+            auto* const viewer = get_visualizer();
+            if (!viewer || viewer->isOnViewerThread()) {
+                std::invoke(std::forward<F>(fn));
+                return;
+            }
+            if (!viewer->acceptsPostedWork())
+                return;
+
+            nb::gil_scoped_release release;
+            vis::post_work_and_wait(
+                [viewer](vis::Visualizer::WorkItem work) {
+                    return viewer->postWork(std::move(work));
+                },
+                std::forward<F>(fn), [] {});
+        }
+
         void throw_type_error(const std::string& message) {
             throw nb::type_error(message.c_str());
         }
@@ -51,11 +96,9 @@ namespace lfs::python {
 
             const auto root_end = module_name.find('.', plugin_prefix.size());
             const std::string root_module_name = module_name.substr(0, root_end);
-
             PyObject* const modules = PyImport_GetModuleDict();
             if (!modules)
                 return false;
-
             PyObject* const module = PyDict_GetItemString(modules, root_module_name.c_str());
             if (!module)
                 return false;
@@ -276,6 +319,8 @@ namespace lfs::python {
                 values.add(nb::cast(gui::PanelOption::DEFAULT_CLOSED));
             if ((options & static_cast<uint32_t>(gui::PanelOption::HIDE_HEADER)) != 0)
                 values.add(nb::cast(gui::PanelOption::HIDE_HEADER));
+            if ((options & static_cast<uint32_t>(gui::PanelOption::FILL_VIEWPORT)) != 0)
+                values.add(nb::cast(gui::PanelOption::FILL_VIEWPORT));
             return values;
         }
 
@@ -303,7 +348,7 @@ namespace lfs::python {
                 return true;
 
             for (const auto* hook :
-                 std::array{"on_bind_model", "on_mount", "on_unmount", "on_update", "on_scene_changed"}) {
+                 std::array{"on_bind_model", "on_mount", "on_unmount", "on_update", "on_scene_changed", "on_visibility_changed"}) {
                 if (class_overrides(panel_class, panel_base, hook))
                     return true;
             }
@@ -339,10 +384,13 @@ namespace lfs::python {
         float initial_width = 0.0f;
         float initial_height = 0.0f;
 
+        // A panel without its own id keeps the class id, as unregister_panel expects.
         if (nb::hasattr(panel_class, "id")) {
-            panel_id = parse_string_value(panel_class.attr("id"), "id");
-            if (class_overrides(panel_class, panel_base, "id") && panel_id.empty())
+            auto explicit_id = parse_string_value(panel_class.attr("id"), "id");
+            if (class_overrides(panel_class, panel_base, "id") && explicit_id.empty())
                 throw_value_error("id must not be empty");
+            if (!explicit_id.empty())
+                panel_id = std::move(explicit_id);
         }
 
         if (nb::hasattr(panel_class, "label")) {
@@ -441,7 +489,8 @@ namespace lfs::python {
                 compose_retained_style(style, has_immediate_draw),
                 has_poll,
                 height_mode,
-                has_immediate_draw);
+                has_immediate_draw,
+                to_gui_space(space) == gui::PanelSpace::Floating);
             if (to_gui_space(space) == gui::PanelSpace::Floating)
                 retained_adapter->setForeground(true);
             adapter = retained_adapter;
@@ -449,6 +498,7 @@ namespace lfs::python {
             adapter = std::make_shared<gui::RmlImModePanelAdapter>(
                 lfs::python::get_rml_manager(),
                 instance,
+                panel_id,
                 has_poll,
                 default_immediate_document_for_space(space));
         } else {
@@ -478,16 +528,22 @@ namespace lfs::python {
         info.initial_width = initial_width;
         info.initial_height = initial_height;
 
-        const bool default_closed =
-            (options & static_cast<uint32_t>(gui::PanelOption::DEFAULT_CLOSED)) &&
-            (info.space == gui::PanelSpace::Floating);
-        info.enabled = !default_closed;
-
-        if (!gui::PanelRegistry::instance().register_panel(std::move(info))) {
+        const bool registered = invoke_on_viewer(
+            [this, info = std::move(info), module_prefix]() mutable {
+                const nb::gil_scoped_acquire acquire;
+                const auto id = info.id;
+                auto adapter = info.panel;
+                if (!gui::PanelRegistry::instance().register_panel(std::move(info)))
+                    return false;
+                // Release the old adapter and its named Rml context before the next draw.
+                panels_[id] = {std::move(adapter), module_prefix};
+                return true;
+            },
+            false);
+        if (!registered) {
             throw_value_error(
                 std::string("register_panel: runtime rejected panel '") + panel_id + "'");
         }
-        panels_[panel_id] = {adapter, module_prefix};
     }
 
     void PyPanelRegistry::unregister_panel(nb::object panel_class) {
@@ -501,26 +557,20 @@ namespace lfs::python {
             panel_id = get_class_id(panel_class);
         }
 
-        if (on_graphics_thread()) {
+        invoke_on_viewer([this, panel_id]() {
+            const nb::gil_scoped_acquire acquire;
             gui::PanelRegistry::instance().unregister_panel(panel_id);
-        } else {
-            schedule_graphics_callback([id = panel_id]() {
-                gui::PanelRegistry::instance().unregister_panel(id);
-            });
-        }
-        panels_.erase(panel_id);
+            panels_.erase(panel_id);
+        });
     }
 
     void PyPanelRegistry::unregister_all() {
         std::lock_guard lock(mutex_);
-        if (on_graphics_thread()) {
+        invoke_on_viewer([this]() {
+            const nb::gil_scoped_acquire acquire;
             gui::PanelRegistry::instance().unregister_all_non_native();
-        } else {
-            schedule_graphics_callback([]() {
-                gui::PanelRegistry::instance().unregister_all_non_native();
-            });
-        }
-        panels_.clear();
+            panels_.clear();
+        });
     }
 
     void PyPanelRegistry::unregister_for_module(const std::string& prefix) {
@@ -538,16 +588,40 @@ namespace lfs::python {
             }
         }
 
-        for (const auto& panel_id : to_remove) {
-            if (on_graphics_thread()) {
+        invoke_on_viewer([this, to_remove = std::move(to_remove), prefix]() {
+            const nb::gil_scoped_acquire acquire;
+            for (const auto& panel_id : to_remove) {
                 gui::PanelRegistry::instance().unregister_panel(panel_id);
-            } else {
-                schedule_graphics_callback([id = panel_id]() {
-                    gui::PanelRegistry::instance().unregister_panel(id);
-                });
+                panels_.erase(panel_id);
+                LOG_INFO("Unregistered panel '{}' for module '{}'", panel_id, prefix);
             }
-            panels_.erase(panel_id);
-            LOG_INFO("Unregistered panel '{}' for module '{}'", panel_id, prefix);
+        });
+    }
+
+    std::string PyPanelRegistry::module_for_panel(const std::string& panel_id) const {
+        std::lock_guard lock(mutex_);
+        const auto it = panels_.find(panel_id);
+        return it == panels_.end() ? std::string{} : it->second.module_prefix;
+    }
+
+    bool unload_panel_plugin(const std::string& panel_id) {
+        constexpr std::string_view plugin_prefix = "lfs_plugins.";
+        const std::string module_name = PyPanelRegistry::instance().module_for_panel(panel_id);
+        if (!module_name.starts_with(plugin_prefix))
+            return false;
+        const std::string root_module_name = module_name.substr(0, module_name.find('.', plugin_prefix.size()));
+
+        const nb::gil_scoped_acquire acquire;
+        try {
+            const nb::object module = nb::module_::import_("sys").attr("modules").attr("get")(root_module_name);
+            const nb::object plugin_name = nb::getattr(module, "__lfs_plugin_name__", nb::none());
+            if (plugin_name.is_none())
+                return false;
+            const nb::object manager = nb::module_::import_("lfs_plugins").attr("PluginManager").attr("instance")();
+            return nb::cast<bool>(manager.attr("unload")(plugin_name));
+        } catch (const std::exception& e) {
+            LOG_ERROR("Failed to unload the plugin of panel '{}': {}", panel_id, e.what());
+            return false;
         }
     }
 
@@ -566,7 +640,8 @@ namespace lfs::python {
             .value("CONTENT", PanelHeightMode::Content);
         nb::enum_<gui::PanelOption>(m, "PanelOption")
             .value("DEFAULT_CLOSED", gui::PanelOption::DEFAULT_CLOSED)
-            .value("HIDE_HEADER", gui::PanelOption::HIDE_HEADER);
+            .value("HIDE_HEADER", gui::PanelOption::HIDE_HEADER)
+            .value("FILL_VIEWPORT", gui::PanelOption::FILL_VIEWPORT);
         nb::enum_<PollDependency>(m, "PollDependency")
             .value("NONE", PollDependency::NONE)
             .value("SELECTION", PollDependency::SELECTION)
@@ -614,61 +689,279 @@ namespace lfs::python {
 
         m.def(
             "get_panel_names", [](PanelSpace space) {
-                return gui::PanelRegistry::instance().get_panel_names(to_gui_space(space));
+                return invoke_on_viewer(
+                    [space] {
+                        return gui::PanelRegistry::instance().get_panel_names(to_gui_space(space));
+                    },
+                    std::vector<std::string>{});
             },
             nb::arg("space") = PanelSpace::Floating, "Get registered panel ids for a given space");
 
         m.def(
             "set_panel_enabled", [](const std::string& panel_id, bool enabled) {
-                gui::PanelRegistry::instance().set_panel_enabled(panel_id, enabled);
+                invoke_on_viewer([panel_id, enabled] {
+                    gui::PanelRegistry::instance().set_panel_enabled(panel_id, enabled);
+                });
             },
             nb::arg("panel_id"), nb::arg("enabled"), "Enable or disable a panel by id");
 
         m.def(
+            "get_panel_always_on_top", [](std::string panel_id) {
+                return invoke_on_viewer(
+                    [panel_id = std::move(panel_id)]() -> std::optional<bool> {
+                        auto* manager = static_cast<gui::RmlUIManager*>(get_rml_manager());
+                        return manager ? manager->nativeWindowPinned(panel_id) : std::nullopt;
+                    },
+                    std::optional<bool>{});
+            },
+            nb::arg("panel_id"), "Get the session pin choice, or None if the panel has no desktop window or pinning is unavailable.");
+        m.def(
+            "set_panel_always_on_top", [](std::string panel_id, const bool enabled) {
+                return invoke_on_viewer(
+                    [panel_id = std::move(panel_id), enabled] {
+                        auto* manager = static_cast<gui::RmlUIManager*>(get_rml_manager());
+                        return manager && manager->setNativeWindowPinned(panel_id, enabled);
+                    },
+                    false);
+            },
+            nb::arg("panel_id"), nb::arg("enabled"), "Pin a desktop panel above other windows for this session. Return whether the change succeeded.");
+
+        m.def("save_startup_sidebar", [] { return invoke_on_viewer([] {
+                                               auto* gui_manager = get_gui_manager();
+                                               if (!gui_manager)
+                                                   return false;
+                                               const auto layout = gui_manager->panelLayout().captureProjectState();
+                                               vis::UserPreferences::instance().setSidebarDefaults(
+                                                   layout.right_panel_width, layout.scene_panel_ratio, layout.active_tab_id);
+                                               return true;
+                                           },
+                                                                   false); }, "Save the right sidebar as a startup default; saved .licht workspaces take precedence.");
+        m.def("clear_startup_sidebar", [] { vis::UserPreferences::instance().clearSidebarDefaults(); }, "Clear startup sidebar defaults without changing the current project workspace.");
+
+        m.def(
+            "reset_layout", []() -> std::string {
+                return invoke_on_viewer(
+                    []() -> std::string {
+                        auto* const gui_manager = get_gui_manager();
+                        if (!gui_manager)
+                            return "GUI manager is unavailable";
+                        const auto result = gui_manager->resetLayout();
+                        return result ? std::string{} : result.error();
+                    },
+                    "GUI manager is unavailable");
+            },
+            "Reset the saved UI layout and apply the default dock arrangement immediately.");
+
+        m.def(
+            "reset_window_state", []() -> std::string {
+                return invoke_on_viewer(
+                    []() -> std::string {
+                        auto* const gui_manager = get_gui_manager();
+                        if (!gui_manager)
+                            return "GUI manager is unavailable";
+                        const auto result = gui_manager->resetWindowState();
+                        return result ? std::string{} : result.error();
+                    },
+                    "GUI manager is unavailable");
+            },
+            "Reset persisted window geometry and apply the default geometry immediately.");
+
+        m.def(
             "is_panel_enabled", [](const std::string& panel_id) {
-                return gui::PanelRegistry::instance().is_panel_enabled(panel_id);
+                return invoke_on_viewer(
+                    [panel_id] {
+                        return gui::PanelRegistry::instance().is_panel_enabled(panel_id);
+                    },
+                    false);
             },
             nb::arg("panel_id"), "Check if a panel is enabled");
 
         m.def(
+            "get_left_dock_width", []() {
+                return invoke_on_viewer(
+                    [] {
+                        if (auto* const gui_manager = get_gui_manager())
+                            return gui_manager->panelLayout().getLeftDockPreferredWidth();
+                        return 0.0f;
+                    },
+                    0.0f);
+            },
+            "Get the left dock width the user chose, in logical pixels. The dock is "
+            "narrower while the window is too small to fit it.");
+
+        m.def(
+            "set_left_dock_width", [](const float width) {
+                invoke_on_viewer([width] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->panelLayout().setLeftDockWidth(width);
+                });
+            },
+            nb::arg("width"), "Set the left dock width in logical pixels");
+
+        m.def(
             "get_main_panel_tabs", []() {
-                return gui::PanelRegistry::instance().get_panels_for_space(gui::PanelSpace::MainPanelTab);
+                return invoke_on_viewer(
+                    [] {
+                        return gui::PanelRegistry::instance().get_panels_for_space(
+                            gui::PanelSpace::MainPanelTab);
+                    },
+                    std::vector<gui::PanelSummary>{});
             },
             "Get all main panel tabs as typed panel summaries");
 
         m.def(
+            "get_bottom_dock_tabs", []() {
+                return invoke_on_viewer(
+                    [] {
+                        std::vector<std::string> result;
+                        auto* const gui_manager = get_gui_manager();
+                        if (!gui_manager)
+                            return result;
+                        for (const auto& tab : gui_manager->panelLayout().bottomDockTabs())
+                            result.push_back(tab.id);
+                        return result;
+                    },
+                    std::vector<std::string>{});
+            },
+            "Get the currently visible bottom-dock panel ids in registry order");
+
+        m.def(
+            "get_bottom_dock_active_tab", []() {
+                return invoke_on_viewer(
+                    [] {
+                        auto* const gui_manager = get_gui_manager();
+                        return gui_manager ? gui_manager->panelLayout().getBottomDockActiveTab()
+                                           : std::string{};
+                    },
+                    std::string{});
+            },
+            "Get the active bottom-dock panel id");
+
+        m.def(
+            "set_bottom_dock_active_tab", [](const std::string& panel_id) {
+                invoke_on_viewer([panel_id] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->panelLayout().setBottomDockActiveTab(panel_id);
+                });
+            },
+            nb::arg("panel_id"), "Set the active bottom-dock panel id");
+
+        m.def(
+            "is_bottom_dock_collapsed", [] {
+                return invoke_on_viewer(
+                    [] {
+                        const auto* gui_manager = get_gui_manager();
+                        return gui_manager && gui_manager->panelLayout().isBottomDockCollapsed();
+                    },
+                    false);
+            },
+            "Return whether the bottom dock is collapsed.");
+
+        m.def(
+            "set_bottom_dock_collapsed", [](const bool collapsed) {
+                invoke_on_viewer([collapsed] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->setBottomDockCollapsed(collapsed);
+                });
+            },
+            nb::arg("collapsed"), "Collapse or expand the bottom dock.");
+
+        m.def(
+            "get_bottom_dock_height", [] {
+                return invoke_on_viewer(
+                    [] {
+                        const auto* gui_manager = get_gui_manager();
+                        return gui_manager ? gui_manager->panelLayout().getBottomDockHeight() : 0.0f;
+                    },
+                    0.0f);
+            },
+            "Get the bottom dock height in logical pixels.");
+
+        m.def(
+            "set_bottom_dock_height", [](const float height, const int animate_ms) {
+                invoke_on_viewer([height, animate_ms] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->setBottomDockHeight(height, animate_ms);
+                });
+            },
+            nb::arg("height"), nb::arg("animate_ms") = 0, "Set the bottom dock height in logical pixels, optionally animating over animate_ms milliseconds.");
+
+        m.def(
+            "activate_bottom_dock_tab", [](const std::string& panel_id) {
+                invoke_on_viewer([panel_id] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->activateBottomDockTab(panel_id);
+                });
+            },
+            nb::arg("panel_id"), "Activate a bottom-dock panel and reopen the dock if it is collapsed.");
+
+        m.def(
+            "set_main_panel_active_tab", [](const std::string& panel_id) {
+                invoke_on_viewer([panel_id] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->focusMainPanelTab(panel_id);
+                });
+            },
+            nb::arg("panel_id"), "Activate a main panel tab by panel id");
+
+        m.def(
             "get_panel", [](const std::string& panel_id) {
-                return gui::PanelRegistry::instance().get_panel(panel_id);
+                return invoke_on_viewer(
+                    [panel_id] {
+                        return gui::PanelRegistry::instance().get_panel(panel_id);
+                    },
+                    std::optional<gui::PanelDetails>{});
             },
             nb::arg("panel_id"), "Get typed panel info by id (None if not found)");
 
         m.def(
             "set_panel_label", [](const std::string& panel_id, const std::string& new_label) {
-                return gui::PanelRegistry::instance().set_panel_label(panel_id, new_label);
+                return invoke_on_viewer(
+                    [panel_id, new_label] {
+                        return gui::PanelRegistry::instance().set_panel_label(panel_id, new_label);
+                    },
+                    false);
             },
             nb::arg("panel_id"), nb::arg("label"), "Set the display label for a panel");
 
         m.def(
             "set_panel_order", [](const std::string& panel_id, int new_order) {
-                return gui::PanelRegistry::instance().set_panel_order(panel_id, new_order);
+                return invoke_on_viewer(
+                    [panel_id, new_order] {
+                        return gui::PanelRegistry::instance().set_panel_order(panel_id, new_order);
+                    },
+                    false);
             },
             nb::arg("panel_id"), nb::arg("order"), "Set the sort order for a panel");
 
         m.def(
             "set_panel_space", [](const std::string& panel_id, PanelSpace space) {
-                return gui::PanelRegistry::instance().set_panel_space(panel_id, to_gui_space(space));
+                return invoke_on_viewer(
+                    [panel_id, space] {
+                        return gui::PanelRegistry::instance().set_panel_space(
+                            panel_id, to_gui_space(space));
+                    },
+                    false);
             },
             nb::arg("panel_id"), nb::arg("space"), "Set the panel space (where it renders)");
 
         m.def(
             "set_panel_parent", [](const std::string& panel_id, const std::string& parent_id) {
-                return gui::PanelRegistry::instance().set_panel_parent(panel_id, parent_id);
+                return invoke_on_viewer(
+                    [panel_id, parent_id] {
+                        return gui::PanelRegistry::instance().set_panel_parent(panel_id, parent_id);
+                    },
+                    false);
             },
             nb::arg("panel_id"), nb::arg("parent"), "Set the parent panel (embeds as collapsible section)");
 
         m.def(
             "has_main_panel_tabs", []() {
-                return gui::PanelRegistry::instance().has_panels(gui::PanelSpace::MainPanelTab);
+                return invoke_on_viewer(
+                    [] {
+                        return gui::PanelRegistry::instance().has_panels(gui::PanelSpace::MainPanelTab);
+                    },
+                    false);
             },
             "Check if any main panel tabs are registered");
     }

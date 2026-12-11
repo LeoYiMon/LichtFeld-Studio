@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/rmlui/elements/terminal_element.hpp"
+#include "gui/terminal/terminal_widget.hpp"
 
 #include <RmlUi/Core/ElementDocument.h>
+#include <RmlUi/Core/Event.h>
 
 #include <algorithm>
 #include <format>
@@ -47,7 +49,7 @@ namespace lfs::vis::gui {
             if (style.bg != 0)
                 out += "background-color: " + terminalColorToCss(style.bg) + ";";
             if (style.bold)
-                out += "font-weight: bold;";
+                out += "font-weight: 600;";
             if (style.underline)
                 out += "text-decoration: underline;";
             out += "\">";
@@ -59,10 +61,16 @@ namespace lfs::vis::gui {
     TerminalElement::TerminalElement(const Rml::String& tag) : Rml::Element(tag) {
         SetProperty("display", "block");
         SetProperty("overflow", "hidden");
-        SetProperty("background-color", "rgba(30,30,30,255)");
-        SetProperty("color", "rgba(229,229,229,255)");
         SetProperty("font-family", "\"JetBrains Mono\"");
         SetProperty("white-space", "pre");
+        SetAttribute("tabindex", "0");
+        SetAttribute("data-text-input", "true");
+    }
+
+    void TerminalElement::ProcessDefaultAction(Rml::Event& event) {
+        Element::ProcessDefaultAction(event);
+        if (event.GetType() == "mousedown")
+            Focus();
     }
 
     bool TerminalElement::GetIntrinsicDimensions(Rml::Vector2f& dimensions, float& ratio) {

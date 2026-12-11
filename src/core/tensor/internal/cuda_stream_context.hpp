@@ -25,6 +25,16 @@ namespace lfs::core {
         std::initializer_list<const Tensor*> inputs,
         std::optional<cudaStream_t> execution_stream = std::nullopt);
 
+    // Device copies and owned, pinned-staged H2D uploads run on the home stream.
+    // Upload callers may immediately release or overwrite their host source;
+    // the pinned allocator retains staging until DMA completes. Its malloc
+    // fallback may wait for completion. H2D capture is explicitly unsupported:
+    // this raw-pointer API cannot retain temporary storage for graph replay.
+    // Downloads bridge the producing home stream to the synchronous legacy copy.
+    // Known retired home streams were drained and use the legacy-copy fallback.
+    LFS_CORE_API cudaError_t memcpy_ordered(void* dst, const void* src, size_t bytes,
+                                            cudaMemcpyKind kind, cudaStream_t stream);
+
     /**
      * RAII guard for temporarily setting the current CUDA stream
      * (PyTorch's CUDAStreamGuard pattern)

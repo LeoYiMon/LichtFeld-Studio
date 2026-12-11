@@ -5,17 +5,26 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include "core/extracted_frame.hpp"
 #include "io/hdr_tonemap.hpp"
+#include "io/sharpness_score.hpp"
 
 namespace lfs::io {
 
     // Supports %d, %0Nd zero-padding, %% escaping, and legacy %000 zero-padding.
     [[nodiscard]] std::string formatFrameFilenameStem(std::string_view pattern, int frame_number);
+    // True when the extractor writes `filename` (name only) for `pattern`: a frame stem with any
+    // positive frame number and padding width, followed by .png or .jpg. Set `allow_zero` when
+    // the extraction labels source frame 1 as frame 0.
+    [[nodiscard]] bool isGeneratedFrameFilename(std::string_view pattern, std::string_view filename,
+                                                bool allow_zero = false);
     [[nodiscard]] std::size_t calculateFpsSampleCount(double start_time, double end_time,
                                                       double target_fps);
     [[nodiscard]] double fpsSampleTime(double start_time, double end_time,
@@ -23,6 +32,15 @@ namespace lfs::io {
     [[nodiscard]] bool frameCoversSampleTime(double frame_time, double frame_duration,
                                              double sample_time);
     [[nodiscard]] bool shouldFillRetainedFpsTail(bool reached_eof, bool reached_end);
+    // End time to request for a trim range edited against the preview player's duration. An end
+    // at the player's (float) duration can mean "to the end of the video" (-1) for an automatic
+    // interval range. Timed sampling and explicit user bounds retain their numeric endpoint.
+    [[nodiscard]] inline double extractionEndTime(const float trim_end, const double player_duration,
+                                                  const bool allow_stream_end = true) {
+        return trim_end < 0.0f || (allow_stream_end && trim_end >= static_cast<float>(player_duration))
+                   ? -1.0
+                   : static_cast<double>(trim_end);
+    }
 
     enum class ExtractionMode {
         FPS,     // Extract at specific FPS
@@ -40,10 +58,10 @@ namespace lfs::io {
         Custom
     };
 
-    enum class SharpnessAlgorithm {
-        LAPLACIAN, // Laplacian variance — fast, blur detection
-        TENENGRAD, // Sobel energy — directional blur detection
-        COMBINED   // Tenengrad + Laplacian — best overall
+    enum class ExtractionOutcome {
+        Completed,
+        Cancelled,
+        Failed,
     };
 
     struct SharpnessParams {
@@ -59,6 +77,14 @@ namespace lfs::io {
         VideoFrameExtractor();
         ~VideoFrameExtractor();
 
+        // A kept stretch of the video in seconds; an end of -1 runs to the end of the video.
+        struct Segment {
+            double start = 0.0;
+            double end = -1.0;
+        };
+
+        using WrittenFrame = core::ExtractedFrame;
+
         struct Params {
             std::filesystem::path video_path;
             std::filesystem::path output_dir;
@@ -70,10 +96,14 @@ namespace lfs::io {
             SharpnessParams sharpness;
             std::function<void(int, int, int)> progress_callback; // (current, total, discarded)
             std::function<bool()> cancel_requested;
+            std::function<void(const WrittenFrame&)> frame_written;
 
             // Trim range
             double start_time = 0.0;
             double end_time = -1.0; // -1 means end of video
+            // Kept stretches in time order, touching ones extracted as one; when set they replace the trim range.
+            // Frames keep their source frame numbers, so the stretches cut between them leave gaps in the names.
+            std::vector<Segment> segments;
 
             // Resolution
             ResolutionMode resolution_mode = ResolutionMode::Original;
@@ -82,7 +112,9 @@ namespace lfs::io {
             int custom_height = 0;
 
             // Output naming
-            std::string filename_pattern = "frame_%d"; // %d = frame number
+            std::string filename_pattern = "frame_%d";
+            // The output number assigned to source frame 1. Source frame gaps remain unchanged.
+            int first_source_frame_number = 1;
             bool generate_metadata = false;
             int rotation = 0; // 0, 90, 180, 270
             bool convert_hdr_to_sdr = false;
@@ -94,10 +126,13 @@ namespace lfs::io {
             std::size_t rgb_bytes = 0;
         };
 
+        // `segments` with those that touch, as a split leaves them, joined into one stretch.
+        [[nodiscard]] static std::vector<Segment> joinTouching(std::vector<Segment> segments);
         [[nodiscard]] static bool validateParams(const Params& params, int source_width,
                                                  int source_height, double stream_time_base,
                                                  ValidatedLayout& layout, std::string& error);
         bool extract(const Params& params, std::string& error);
+        [[nodiscard]] ExtractionOutcome lastOutcome() const;
 
     private:
         class Impl;

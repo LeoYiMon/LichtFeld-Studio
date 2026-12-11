@@ -3,12 +3,13 @@
 """Helpers for building multi-level splat simplify hierarchies in Python."""
 
 from __future__ import annotations
+from _lfs_path_io import open
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 import math
-from pathlib import Path
+from _lfs_path_io import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -192,10 +193,15 @@ class SplatLodHierarchy:
         return list(self.levels[-1].row_node_ids)
 
     def is_leaf(self, node_id: int) -> bool:
-        return int(node_id) < self.leaf_count
+        node_id = int(node_id)
+        if node_id < 0:
+            raise KeyError(f"Unknown node id: {node_id}")
+        return node_id < self.leaf_count
 
     def children(self, node_id: int) -> list[int] | None:
         node_id = int(node_id)
+        if node_id < 0:
+            raise KeyError(f"Unknown node id: {node_id}")
         if node_id < self.leaf_count:
             return None
         merge_offset = node_id - self.leaf_count
@@ -230,7 +236,7 @@ class SplatLodHierarchy:
         output_path = Path(path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as handle:
-            json.dump(self.to_dict(), handle, indent=2)
+            json.dump(self.to_dict(), handle, indent=2, ensure_ascii=False)
         return str(output_path)
 
     def save_ply_levels(
@@ -338,6 +344,8 @@ def build_splat_lod_hierarchy(
 
     import lichtfeld as lf
 
+    if not math.isfinite(ratio):
+        raise ValueError("ratio must be finite")
     if ratio <= 0.0 or ratio > 1.0:
         raise ValueError("ratio must be in the range (0, 1]")
     if lod_base <= 1.0:
@@ -348,6 +356,8 @@ def build_splat_lod_hierarchy(
         raise ValueError("max_levels must be at least 1 when provided")
 
     source, source_node_name, source_node_id = _resolve_scene_source(source)
+    if getattr(source, "is_temporal", False):
+        raise ValueError(lf.ui.tr("scene.temporal_operation_unavailable"))
     source_num_points = int(source.num_points)
     source_visible_count = _visible_count(source)
     if source_visible_count <= 0:

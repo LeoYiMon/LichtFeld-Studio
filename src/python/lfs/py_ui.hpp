@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/export.hpp"
 #include "core/modal_request.hpp"
 #include "python/python_runtime.hpp"
 #include "visualizer/operator/poll_dependency.hpp"
@@ -33,7 +34,8 @@ namespace lfs::vis::gui {
 
 namespace lfs::vis::op {
     struct ModalEvent;
-}
+    class OperatorProperties;
+} // namespace lfs::vis::op
 
 namespace Rml {
     class ElementDocument;
@@ -41,7 +43,7 @@ namespace Rml {
 
 namespace lfs::python {
 
-    class PyOperatorReturnValue {
+    class LFS_LOCAL_SYMBOL PyOperatorReturnValue {
     public:
         std::string status;
         nb::dict data;
@@ -269,6 +271,10 @@ namespace lfs::python {
 
     // Python operator instance registry - for property setting during invocation
     nb::object get_python_operator_instance(const std::string& id);
+
+    // Keyword arguments of an operator invoke as the properties of a C++ operator, typed by the arguments it
+    // registered. Raises TypeError for an argument it does not declare.
+    vis::op::OperatorProperties builtin_operator_properties(const std::string& id, const nb::kwargs& kwargs);
 
     // Forward declarations for scene types (defined in py_scene.hpp)
     class PyScene;
@@ -698,6 +704,7 @@ namespace lfs::python {
         void unregister_panel(nb::object panel_class);
         void unregister_for_module(const std::string& prefix);
         void unregister_all();
+        [[nodiscard]] std::string module_for_panel(const std::string& panel_id) const;
 
     private:
         PyPanelRegistry() = default;
@@ -779,7 +786,7 @@ namespace lfs::python {
     };
 
     // UI Hook registry for Python callbacks
-    class PyUIHookRegistry {
+    class LFS_LOCAL_SYMBOL PyUIHookRegistry {
     public:
         static PyUIHookRegistry& instance();
 
@@ -823,7 +830,7 @@ namespace lfs::python {
         PyUIHookRegistry(const PyUIHookRegistry&) = delete;
         PyUIHookRegistry& operator=(const PyUIHookRegistry&) = delete;
 
-        struct HookEntry {
+        struct LFS_LOCAL_SYMBOL HookEntry {
             nb::object callback;
             PyHookPosition position;
             std::string name;
@@ -834,9 +841,58 @@ namespace lfs::python {
         std::unordered_map<std::string, std::vector<HookEntry>> hooks_;
     };
 
+    class LFS_LOCAL_SYMBOL PyTickCallbackRegistry {
+    public:
+        static PyTickCallbackRegistry& instance();
+
+        void add(nb::object callback);
+        void remove(nb::object callback);
+        void clear_all();
+        void invoke_all();
+        bool has_callbacks() const;
+
+    private:
+        PyTickCallbackRegistry() = default;
+        ~PyTickCallbackRegistry() = default;
+        PyTickCallbackRegistry(const PyTickCallbackRegistry&) = delete;
+        PyTickCallbackRegistry& operator=(const PyTickCallbackRegistry&) = delete;
+
+        struct LFS_LOCAL_SYMBOL Entry {
+            nb::object callback;
+            std::string name;
+        };
+
+        mutable std::mutex mutex_;
+        std::vector<Entry> callbacks_;
+    };
+
+    class LFS_LOCAL_SYMBOL PyKeyHandlerRegistry {
+    public:
+        static PyKeyHandlerRegistry& instance();
+
+        void add(nb::object callback);
+        void remove(nb::object callback);
+        void clear_all();
+        bool dispatch(int logical_key, int physical_key, int mods, bool repeat);
+
+    private:
+        PyKeyHandlerRegistry() = default;
+        ~PyKeyHandlerRegistry() = default;
+        PyKeyHandlerRegistry(const PyKeyHandlerRegistry&) = delete;
+        PyKeyHandlerRegistry& operator=(const PyKeyHandlerRegistry&) = delete;
+
+        struct LFS_LOCAL_SYMBOL Entry {
+            nb::object callback;
+            std::string name;
+        };
+
+        mutable std::mutex mutex_;
+        std::vector<Entry> handlers_;
+    };
+
     // MenuLocation enum defined in python/python_runtime.hpp
 
-    struct PyMenuClassInfo {
+    struct LFS_LOCAL_SYMBOL PyMenuClassInfo {
         std::string idname;
         std::string label;
         MenuLocation location;
@@ -845,7 +901,7 @@ namespace lfs::python {
         nb::object menu_instance;
     };
 
-    class PyMenuRegistry {
+    class LFS_LOCAL_SYMBOL PyMenuRegistry {
     public:
         static PyMenuRegistry& instance();
 
@@ -856,7 +912,6 @@ namespace lfs::python {
         void draw_menu_items(MenuLocation location);
         bool has_items(MenuLocation location) const;
 
-        bool has_menu_bar_entries() const;
         std::vector<PyMenuClassInfo*> get_menu_bar_entries();
         void draw_menu_bar_entry(const std::string& idname);
 
@@ -878,7 +933,7 @@ namespace lfs::python {
         mutable bool synced_from_python_ = false;
     };
 
-    class PyOperatorProperties {
+    class LFS_LOCAL_SYMBOL PyOperatorProperties {
     public:
         explicit PyOperatorProperties(const std::string& operator_id);
 
@@ -903,7 +958,7 @@ namespace lfs::python {
                               Error };
 
     // Modal dialog info
-    struct PyModalDialog {
+    struct LFS_LOCAL_SYMBOL PyModalDialog {
         std::string id;
         std::string title;
         std::string message;
@@ -917,7 +972,7 @@ namespace lfs::python {
         bool needs_open = true;
     };
 
-    class PyModalRegistry {
+    class LFS_LOCAL_SYMBOL PyModalRegistry {
     public:
         using EnqueueCallback = std::function<void(lfs::core::ModalRequest)>;
 
@@ -926,10 +981,12 @@ namespace lfs::python {
         void set_enqueue_callback(EnqueueCallback cb);
 
         void show_confirm(const std::string& title, const std::string& message,
-                          const std::vector<std::string>& buttons, nb::object callback);
+                          const std::vector<std::string>& buttons, nb::object callback,
+                          MessageStyle style = MessageStyle::Info);
         void show_confirm(const std::string& title, const std::string& message,
                           const std::vector<std::string>& buttons,
-                          std::function<void(const std::string&)> callback);
+                          std::function<void(const std::string&)> callback,
+                          MessageStyle style = MessageStyle::Info);
         void show_input(const std::string& title, const std::string& message,
                         const std::string& default_value, nb::object callback);
         void show_message(const std::string& title, const std::string& message,
@@ -974,6 +1031,7 @@ namespace lfs::python {
     void register_ui_menus(nb::module_& m);
     void register_ui_context_menu(nb::module_& m);
     void register_ui_panels(nb::module_& m);
+    bool unload_panel_plugin(const std::string& panel_id);
     void register_rml_im_mode_layout(nb::module_& m);
     void register_keymap(nb::module_& m);
 

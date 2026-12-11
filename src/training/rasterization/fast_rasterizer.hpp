@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "components/temporal_motion_state.hpp"
 #include "core/camera.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/error.hpp"
@@ -11,6 +12,7 @@
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/render_output.hpp"
 #include <expected>
+#include <optional>
 #include <rasterization_api.h>
 #include <string>
 #include <utility>
@@ -50,6 +52,8 @@ namespace lfs::training {
         lfs::core::Tensor raw_rotations;
         lfs::core::Tensor raw_opacities;
         lfs::core::Tensor shN;
+        std::optional<GsplatTemporalSample> temporal;
+        TemporalRasterTensors canonical;
 
         const float* w2c_ptr = nullptr;
         const float* cam_position_ptr = nullptr;
@@ -111,6 +115,8 @@ namespace lfs::training {
             raw_rotations = std::move(other.raw_rotations);
             raw_opacities = std::move(other.raw_opacities);
             shN = std::move(other.shN);
+            temporal = std::move(other.temporal);
+            canonical = std::move(other.canonical);
             w2c_ptr = std::exchange(other.w2c_ptr, nullptr);
             cam_position_ptr = std::exchange(other.cam_position_ptr, nullptr);
             forward_ctx = std::exchange(other.forward_ctx, {});
@@ -135,15 +141,109 @@ namespace lfs::training {
 
     struct FastGSFusedExtraGradients {
         float scale_reg_weight = 0.0f;
+        bool scale_reg_log = false;
+        float scale_reg_normalizer = 1.0f;
+        float erank_reg_weight = 0.0f;
+        float dc_reg_weight = 0.0f;
+        float sh_rest_reg_weight = 0.0f;
+        bool sh_rest_band_weighted = false;
+        float vis_opacity_entropy_reg_weight = 0.0f;
+        float sky_nullspace_reg_weight = 0.0f;
+        const bool* sky_nullspace_exclude_mask = nullptr;
+        int sky_nullspace_exclude_mask_n = 0;
+        const uint8_t* sky_fg_render_mask = nullptr;
+        const uint8_t* sky_fg_bwd_mask = nullptr;
+        int sky_mask_w = 0;
+        int sky_mask_h = 0;
+        const uint8_t* splat_zone_flags = nullptr;
+        int splat_zone_flags_n = 0;
+        const float* sky_sh_coeffs = nullptr;
+        int sky_sh_degree = 3;
+        float sky_up_x = 0.0f;
+        float sky_up_y = -1.0f;
+        float sky_up_z = 0.0f;
+        // SfM foreground protection for sky_nullspace_reg (ignored when LiDAR zone/fg masks are bound):
+        // - capture-volume smoothstep gate over distance from camera centroid [r_g, 2 * r_g]
+        // - open-sky transmittance gate from current tile render alpha at mean2d
+        float sky_cap_center_x = 0.0f;
+        float sky_cap_center_y = 0.0f;
+        float sky_cap_center_z = 0.0f;
+        float sky_cap_radius = 0.0f;
+        const float* sky_render_alpha = nullptr;
+        int sky_render_alpha_w = 0;
+        int sky_render_alpha_h = 0;
+        float depth_coherence_reg_weight = 0.0f;
+        const float* lidar_depth_map = nullptr;
+        float lidar_los_weight = 0.0f;
+        const float* lidar_solid_depth_map = nullptr;
+        float lidar_solid_weight = 0.0f;
+        const bool* lidar_solid_band_mask = nullptr;
+        int lidar_solid_band_mask_n = 0;
+        bool lidar_depth_is_radial = false;
+        float lidar_ray_fx = 0.0f;
+        float lidar_ray_fy = 0.0f;
+        float lidar_ray_cx = 0.0f;
+        float lidar_ray_cy = 0.0f;
         float flatten_reg_weight = 0.0f;
         float opacity_reg_weight = 0.0f;
-        const float* sparsity_opa_sigmoid = nullptr;
-        const float* sparsity_z = nullptr;
-        const float* sparsity_u = nullptr;
-        int sparsity_n = 0;
-        float sparsity_rho = 0.0f;
-        float sparsity_grad_loss = 0.0f;
+        float* rendered_count = nullptr;
+        // Optional [N] peak blend weight row (see FusedAdamSettings).
+        float* blend_peak = nullptr;
+        bool reg_rendered_only = false;
+        // Route depth & normal gradients through primitive values only (fog-safe: zero alpha/opacity/conic haze).
+        bool value_only_geometry_grad = false;
+        // Optional persistent device scalars (caller zeros each step). Accumulated in
+        // preprocess_backward so loss-only reg kernels can be skipped on the FastGS path.
+        float* scale_reg_loss_out = nullptr;
+        float* opacity_reg_loss_out = nullptr;
+        float* erank_reg_loss_out = nullptr;
+        float* sh_rest_reg_loss_out = nullptr;
+        float* dc_reg_loss_out = nullptr;
+        // Optional edge guidance folded into the main blend backward. The map
+        // is a median-normalized row-major float32 [H,W], and the destination
+        // is a zeroed float32 [N] per-view scratch vector.
+        const float* edge_weight_map = nullptr;
+        float* edge_score_out = nullptr;
+        // Optional camera gradient, set together (zeroed by the backward): dL/d(w2c) float32 [4*4], rows 0-2, and
+        // dL/d(camera position) float32 [3], the two taken as independent inputs.
+        float* grad_w2c = nullptr;
+        float* grad_cam_position = nullptr;
+        fast_lfs::rasterization::PostBackwardVisibleHook post_backward_hook{};
+        // Optional MRNF step-stat fold and mean noise fused into the sparse backward.
+        fast_lfs::rasterization::MrnfFoldArgs mrnf_fold{};
+        fast_lfs::rasterization::MrnfNoiseArgs mrnf_noise{};
     };
+
+    // MRNF per-step work the strategy hands to the sparse FastGS backward. Prepared
+    // before the backward without touching strategy state; committed only when the
+    // backward took the sparse path that consumed it.
+    struct FastGSFusedMrnfHooks {
+        fast_lfs::rasterization::MrnfFoldArgs fold{};
+        fast_lfs::rasterization::MrnfNoiseArgs noise{};
+        core::Tensor frozen_mask_keepalive;
+        double next_blend_peak_scale = 1.0;
+        bool fold_prepared = false;
+        bool noise_prepared = false;
+    };
+
+    // SteadySplats color variance against each pixel's expected splat color, which the
+    // backward derives from the context's forward image: that image must still hold the
+    // raw render, so callers must not clamp or correct it in place before the backward.
+    struct FastGSColorVarianceLoss {
+        core::Tensor loss; // Optional caller-zeroed CUDA float32 scalar.
+        float weight = 0.0f;
+        // Optional CUDA Float32 [H, W] pixel weights, such as the crop box ROI. The loss
+        // then takes their weighted mean over the pixels, like the photometric loss.
+        core::Tensor pixel_weight;
+    };
+
+    // Accumulates FP64 removal energy into aligned CUDA UInt8 [N, sizeof(double)] storage.
+    // The caller zeros these bytes once; each call adds a view without clearing them.
+    lfs::Status fast_accumulate_pop_scores(const FastRasterizeContext& ctx, lfs::core::Tensor& scores);
+
+    [[nodiscard]] fast_lfs::rasterization::FusedAdamSettings make_fastgs_fused_adam_settings(
+        const FastGSFusedAdamState& optimizer_fused,
+        const FastGSFusedExtraGradients& fused_extra_gradients = {});
 
     // Explicit forward pass - returns render output and context for backward
     // Optional tile parameters for memory-efficient training (tile_width/height=0 means full image)
@@ -158,7 +258,11 @@ namespace lfs::training {
         int tile_height = 0,
         bool mip_filter = false,
         const lfs::core::Tensor& bg_image = {},
-        bool render_normal = false);
+        bool render_normal = false,
+        bool render_depth = true,
+        float dilation_scale = 1.0f,
+        bool update_screen_share = true,
+        const GsplatTemporalSample* temporal = nullptr);
 
     // Backward pass with optional extra alpha gradient for masked training
     void fast_rasterize_backward(
@@ -172,10 +276,36 @@ namespace lfs::training {
         int iteration = 0,
         const FastGSFusedExtraGradients& fused_extra_gradients = {},
         const lfs::core::Tensor& grad_depth = {},
-        const lfs::core::Tensor& grad_normal = {});
+        const lfs::core::Tensor& grad_normal = {},
+        bool defer_optimizer_step = false,
+        const FastGSColorVarianceLoss& color_variance = {},
+        TemporalRasterTensors* temporal_gradient_scratch = nullptr);
+
+    // Flush deferred closed-form lazy Adam updates for all pending rows up to `iteration`.
+    // No-op when the sparse lazy step buffer has not been initialized.
+    void fast_rasterize_flush_lazy_adam(
+        lfs::core::SplatData& gaussian_model,
+        AdamOptimizer& optimizer,
+        int iteration,
+        float dc_reg_weight = 0.0f,
+        float sh_rest_reg_weight = 0.0f,
+        cudaStream_t stream = nullptr,
+        bool sh_rest_band_weighted = false);
+
+    // The camera gradient (as in FastGSFusedExtraGradients) of a forward against a frozen model: nothing in
+    // gaussian_model or its optimizer changes.
+    void fast_rasterize_camera_backward(
+        FastRasterizeContext& ctx,
+        const lfs::core::Tensor& grad_image,
+        lfs::core::SplatData& gaussian_model,
+        float* grad_w2c,
+        float* grad_cam_position);
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_fast_rasterizer_thread_local_caches() noexcept;
+
+    // Compatibility no-op for callers of the removed FastGS sort TLS cache.
+    void release_fastgs_sort_workspace_buffers() noexcept;
 
     // Convenience wrapper for inference (no backward needed)
     inline RenderOutput fast_rasterize(
@@ -183,14 +313,28 @@ namespace lfs::training {
         lfs::core::SplatData& gaussian_model,
         lfs::core::Tensor& bg_color,
         bool mip_filter = false,
-        const lfs::core::Tensor& bg_image = {}) {
-        auto result = fast_rasterize_forward(viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0, mip_filter, bg_image);
+        const lfs::core::Tensor& bg_image = {},
+        bool render_normal = false,
+        float dilation_scale = 1.0f) {
+        auto result = fast_rasterize_forward(
+            viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0, mip_filter,
+            bg_image, render_normal, /*render_depth=*/true, dilation_scale, /*update_screen_share=*/false);
         if (!result) {
             throw lfs::Exception(std::move(result.error()));
         }
         RenderOutput output = std::move(result->first);
         result->second.release_forward_context();
         return output;
+    }
+
+    inline RenderOutput fast_rasterize(
+        lfs::core::Camera& viewpoint_camera,
+        lfs::core::SplatData& gaussian_model,
+        lfs::core::Tensor& bg_color,
+        bool mip_filter,
+        bool render_normal) {
+        return fast_rasterize(
+            viewpoint_camera, gaussian_model, bg_color, mip_filter, {}, render_normal);
     }
 
     // Inference-only rasterization does not mutate the camera; this overload avoids
@@ -200,12 +344,30 @@ namespace lfs::training {
         lfs::core::SplatData& gaussian_model,
         lfs::core::Tensor& bg_color,
         bool mip_filter = false,
-        const lfs::core::Tensor& bg_image = {}) {
+        const lfs::core::Tensor& bg_image = {},
+        bool render_normal = false,
+        float dilation_scale = 1.0f) {
         return fast_rasterize(
             const_cast<lfs::core::Camera&>(viewpoint_camera),
             gaussian_model,
             bg_color,
             mip_filter,
-            bg_image);
+            bg_image,
+            render_normal,
+            dilation_scale);
+    }
+
+    inline RenderOutput fast_rasterize(
+        const lfs::core::Camera& viewpoint_camera,
+        lfs::core::SplatData& gaussian_model,
+        lfs::core::Tensor& bg_color,
+        bool mip_filter,
+        bool render_normal) {
+        return fast_rasterize(
+            const_cast<lfs::core::Camera&>(viewpoint_camera),
+            gaussian_model,
+            bg_color,
+            mip_filter,
+            render_normal);
     }
 } // namespace lfs::training

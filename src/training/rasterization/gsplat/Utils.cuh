@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Common.h"
+#include "core/cuda_safe_format.hpp"
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -71,6 +72,30 @@ namespace gsplat_lfs {
     template <class WarpT>
     inline __device__ void warpMax(float& val, WarpT& warp) {
         val = cg::reduce(warp, val, cg::greater<float>());
+    }
+
+    inline __device__ float activated_opacity(const float raw) {
+        return 1.0f / (1.0f + expf(-raw));
+    }
+
+    inline __device__ vec3 activated_scale(const vec3 raw) {
+        return vec3(expf(raw.x), expf(raw.y), expf(raw.z));
+    }
+
+    // The mip filter's low-pass: every squared scale grows by the world variance sigma2 of the camera and splat.
+    inline __device__ vec3 dilated_scale(const vec3 scale, const float sigma2) {
+        return glm::sqrt(scale * scale + sigma2);
+    }
+
+    inline __device__ mat3 inverse_scale_matrix(const vec3 scale) {
+        return mat3(1.0f / scale[0], 0.f, 0.f, 0.f, 1.0f / scale[1], 0.f, 0.f, 0.f, 1.0f / scale[2]);
+    }
+
+    inline __device__ int32_t chw_pix(const uint32_t channel,
+                                      const int32_t pix_id,
+                                      const uint32_t image_height,
+                                      const uint32_t image_width) {
+        return static_cast<int32_t>(channel * image_height * image_width) + pix_id;
     }
 
     ///////////////////////////////
@@ -191,6 +216,33 @@ namespace gsplat_lfs {
             return il * d_out - il3 * glm::dot(d_out, v) * v;
         }
         return d_out;
+    }
+
+    inline __device__ float3 load_float3(const float* p) {
+        return *reinterpret_cast<const float3*>(p);
+    }
+
+    inline __device__ float4 load_float4(const float* p) {
+        return *reinterpret_cast<const float4*>(p);
+    }
+
+    // MaxDynamicSharedMemorySize is a ceiling: set it once per kernel
+    // instantiation when a launch needs more than the last recorded size.
+    // Failure throws so the caller cannot silently skip rendering.
+    template <typename Kernel>
+    inline void set_kernel_max_dynamic_smem(Kernel kernel, const int smem, const char* what) {
+        static int max_set = 0;
+        if (smem <= max_set) {
+            return;
+        }
+        const auto err = cudaFuncSetAttribute(
+            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        lfs::core::ensure_cuda_success(
+            err,
+            "cudaFuncSetAttribute(dynamic shared memory)",
+            lfs::core::detail::format_cuda_safe("{} requested_bytes={}", what, smem),
+            LFS_SOURCE_SITE_CURRENT());
+        max_set = smem;
     }
 
 } // namespace gsplat_lfs

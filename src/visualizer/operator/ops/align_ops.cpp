@@ -5,7 +5,8 @@
 #include "align_ops.hpp"
 #include "core/services.hpp"
 #include "gui/gui_manager.hpp"
-#include "input/key_codes.hpp"
+#include "gui/string_keys.hpp"
+#include "model_alignment_ops.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
@@ -14,126 +15,11 @@
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer_impl.hpp"
 #include <algorithm>
+#include <cmath>
+#include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
-#include <unordered_set>
 
 namespace lfs::vis::op {
-
-    namespace {
-        [[nodiscard]] bool isAlignTransformTarget(const core::SceneNode& node) {
-            switch (node.type) {
-            case core::NodeType::SPLAT:
-            case core::NodeType::POINTCLOUD:
-            case core::NodeType::GROUP:
-            case core::NodeType::PLY_SEQUENCE:
-            case core::NodeType::DATASET:
-            case core::NodeType::MESH:
-                return true;
-            default:
-                return false;
-            }
-        }
-
-        [[nodiscard]] core::NodeId resolveAlignTargetId(const core::Scene& scene,
-                                                        const core::SceneNode& node) {
-            if ((node.type == core::NodeType::CROPBOX ||
-                 node.type == core::NodeType::ELLIPSOID) &&
-                node.parent_id != core::NULL_NODE) {
-                const auto* const parent = scene.getNodeById(node.parent_id);
-                if (parent && isAlignTransformTarget(*parent)) {
-                    return parent->id;
-                }
-            }
-
-            return isAlignTransformTarget(node) ? node.id : core::NULL_NODE;
-        }
-
-        [[nodiscard]] bool hasTargetAncestor(const core::Scene& scene,
-                                             const core::NodeId node_id,
-                                             const std::unordered_set<core::NodeId>& target_ids) {
-            const auto* node = scene.getNodeById(node_id);
-            while (node && node->parent_id != core::NULL_NODE) {
-                if (target_ids.contains(node->parent_id)) {
-                    return true;
-                }
-                node = scene.getNodeById(node->parent_id);
-            }
-            return false;
-        }
-
-        [[nodiscard]] std::vector<core::NodeId> resolveAlignmentTargets(const OperatorContext& ctx) {
-            const auto& scene = ctx.scene().getScene();
-            const auto selected_names = ctx.selectedNodes();
-
-            std::vector<core::NodeId> target_ids;
-            std::unordered_set<core::NodeId> seen;
-
-            if (!selected_names.empty()) {
-                for (const auto& name : selected_names) {
-                    const auto* const node = scene.getNode(name);
-                    if (!node) {
-                        continue;
-                    }
-
-                    const core::NodeId target_id = resolveAlignTargetId(scene, *node);
-                    if (target_id != core::NULL_NODE && seen.insert(target_id).second) {
-                        target_ids.push_back(target_id);
-                    }
-                }
-            } else {
-                for (const auto node_id : scene.getRootNodes()) {
-                    const auto* const node = scene.getNodeById(node_id);
-                    if (node && isAlignTransformTarget(*node) && seen.insert(node_id).second) {
-                        target_ids.push_back(node_id);
-                    }
-                }
-            }
-
-            std::vector<core::NodeId> top_level_targets;
-            top_level_targets.reserve(target_ids.size());
-            for (const core::NodeId target_id : target_ids) {
-                if (!hasTargetAncestor(scene, target_id, seen)) {
-                    top_level_targets.push_back(target_id);
-                }
-            }
-            return top_level_targets;
-        }
-
-        [[nodiscard]] bool isTargetOrDescendant(const core::Scene& scene,
-                                                const core::NodeId node_id,
-                                                const std::unordered_set<core::NodeId>& target_ids) {
-            const auto* node = scene.getNodeById(node_id);
-            while (node) {
-                if (target_ids.contains(node->id)) {
-                    return true;
-                }
-                node = node->parent_id != core::NULL_NODE ? scene.getNodeById(node->parent_id) : nullptr;
-            }
-            return false;
-        }
-
-        [[nodiscard]] std::vector<bool> buildAlignmentTargetNodeMask(const core::Scene& scene,
-                                                                     const std::vector<core::NodeId>& target_ids) {
-            if (target_ids.empty()) {
-                return {};
-            }
-
-            const std::unordered_set<core::NodeId> target_set(target_ids.begin(), target_ids.end());
-            std::vector<bool> mask;
-            for (const auto* const node : scene.getNodes()) {
-                if (node && node->model && scene.isNodeEffectivelyVisible(node->id)) {
-                    mask.push_back(isTargetOrDescendant(scene, node->id, target_set));
-                }
-            }
-            return mask;
-        }
-
-        [[nodiscard]] bool hasVisibleAlignmentTarget(const std::vector<bool>& mask) {
-            return std::any_of(mask.begin(), mask.end(), [](const bool enabled) {
-                return enabled;
-            });
-        }
-    } // namespace
 
     const OperatorDescriptor AlignPickPointOperator::DESCRIPTOR = {
         .builtin_id = BuiltinOp::AlignPickPoint,
@@ -142,252 +28,330 @@ namespace lfs::vis::op {
         .description = "Pick 3 points to define ground plane",
         .icon = "align",
         .shortcut = "",
-        .flags = OperatorFlags::REGISTER | OperatorFlags::UNDO,
+        .flags = OperatorFlags::REGISTER,
         .source = OperatorSource::CPP,
-        .poll_deps = PollDependency::SCENE,
+        .poll_deps = PollDependency::SCENE | PollDependency::SELECTION,
     };
 
-    bool AlignPickPointOperator::poll(const OperatorContext& ctx,
-                                      const OperatorProperties* /*props*/) const {
-        return ctx.scene().getScene().getTotalGaussianCount() > 0;
-    }
+    AlignPickPointOperator::AlignPickPointOperator()
+        : PointPickOperator(services().alignPointPick(), 3, lichtfeld::Strings::Align::STATUS_NO_SURFACE) {}
 
-    OperatorResult AlignPickPointOperator::invoke(OperatorContext& ctx, OperatorProperties& props) {
-        picked_points_.clear();
-        services().clearAlignPickedPoints();
-        pick_button_ = props.get_or<int>("button", static_cast<int>(lfs::vis::input::AppMouseButton::LEFT));
-
-        const auto x = props.get_or<double>("x", 0.0);
-        const auto y = props.get_or<double>("y", 0.0);
-
-        const glm::vec3 world_pos = unprojectScreenPoint(ctx, x, y);
-        if (!Viewport::isValidWorldPosition(world_pos)) {
-            return OperatorResult::CANCELLED;
-        }
-
-        picked_points_.push_back(world_pos);
-        services().setAlignPickedPoints(picked_points_);
-
-        if (services().renderingOrNull()) {
-            services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY);
-        }
-
-        return OperatorResult::RUNNING_MODAL;
-    }
-
-    OperatorResult AlignPickPointOperator::modal(OperatorContext& ctx, OperatorProperties& /*props*/) {
-        const auto* event = ctx.event();
-        if (!event) {
-            return OperatorResult::RUNNING_MODAL;
-        }
-
-        if (event->type == ModalEvent::Type::MOUSE_BUTTON) {
-            const auto* mb = event->as<MouseButtonEvent>();
-            if (!mb || mb->action != lfs::vis::input::ACTION_PRESS) {
-                return OperatorResult::RUNNING_MODAL;
-            }
-
-            if (mb->button == static_cast<int>(lfs::vis::input::AppMouseButton::RIGHT) &&
-                mb->button != pick_button_) {
-                return OperatorResult::CANCELLED;
-            }
-
-            if (mb->button == pick_button_) {
-                const glm::vec3 world_pos = unprojectScreenPoint(ctx, mb->position.x, mb->position.y);
-                if (!Viewport::isValidWorldPosition(world_pos)) {
-                    return OperatorResult::RUNNING_MODAL;
-                }
-
-                picked_points_.push_back(world_pos);
-                services().setAlignPickedPoints(picked_points_);
-
-                if (services().renderingOrNull()) {
-                    services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY);
-                }
-
-                if (picked_points_.size() == 3) {
-                    applyAlignment(ctx);
-                    services().clearAlignPickedPoints();
-                    return OperatorResult::FINISHED;
-                }
-            }
-        }
-
-        if (event->type == ModalEvent::Type::KEY) {
-            const auto* ke = event->as<KeyEvent>();
-            if (ke && ke->action == lfs::vis::input::ACTION_PRESS) {
+    std::optional<OperatorResult> AlignPickPointOperator::prepareModal(OperatorContext& ctx) {
+        if (!preview_targets_.empty()) {
+            const auto targets = resolvePointPickTargets(ctx, true);
+            if (targets.size() != preview_targets_.size() ||
+                std::any_of(preview_targets_.begin(), preview_targets_.end(), [&](const auto& saved) {
+                    const auto* node = ctx.scene().getScene().getNodeById(saved.id);
+                    return !node || node->uuid != saved.uuid ||
+                           std::find(targets.begin(), targets.end(), saved.id) == targets.end();
+                })) {
+                restorePreview(ctx);
+                clearAllPoints();
+                (void)services().alignPointPick().takeUiAction();
+                setStatus("align.status_targets_changed", 2.0);
                 return OperatorResult::PASS_THROUGH;
             }
         }
 
-        return OperatorResult::RUNNING_MODAL;
+        return std::nullopt;
     }
 
-    void AlignPickPointOperator::cancel(OperatorContext& /*ctx*/) {
-        picked_points_.clear();
-        services().clearAlignPickedPoints();
-        if (services().renderingOrNull()) {
-            services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY);
+    bool AlignPickPointOperator::pointEditingBlocked() const {
+        return services().getAlignPreviewEnabled();
+    }
+
+    void AlignPickPointOperator::beforePointEdit(OperatorContext& ctx) {
+        restorePreview(ctx);
+    }
+
+    void AlignPickPointOperator::pointSampleApplied() {
+        services().setAlignCameraPosition(resolvePickPanelCameraPosition());
+    }
+
+    bool AlignPickPointOperator::applyPickedPoints(OperatorContext& ctx, float /*value*/) {
+        return picked_points_.size() == 3 && pointsAreNonDegenerate(picked_points_) && applyAlignment(ctx);
+    }
+
+    void AlignPickPointOperator::handleToolUiAction(OperatorContext& ctx, const PointPickState::UiAction action) {
+        if (action == PointPickState::UiAction::TogglePreview) {
+            if (services().getAlignPreviewEnabled())
+                restorePreview(ctx);
+            else
+                (void)updatePreview(ctx);
+        } else if (action == PointPickState::UiAction::RefreshPreview && services().getAlignPreviewEnabled()) {
+            (void)updatePreview(ctx);
         }
     }
 
-    glm::vec3 AlignPickPointOperator::unprojectScreenPoint(const OperatorContext& ctx,
-                                                           const double x,
-                                                           const double y) const {
+    OperatorResult AlignPickPointOperator::handleToolAction(OperatorContext& ctx, const input::Action action) {
+        if (action != input::Action::APPLY_ALIGNMENT)
+            return OperatorResult::PASS_THROUGH;
+        if (picked_points_.size() == 3 && applyAlignment(ctx)) {
+            clearAllPoints();
+            return OperatorResult::FINISHED;
+        }
+        return OperatorResult::RUNNING_MODAL;
+    }
+
+    bool AlignPickPointOperator::poll(const OperatorContext& ctx,
+                                      const OperatorProperties* /*props*/) const {
+        return !resolvePointPickTargets(ctx, true).empty();
+    }
+
+    glm::vec3 AlignPickPointOperator::resolvePickPanelCameraPosition() const {
         auto* rm = services().renderingOrNull();
         auto* gm = services().guiOrNull();
         if (!rm || !gm || !gm->getViewer()) {
-            return glm::vec3(Viewport::INVALID_WORLD_POS);
+            return glm::vec3(0.0f);
         }
 
         const auto viewport_pos = gm->getViewportPos();
         const auto viewport_size = gm->getViewportSize();
-
         const auto panel_info = rm->resolveViewerPanel(
             gm->getViewer()->getViewport(),
             viewport_pos,
             viewport_size,
-            glm::vec2(static_cast<float>(x), static_cast<float>(y)));
-        if (!panel_info || !panel_info->valid()) {
-            return glm::vec3(Viewport::INVALID_WORLD_POS);
+            std::nullopt,
+            pick_panel_);
+        if (!panel_info || !panel_info->valid() || !panel_info->viewport) {
+            return gm->getViewer()->getViewport().camera.t;
         }
-
-        const float scale_x = static_cast<float>(panel_info->render_width) / panel_info->width;
-        const float scale_y = static_cast<float>(panel_info->render_height) / panel_info->height;
-        const float render_x = (static_cast<float>(x) - panel_info->x) * scale_x;
-        const float render_y = (static_cast<float>(y) - panel_info->y) * scale_y;
-
-        Viewport projection_viewport = *panel_info->viewport;
-        projection_viewport.windowSize = {panel_info->render_width, panel_info->render_height};
-        const auto render_settings = rm->getSettings();
-
-        float depth = -1.0f;
-        if (ctx.hasSelection()) {
-            const auto target_ids = resolveAlignmentTargets(ctx);
-            const auto target_mask = buildAlignmentTargetNodeMask(ctx.scene().getScene(), target_ids);
-            if (!hasVisibleAlignmentTarget(target_mask)) {
-                return glm::vec3(Viewport::INVALID_WORLD_POS);
-            }
-            depth = rm->renderDepthAtPixelForNodeMask(
-                &ctx.scene(),
-                projection_viewport,
-                {panel_info->render_width, panel_info->render_height},
-                static_cast<int>(render_x),
-                static_cast<int>(render_y),
-                target_mask);
-            if (depth <= 0.0f) {
-                depth = rm->getDepthAtPixel(
-                    static_cast<int>(render_x),
-                    static_cast<int>(render_y),
-                    panel_info->panel);
-            }
-        } else {
-            depth = rm->getDepthAtPixel(
-                static_cast<int>(render_x),
-                static_cast<int>(render_y),
-                panel_info->panel);
-        }
-        if (depth <= 0.0f) {
-            return glm::vec3(Viewport::INVALID_WORLD_POS);
-        }
-
-        return projection_viewport.unprojectPixel(
-            render_x,
-            render_y,
-            depth,
-            render_settings.focal_length_mm,
-            render_settings.orthographic,
-            render_settings.ortho_scale);
+        return panel_info->viewport->camera.t;
     }
 
-    void AlignPickPointOperator::applyAlignment(OperatorContext& ctx) {
-        if (picked_points_.size() != 3) {
-            return;
+    void AlignPickPointOperator::restorePreview(OperatorContext& ctx) {
+        auto& scene = ctx.scene().getScene();
+        for (const auto& saved : preview_targets_) {
+            if (auto* node = scene.getNodeById(saved.id); node && node->uuid == saved.uuid) {
+                // Rollback must also restore a target that was locked during preview.
+                node->local_transform.set(saved.local, false);
+            }
         }
+        scene.invalidateTransformCache();
+        preview_targets_.clear();
+        preview_snap_world_.reset();
+        services().setAlignPreviewEnabled(false);
+        syncPickedPointsToServices();
+        if (auto* rm = services().renderingOrNull()) {
+            rm->markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
+        }
+    }
 
-        const auto target_ids = resolveAlignmentTargets(ctx);
-        if (target_ids.empty()) {
-            LOG_WARN("3-point alignment has no transformable selected target");
-            return;
+    bool AlignPickPointOperator::updatePreview(OperatorContext& ctx) {
+        if (!pointsAreNonDegenerate(picked_points_)) {
+            return false;
+        }
+        auto& scene = ctx.scene().getScene();
+        if (preview_targets_.empty()) {
+            for (const auto id : resolvePointPickTargets(ctx, true)) {
+                const auto* node = scene.getNodeById(id);
+                preview_targets_.push_back({id, node->uuid, node->transform(),
+                                            vis::scene_coords::nodeVisualizerWorldTransform(scene, id)});
+            }
+            if (preview_targets_.empty()) {
+                setStatus(lichtfeld::Strings::Align::STATUS_NO_TARGET, 2.0);
+                return false;
+            }
+            preview_snap_world_ = resolveAlignSnapTargetWorld(ctx.scene());
+            preview_camera_ = services().getAlignCameraPosition();
+        }
+        AlignTransformInputs inputs{picked_points_[0], picked_points_[1], picked_points_[2], preview_camera_, std::nullopt, false};
+        if (services().getAlignAxisSnapEnabled()) {
+            inputs.snap_node_world = preview_snap_world_;
+        }
+        inputs.edge_to_world_x = services().getAlignEdgeToAxisEnabled();
+        const auto transform = computeAlignTransform(inputs);
+        if (!transform) {
+            restorePreview(ctx);
+            return false;
+        }
+        for (const auto& saved : preview_targets_) {
+            const auto* node = scene.getNodeById(saved.id);
+            if (!node || node->uuid != saved.uuid) {
+                restorePreview(ctx);
+                return false;
+            }
+            const auto local = vis::scene_coords::nodeLocalTransformFromVisualizerWorld(
+                scene, saved.id, *transform * saved.world);
+            if (!local) {
+                restorePreview(ctx);
+                return false;
+            }
+            ctx.scene().setNodeTransform(node->name, *local);
+        }
+        auto displayed_points = picked_points_;
+        for (auto& point : displayed_points) {
+            point = glm::vec3(*transform * glm::vec4(point, 1.0f));
+        }
+        services().alignPointPick().setPickedPoints(std::move(displayed_points));
+        services().setAlignPreviewEnabled(true);
+        press_active_ = false;
+        press_point_index_.reset();
+        drag_active_ = false;
+        if (auto* rm = services().renderingOrNull()) {
+            rm->markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
+        }
+        return true;
+    }
+
+    bool AlignPickPointOperator::applyAlignment(OperatorContext& ctx) {
+        if (!services().getAlignPreviewEnabled() && !updatePreview(ctx)) {
+            return false;
         }
 
         auto& scene = ctx.scene().getScene();
-        std::vector<std::string> node_names;
-        node_names.reserve(target_ids.size());
-        for (const auto node_id : target_ids) {
-            const auto* const node = scene.getNodeById(node_id);
-            if (node) {
-                node_names.push_back(node->name);
+        std::vector<glm::mat4> originals;
+        std::vector<std::string> names;
+        for (const auto& saved : preview_targets_) {
+            const auto* node = scene.getNodeById(saved.id);
+            if (!node || node->uuid != saved.uuid || node->locked) {
+                restorePreview(ctx);
+                return false;
+            }
+            names.push_back(node->name);
+            originals.push_back(saved.local);
+        }
+        auto entry = std::make_unique<SceneSnapshot>(ctx.scene(), "transform.align");
+        if (!entry->captureTransformsBefore(names, originals)) {
+            restorePreview(ctx);
+            return false;
+        }
+        entry->captureAfter();
+        pushSceneSnapshotIfChanged(std::move(entry));
+        preview_targets_.clear();
+        preview_snap_world_.reset();
+        services().setAlignPreviewEnabled(false);
+        return true;
+    }
+
+    void faceNormalTowardCamera(glm::vec3& normal, const glm::vec3& center, const glm::vec3& camera_pos) {
+        if (glm::dot(normal, camera_pos - center) < 0.0f) {
+            normal = -normal;
+        }
+    }
+
+    bool pointsAreNonDegenerate(const std::vector<glm::vec3>& points) {
+        if (points.size() != 3) {
+            return false;
+        }
+        const glm::vec3 cross_v = glm::cross(points[1] - points[0], points[2] - points[0]);
+        const float cross_len = glm::length(cross_v);
+        return std::isfinite(cross_len) && cross_len > 1e-6f;
+    }
+
+    bool snapAlignNormalToNodeAxes(glm::vec3& normal,
+                                   const glm::mat4& node_world,
+                                   const float max_degrees) {
+        const float max_rad = glm::radians(max_degrees);
+        const float min_cos = std::cos(max_rad);
+
+        glm::vec3 best_axis(0.0f);
+        float best_abs_dot = -1.0f;
+        int best_sign = 1;
+
+        for (int axis = 0; axis < 3; ++axis) {
+            glm::vec3 col(node_world[axis]);
+            const float len = glm::length(col);
+            if (len <= 1e-6f) {
+                continue;
+            }
+            col /= len;
+            const float d = glm::dot(normal, col);
+            const float abs_d = std::abs(d);
+            if (abs_d > best_abs_dot) {
+                best_abs_dot = abs_d;
+                best_axis = col;
+                best_sign = d >= 0.0f ? 1 : -1;
             }
         }
 
-        auto entry = std::make_unique<SceneSnapshot>(ctx.scene(), "transform.align");
-        entry->captureTransforms(node_names);
+        if (best_abs_dot < min_cos || best_abs_dot < 0.0f) {
+            return false;
+        }
 
-        const glm::vec3& p0 = picked_points_[0];
-        const glm::vec3& p1 = picked_points_[1];
-        const glm::vec3& p2 = picked_points_[2];
+        normal = best_axis * static_cast<float>(best_sign);
+        return true;
+    }
 
-        const glm::vec3 v01 = p1 - p0;
-        const glm::vec3 v02 = p2 - p0;
+    std::optional<glm::mat4> computeAlignTransform(const AlignTransformInputs& in) {
+        const glm::vec3 v01 = in.p1 - in.p0;
+        const glm::vec3 v02 = in.p2 - in.p0;
         const glm::vec3 cross_v = glm::cross(v01, v02);
         const float cross_len = glm::length(cross_v);
-        if (cross_len <= 1e-6f) {
-            return;
+        if (!std::isfinite(cross_len) || cross_len <= 1e-6f) {
+            return std::nullopt;
         }
+
         glm::vec3 normal = cross_v / cross_len;
-        const glm::vec3 center = (p0 + p1 + p2) / 3.0f;
+        const glm::vec3 center = (in.p0 + in.p1 + in.p2) / 3.0f;
+        faceNormalTowardCamera(normal, center, in.camera_pos);
+
+        if (in.snap_node_world) {
+            (void)snapAlignNormalToNodeAxes(normal, *in.snap_node_world);
+        }
 
         constexpr glm::vec3 kTargetUp(0.0f, 1.0f, 0.0f);
-        if (glm::dot(normal, kTargetUp) < 0.0f) {
-            normal = -normal;
-        }
-
+        glm::mat4 rotation(1.0f);
+        const float up_dot = glm::dot(normal, kTargetUp);
         const glm::vec3 axis = glm::cross(normal, kTargetUp);
         const float axis_len = glm::length(axis);
-
-        glm::mat4 rotation(1.0f);
         if (axis_len > 1e-6f) {
-            const float angle = acos(glm::clamp(glm::dot(normal, kTargetUp), -1.0f, 1.0f));
-            rotation = glm::rotate(glm::mat4(1.0f), angle, glm::normalize(axis));
+            const float angle = std::atan2(axis_len, up_dot);
+            rotation = glm::rotate(glm::mat4(1.0f), angle, axis / axis_len);
+        } else if (up_dot < 0.0f) {
+            rotation = glm::rotate(glm::mat4(1.0f), glm::pi<float>(), glm::vec3(1.0f, 0.0f, 0.0f));
+        }
+
+        if (in.edge_to_world_x) {
+            rotation = alignEdgeToWorldXRotation(rotation, in.p0, in.p1) * rotation;
         }
 
         const glm::mat4 to_origin = glm::translate(glm::mat4(1.0f), -center);
         const glm::mat4 from_origin =
             glm::translate(glm::mat4(1.0f), center - glm::dot(center, kTargetUp) * kTargetUp);
-        const glm::mat4 visualizer_transform = from_origin * rotation * to_origin;
+        return from_origin * rotation * to_origin;
+    }
 
-        for (const auto node_id : target_ids) {
-            const auto* const node = scene.getNodeById(node_id);
+    std::optional<glm::mat4> resolveAlignSnapTargetWorld(const SceneManager& scene_manager) {
+        const auto& scene = scene_manager.getScene();
+        for (const auto& name : scene_manager.getSelectedNodeNames()) {
+            const auto* const node = scene.getNode(name);
             if (!node) {
                 continue;
             }
-
-            const glm::mat4 old_visualizer_world = vis::scene_coords::nodeVisualizerWorldTransform(scene, node_id);
-            const glm::mat4 new_visualizer_world = visualizer_transform * old_visualizer_world;
-            const auto new_local =
-                vis::scene_coords::nodeLocalTransformFromVisualizerWorld(scene, node_id, new_visualizer_world);
-            if (!new_local) {
+            const core::NodeId target_id = resolvePointPickTargetId(scene, *node, true);
+            if (target_id == core::NULL_NODE) {
                 continue;
             }
-
-            ctx.scene().setNodeTransform(node->name, *new_local);
+            return vis::scene_coords::nodeVisualizerWorldTransform(scene, target_id);
         }
+        return std::nullopt;
+    }
 
-        entry->captureAfter();
-        pushSceneSnapshotIfChanged(std::move(entry));
-
-        if (services().renderingOrNull()) {
-            services().renderingOrNull()->markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY);
+    glm::mat4 alignEdgeToWorldXRotation(const glm::mat4& up_rotation,
+                                        const glm::vec3& p0,
+                                        const glm::vec3& p1) {
+        const glm::vec3 rotated_edge = glm::mat3(up_rotation) * (p1 - p0);
+        const glm::vec2 xz(rotated_edge.x, rotated_edge.z);
+        const float len = glm::length(xz);
+        if (len <= 1e-6f) {
+            return glm::mat4(1.0f);
         }
+        // glm::rotate around +Y: x' = x cos θ + z sin θ, z' = -x sin θ + z cos θ.
+        // θ = atan2(z, x) maps (x, z) onto (+len, 0).
+        const float yaw = std::atan2(xz.y, xz.x);
+        return glm::rotate(glm::mat4(1.0f), yaw, glm::vec3(0.0f, 1.0f, 0.0f));
     }
 
     void registerAlignOperators() {
+        operators().registerOperator(BuiltinOp::ModelAlignment, ModelAlignmentOperator::DESCRIPTOR,
+                                     [] { return std::make_unique<ModelAlignmentOperator>(); });
         operators().registerOperator(BuiltinOp::AlignPickPoint, AlignPickPointOperator::DESCRIPTOR,
                                      [] { return std::make_unique<AlignPickPointOperator>(); });
     }
 
     void unregisterAlignOperators() {
+        operators().unregisterOperator(BuiltinOp::ModelAlignment);
         operators().unregisterOperator(BuiltinOp::AlignPickPoint);
     }
 

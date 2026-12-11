@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "rendering/program_set_handle.hpp"
 
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor.hpp"
 #include "frame_contract.hpp"
 #include "render_constants.hpp"
@@ -15,13 +17,13 @@
 #include <glm/glm.hpp>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace lfs::core {
     class SplatData;
     struct PointCloud;
-    struct MeshData;
     class Camera;
     class Tensor;
 } // namespace lfs::core
@@ -30,6 +32,14 @@ namespace lfs::rendering {
 
     // Import Tensor into this namespace for convenience
     using lfs::core::Tensor;
+
+    // A mesh layer rasterized ahead of the composite. Defined here rather than beside
+    // its GPU producer in lfs::vis so this layer does not have to include a header from
+    // the layer above it.
+    struct MeshLayer {
+        Tensor rgba;       // [4,H,W] float32; alpha is 1 where a mesh was drawn.
+        Tensor view_depth; // [H,W] float32; positive linear view depth or +INF.
+    };
 
     // Error handling with std::expected (C++23)
     template <typename T>
@@ -70,10 +80,18 @@ namespace lfs::rendering {
         glm::mat4 transform{1.0f};
     };
 
+    // Extruded polygon: outline in local XY, local z within +-half_depth.
+    struct CropPolygon {
+        std::vector<glm::vec2> vertices;
+        float half_depth = 1.0f;
+        glm::mat4 transform{1.0f}; // world -> local
+    };
+
     struct GaussianSceneState {
         const std::vector<glm::mat4>* model_transforms = nullptr;
         std::shared_ptr<lfs::core::Tensor> transform_indices;
         std::vector<bool> node_visibility_mask;
+        std::vector<int> node_active_sh_degrees = {}; // Empty uses the model-wide limit (e.g. live training).
     };
 
     struct GaussianScopedBoxFilter {
@@ -90,16 +108,72 @@ namespace lfs::rendering {
         int parent_node_index = -1;
     };
 
+    struct GaussianScopedCropPolygonFilter {
+        CropPolygon bounds;
+        bool inverse = false;
+        bool desaturate = false;
+        int parent_node_index = -1;
+    };
+
     struct GaussianFilterState {
         std::optional<GaussianScopedBoxFilter> crop_region;
         std::optional<GaussianScopedEllipsoidFilter> ellipsoid_region;
         std::vector<GaussianScopedBoxFilter> crop_regions;
         std::vector<GaussianScopedEllipsoidFilter> ellipsoid_regions;
+        std::vector<GaussianScopedCropPolygonFilter> crop_polygon_regions;
         std::optional<BoundingBox> view_volume;
         bool cull_outside_view_volume = false;
     };
 
+    struct GaussianRevealState {
+        float progress = 0.0f;
+        float softness = 0.1f;
+        float center_x = 0.0f;
+        float center_z = 0.0f;
+        float radius = 1.0f;
+        int effect = 2;
+        float min_y = 0.0f;
+        float max_y = 0.0f;
+        bool operator==(const GaussianRevealState&) const = default;
+    };
+
+    // Inputs of a custom element effect draw. The renderer's published program
+    // set holds the code. An element runs the global binding, then its node's,
+    // then the reveal binding while a reveal is set.
+    struct GaussianCustomEffectState {
+        static constexpr std::uint32_t kNone = 0xffffffffu;
+        using Parameters = std::array<glm::vec4, 16>; // parameter slots of one binding
+        struct Binding {
+            Parameters values{};
+            std::uint32_t effect = 0; // the effect of the program set it runs
+            bool operator==(const Binding&) const = default;
+        };
+        struct Object {
+            std::uint32_t binding = kNone;
+            std::uint32_t id = 0; // dense object id the effect sees
+            bool operator==(const Object&) const = default;
+        };
+        float time = 0.0f;          // timeline seconds
+        glm::vec3 bounds_min{0.0f}; // original visible geometry
+        glm::vec3 bounds_max{0.0f};
+        std::vector<Binding> bindings;
+        std::shared_ptr<const std::vector<Binding>> shared_bindings;
+        [[nodiscard]] std::span<const Binding> bindingData() const { return shared_bindings ? std::span<const Binding>(*shared_bindings) : std::span<const Binding>(bindings); }
+        std::vector<Object> objects; // per scene node slot
+        std::uint32_t global_binding = kNone;
+        std::uint32_t reveal_binding = kNone;
+        float reveal_progress = 1.0f;
+        float reveal_softness = 0.0f;
+        bool operator==(const GaussianCustomEffectState&) const = default;
+    };
+
     struct GaussianMarkerOverlayState {
+        bool show_object_outline = false;
+        glm::vec3 outline_color{0.0f, 0.604f, 0.733f};
+        float outline_opacity = 1.0f;
+        float outline_width = 2.0f;
+        float outline_threshold = 0.5f;
+        bool outline_holes = true;
         bool show_rings = false;
         float ring_width = 0.002f;
         bool show_center_markers = false;
@@ -108,6 +182,7 @@ namespace lfs::rendering {
     struct GaussianTransientMaskOverlayState {
         lfs::core::Tensor* mask = nullptr;
         bool additive = true;
+        std::shared_ptr<lfs::core::Tensor> owned_mask{};
     };
 
     struct GaussianCursorOverlayState {
@@ -123,7 +198,6 @@ namespace lfs::rendering {
         GaussianTransientMaskOverlayState transient_mask;
         std::vector<bool> emphasized_node_mask;
         bool dim_non_emphasized = false;
-        float flash_intensity = 0.0f;
         int focused_gaussian_id = -1;
     };
 
@@ -157,6 +231,10 @@ namespace lfs::rendering {
         GaussianMarkerOverlayState markers;
         GaussianCursorOverlayState cursor;
         GaussianEmphasisOverlayState emphasis;
+        // Host-side non-empty committed selection for this frame snapshot.
+        // Independent of emphasis.mask pointer validity so an empty/stale mask
+        // tensor cannot keep the slow overlay raster path pinned.
+        bool has_selection = false;
         std::array<glm::vec4, kSelectionColorTableCount> selection_colors = defaultSelectionColorTable();
     };
 
@@ -184,6 +262,16 @@ namespace lfs::rendering {
 
     struct ViewportRenderRequest {
         FrameView frame_view;
+        // Offline pixels use stable model-id depth ties and alpha blending.
+        // Live views leave this false, retaining the fast HiGS path.
+        bool deterministic_export = false;
+        // Display color: tone IDs match none, linear, filmic, hejl, aces, aces2, neutral.
+        float color_exposure = 1.0f;
+        int color_tonemapping = 0;
+        int splat_render_profile = 0; // 0: Studio, 1: standard portal
+        GaussianTransparencyMode transparency_mode = GaussianTransparencyMode::AlphaBlend;
+        int stochastic_max_frames = DEFAULT_STOCHASTIC_REFINEMENT_FRAMES;
+
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
         bool mip_filter = false;
@@ -193,9 +281,17 @@ namespace lfs::rendering {
         bool equirectangular = false;
         GaussianSceneState scene;
         GaussianFilterState filters;
+        std::optional<GaussianRevealState> reveal;
+        std::optional<GaussianCustomEffectState> custom_effect;
         GaussianOverlayState overlay;
         bool transparent_background = false;
         bool depth_view = false;
+        bool normal_view = false;
+        // Occlusion consumers need per-pixel depth, not HiGS batch-leading depth.
+        bool require_exact_depth = false;
+        // Optional row-major bitset of 4x4 pixel regions (rounded up at edges).
+        // Empty requests exact depth everywhere.
+        std::vector<uint32_t> exact_depth_sample_mask{};
         float depth_view_min = DEFAULT_DEPTH_VIEW_MIN;
         float depth_view_max = DEFAULT_DEPTH_VIEW_MAX;
         DepthVisualizationMode depth_visualization_mode = DepthVisualizationMode::Palette;
@@ -210,7 +306,7 @@ namespace lfs::rendering {
         uint64_t lod_generation = 0;
         const uint32_t* lod_touched_chunks = nullptr;
         size_t lod_touched_chunk_count = 0;
-        GaussianLodGpuTraversalState lod_gpu_traversal;
+        GaussianLodGpuTraversalState lod_gpu_traversal = {};
         bool lod_debug_mode = false;
     };
 
@@ -218,11 +314,15 @@ namespace lfs::rendering {
         const std::vector<glm::mat4>* model_transforms = nullptr;
         std::shared_ptr<lfs::core::Tensor> transform_indices;
         std::vector<bool> node_visibility_mask;
+        const std::vector<std::pair<size_t, size_t>>* dirty_ranges = nullptr;
+        std::uint64_t data_revision = 0;
+        bool force_full_upload = false;
     };
 
     struct PointCloudFilterState {
         std::optional<BoundingBox> crop_box;
         std::optional<Ellipsoid> crop_ellipsoid;
+        std::optional<CropPolygon> crop_polygon;
         bool crop_inverse = false;
         bool crop_desaturate = false;
     };
@@ -264,13 +364,11 @@ namespace lfs::rendering {
         bool valid = false;
         // Depth conversion parameters (needed for proper depth buffer writing)
         bool depth_is_ndc = false; // True if depth is already normalized device depth (0-1).
-        glm::vec2 depth_texcoord_scale{1.0f, 1.0f};
         // Presentation orientation for the screen quad.
         bool flip_y = false;
         float near_plane = DEFAULT_NEAR_PLANE;
         float far_plane = DEFAULT_FAR_PLANE;
         bool orthographic = false;
-        bool color_has_alpha = false;
 
         [[nodiscard]] const std::shared_ptr<lfs::core::Tensor>& primaryDepth() const {
             return depth_panels[0].depth;
@@ -314,6 +412,7 @@ namespace lfs::rendering {
     struct SplitViewPanelContent {
         PanelContentType type = PanelContentType::Model3D;
         const lfs::core::SplatData* model = nullptr;
+        const lfs::core::PointCloud* point_cloud = nullptr;
         glm::mat4 model_transform{1.0f};
         std::optional<SplitViewGaussianPanelRenderState> gaussian_render;
         std::optional<SplitViewPointCloudPanelRenderState> point_cloud_render;
@@ -344,13 +443,6 @@ namespace lfs::rendering {
         glm::ivec2 content_size{0, 0};
     };
 
-    struct SplitViewRequest {
-        std::array<SplitViewPanel, 2> panels;
-        SplitViewCompositeState composite;
-        SplitViewPresentationState presentation;
-        bool prefer_batched_gaussian_render = false;
-    };
-
     // Render modes
     enum class RenderMode {
         RGB = 0,
@@ -372,7 +464,6 @@ namespace lfs::rendering {
         int shadow_map_resolution = 2048;
         bool is_emphasized = false;
         bool dim_non_emphasized = false;
-        float flash_intensity = 0.0f;
         glm::vec3 background_color{0.0f};
         bool transparent_background = false;
     };
@@ -380,15 +471,13 @@ namespace lfs::rendering {
     struct EnvironmentRenderOptions {
         bool enabled = false;
         std::filesystem::path map_path;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_sh;
+        glm::mat3 skybox_world_to_data{1.0f, 0.0f, 0.0f,
+                                       0.0f, -1.0f, 0.0f,
+                                       0.0f, 0.0f, -1.0f};
         float exposure = 0.0f;
         float rotation_degrees = 0.0f;
         bool equirectangular = false;
-    };
-
-    struct MeshFrameItem {
-        const lfs::core::MeshData* mesh = nullptr;
-        glm::mat4 transform{1.0f};
-        MeshRenderOptions options{};
     };
 
     struct VideoCompositeFrameRequest {
@@ -396,7 +485,7 @@ namespace lfs::rendering {
         FrameView frame_view;
         glm::vec3 background_color{0.0f};
         EnvironmentRenderOptions environment;
-        std::vector<MeshFrameItem> meshes;
+        const MeshLayer* prerendered_meshes = nullptr;
     };
 
     struct CameraFrustumPickRequest {
@@ -406,7 +495,7 @@ namespace lfs::rendering {
         ViewportData viewport;
         float scale = 0.1f;
         glm::mat4 scene_transform{1.0f};
-        std::vector<glm::mat4> scene_transforms;
+        std::span<const glm::mat4> scene_transforms;
     };
 
     // Main rendering engine

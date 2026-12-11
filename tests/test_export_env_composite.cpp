@@ -5,16 +5,20 @@
 // math (environment_math.hpp) that also drives the software video composite,
 // and banded application must equal a single full-image pass.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <filesystem>
+#include <fstream>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 #include <vector>
 
+#include "core/image_io.hpp"
+#include "core/path_utils.hpp"
 #include "core/tensor.hpp"
 #include "environment_image.hpp"
 #include "environment_math.hpp"
@@ -25,6 +29,91 @@ namespace {
 
     using lfs::core::Tensor;
     namespace envmath = lfs::rendering::envmath;
+
+    TEST(EnvironmentMathTest, EquirectangularUvUsesForwardCenterAndUpTop) {
+        const auto forward = envmath::equirectDirectionForUv(0.5f, 0.5f);
+        EXPECT_NEAR(forward.x, 0.0f, 1e-6f);
+        EXPECT_NEAR(forward.y, 0.0f, 1e-6f);
+        EXPECT_NEAR(forward.z, -1.0f, 1e-6f);
+
+        const auto top = envmath::equirectDirectionForUv(0.5f, 0.0f);
+        EXPECT_NEAR(top.y, 1.0f, 1e-6f);
+        const auto bottom = envmath::equirectDirectionForUv(0.5f, 1.0f);
+        EXPECT_NEAR(bottom.y, -1.0f, 1e-6f);
+
+        const auto left = envmath::equirectDirectionForUv(0.25f, 0.5f);
+        const auto right = envmath::equirectDirectionForUv(0.75f, 0.5f);
+        EXPECT_LT(left.x, 0.0f);
+        EXPECT_GT(right.x, 0.0f);
+
+        const auto seam = envmath::equirectUvForDirection({0.0f, 0.0f, 1.0f});
+        EXPECT_NEAR(std::min(seam.u, 1.0f - seam.u), 0.0f, 1e-6f);
+        EXPECT_NEAR(seam.v, 0.5f, 1e-6f);
+    }
+
+    TEST(EnvironmentImageLoadTest, MetadataProbeAllowsHeaderOnlyButEnvironmentValidationRequiresPixels) {
+        const auto path = std::filesystem::temp_directory_path() / "lfs_environment_header.hdr";
+        {
+            std::ofstream file(path, std::ios::binary);
+            file << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4096 +X 8192\n";
+        }
+        // Generic metadata probing remains header-only. HDR admission rejects an incomplete scanline payload.
+        EXPECT_EQ(lfs::core::probe_image_info(path), (std::tuple{8192, 4096, 3}));
+        EXPECT_THROW(lfs::rendering::probeEnvironmentImage(path), std::runtime_error);
+        std::filesystem::remove(path);
+        EXPECT_THROW(lfs::rendering::probeEnvironmentImage(path), std::runtime_error);
+        EXPECT_THROW(lfs::rendering::probeEnvironmentImage({}), std::runtime_error);
+        lfs::rendering::releaseEnvironmentImageCache();
+    }
+
+    TEST(EnvironmentImageLoadTest, ExtractsRgbFromRgbaSource) {
+        const auto path = std::filesystem::temp_directory_path() / "lfs_rgba_environment_test.png";
+        const std::vector<uint8_t> rgba = {10, 20, 30, 255, 40, 50, 60, 128};
+        ASSERT_TRUE(lfs::core::save_png(path, rgba.data(), 2, 1, 4, 8, 0));
+
+        const auto loaded = lfs::rendering::loadEnvironmentImage(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (!loaded)
+            FAIL() << loaded.error();
+        ASSERT_EQ(loaded->pixels, (std::vector<float>{10.0f / 255.0f, 20.0f / 255.0f,
+                                                      30.0f / 255.0f, 40.0f / 255.0f,
+                                                      50.0f / 255.0f, 60.0f / 255.0f}));
+    }
+
+    TEST(EnvironmentImageLoadTest, PreservesUnicodePath) {
+        const auto directory = std::filesystem::temp_directory_path() /
+                               lfs::core::utf8_to_path("lfs_environment_環境");
+        const auto path = directory / lfs::core::utf8_to_path("背景_é.png");
+        std::error_code ec;
+        std::filesystem::remove_all(directory, ec);
+        ASSERT_TRUE(std::filesystem::create_directories(directory, ec)) << ec.message();
+
+        const std::vector<uint8_t> rgb = {10, 20, 30};
+        ASSERT_TRUE(lfs::core::save_png(path, rgb.data(), 1, 1, 3, 8, 0));
+
+        const auto loaded = lfs::rendering::loadEnvironmentImage(path);
+        lfs::rendering::releaseEnvironmentImageCache();
+        std::filesystem::remove_all(directory, ec);
+
+        ASSERT_TRUE(loaded.has_value()) << (loaded ? "" : loaded.error());
+        EXPECT_EQ(loaded->path, path);
+        EXPECT_EQ(loaded->pixels, (std::vector<float>{10.0f / 255.0f,
+                                                      20.0f / 255.0f,
+                                                      30.0f / 255.0f}));
+    }
+
+    TEST(EnvironmentImageLoadTest, ReportsMissingUnicodePathAsUtf8) {
+        const auto path = std::filesystem::temp_directory_path() /
+                          lfs::core::utf8_to_path("missing_environment_環境.hdr");
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+
+        const auto loaded = lfs::rendering::loadEnvironmentImage(path);
+
+        ASSERT_FALSE(loaded.has_value());
+        EXPECT_NE(loaded.error().find(lfs::core::path_to_utf8(path)), std::string::npos);
+    }
 
     constexpr const char* kEnvironmentAsset = "resources/assets/environments/alps_field_1k.hdr";
     constexpr int WIDTH = 96;
@@ -229,6 +318,169 @@ namespace {
         const auto repacked_cpu = repacked.cpu();
         ASSERT_EQ(repacked_cpu.numel(), original_cpu.numel());
         EXPECT_EQ(std::memcmp(original_cpu.ptr<uint8_t>(), repacked_cpu.ptr<uint8_t>(), pixels.size()), 0);
+    }
+
+    TEST(ExportEnvCompositeSkyboxTest, SkyboxBandMatchesCpuReferenceForPerspectiveOrthoAndBanded) {
+        lfs::core::SkyboxSHSnapshot sky{};
+        sky.degree = 1;
+        sky.revision = 9;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        constexpr float inv_c1 = 1.0f / 0.4886025119029199f;
+        sky.coeffs[0] = (0.35f - 0.5f) * inv_c0;
+        sky.coeffs[1] = (0.45f - 0.5f) * inv_c0;
+        sky.coeffs[2] = (0.55f - 0.5f) * inv_c0;
+        sky.coeffs[3] = 0.30f * inv_c1;
+        sky.coeffs[4] = 0.35f * inv_c1;
+        sky.coeffs[5] = 0.40f * inv_c1;
+
+        const auto rgb_host = makeRgbChw();
+        const auto alpha_host = makeAlpha();
+        const auto rgb_gpu = Tensor::from_vector(rgb_host, {3, HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+        const auto alpha_gpu = Tensor::from_vector(alpha_host, {HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+
+        for (const bool ortho : {false, true}) {
+            auto params = makeParams(false);
+            params.orthographic = ortho;
+            params.center_y = static_cast<float>(HEIGHT) * 0.25f; // Off-center top-origin cy
+
+            Tensor full_u8;
+            ASSERT_TRUE(lfs::rendering::compositeSkyboxBand(sky, params, rgb_gpu, alpha_gpu, full_u8));
+            const auto full_cpu = full_u8.cpu();
+            const auto* gpu_px = full_cpu.ptr<uint8_t>();
+
+            // Banded composite must match full-image composite bit-identically.
+            std::vector<uint8_t> banded_out(static_cast<size_t>(HEIGHT) * WIDTH * 3u);
+            for (int y0 = 0; y0 < HEIGHT; y0 += 13) {
+                const int bh = std::min(13, HEIGHT - y0);
+                params.y_offset = y0;
+                Tensor band_u8;
+                ASSERT_TRUE(lfs::rendering::compositeSkyboxBand(
+                    sky, params, rgb_gpu.slice(1, y0, y0 + bh).contiguous(),
+                    alpha_gpu.slice(0, y0, y0 + bh).contiguous(), band_u8));
+                const auto band_cpu = band_u8.cpu();
+                std::memcpy(banded_out.data() + static_cast<size_t>(y0) * WIDTH * 3u,
+                            band_cpu.ptr<uint8_t>(), static_cast<size_t>(bh) * WIDTH * 3u);
+            }
+            EXPECT_EQ(std::memcmp(gpu_px, banded_out.data(), banded_out.size()), 0);
+
+            // Compare against CPU math reference.
+            const float exposure_factor = std::exp2(params.exposure);
+            const float rot_rad = glm::radians(params.rotation_degrees);
+            const size_t plane = static_cast<size_t>(HEIGHT) * WIDTH;
+            int max_diff = 0;
+            for (int y = 0; y < HEIGHT; ++y) {
+                for (int x = 0; x < WIDTH; ++x) {
+                    auto dir = envmath::environmentWorldDirection(
+                        static_cast<float>(x), static_cast<float>(y),
+                        static_cast<float>(WIDTH), static_cast<float>(HEIGHT),
+                        false, params.focal_x, params.focal_y, params.center_x, params.center_y,
+                        &params.camera_rotation[0][0], ortho);
+                    dir = envmath::rotateAroundY(dir, rot_rad);
+                    const glm::vec3 data_dir = glm::normalize(
+                        params.skybox_world_to_data * glm::vec3(dir.x, dir.y, dir.z));
+                    const auto sky_rgb = lfs::core::eval_skybox_sh_rgb(sky, data_dir.x, data_dir.y, data_dir.z);
+                    const envmath::Vec3 bg{
+                        std::max(sky_rgb[0] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[1] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[2] * exposure_factor, 0.0f)};
+                    const size_t idx = static_cast<size_t>(y) * WIDTH + x;
+                    const envmath::Vec3 fg{rgb_host[idx], rgb_host[plane + idx], rgb_host[2u * plane + idx]};
+                    const envmath::Vec3 blended = envmath::mix(bg, fg, alpha_host[idx]);
+                    const uint8_t ref[3] = {quantizeU8(blended.x), quantizeU8(blended.y), quantizeU8(blended.z)};
+                    for (int c = 0; c < 3; ++c)
+                        max_diff = std::max(max_diff, std::abs(static_cast<int>(gpu_px[idx * 3u + c]) -
+                                                               static_cast<int>(ref[c])));
+                }
+            }
+            EXPECT_LE(max_diff, 1) << "ortho=" << ortho;
+        }
+    }
+
+    TEST(ExportEnvCompositeSkyboxTest, SkyboxOverRgbaFloatMatchesCpuReferenceForHwcChwAndFlipY) {
+        lfs::core::SkyboxSHSnapshot sky{};
+        sky.degree = 1;
+        sky.revision = 11;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        constexpr float inv_c1 = 1.0f / 0.4886025119029199f;
+        sky.coeffs[0] = (0.40f - 0.5f) * inv_c0;
+        sky.coeffs[1] = (0.50f - 0.5f) * inv_c0;
+        sky.coeffs[2] = (0.65f - 0.5f) * inv_c0;
+        sky.coeffs[3] = 0.25f * inv_c1;
+        sky.coeffs[4] = 0.30f * inv_c1;
+        sky.coeffs[5] = 0.35f * inv_c1;
+
+        const auto rgb_host = makeRgbChw();
+        const auto alpha_host = makeAlpha();
+        const size_t plane = static_cast<size_t>(HEIGHT) * WIDTH;
+
+        std::vector<float> rgba_hwc(plane * 4u);
+        std::vector<float> rgba_chw(plane * 4u);
+        for (size_t i = 0; i < plane; ++i) {
+            const float r = rgb_host[i];
+            const float g = rgb_host[plane + i];
+            const float b = rgb_host[2u * plane + i];
+            const float a = alpha_host[i];
+            rgba_hwc[i * 4u + 0u] = r;
+            rgba_hwc[i * 4u + 1u] = g;
+            rgba_hwc[i * 4u + 2u] = b;
+            rgba_hwc[i * 4u + 3u] = a;
+            rgba_chw[0u * plane + i] = r;
+            rgba_chw[1u * plane + i] = g;
+            rgba_chw[2u * plane + i] = b;
+            rgba_chw[3u * plane + i] = a;
+        }
+
+        const Tensor hwc_gpu = Tensor::from_vector(rgba_hwc, {HEIGHT, WIDTH, 4}, lfs::core::Device::CUDA);
+        const Tensor chw_gpu = Tensor::from_vector(rgba_chw, {4, HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+
+        auto params = makeParams(false);
+        params.focal_x *= 1.1f;
+        params.center_x = static_cast<float>(WIDTH) * 0.42f;
+        params.center_y = static_cast<float>(HEIGHT) * 0.31f;
+
+        for (const bool flip_y : {false, true}) {
+            auto out_hwc_res = lfs::rendering::compositeSkyboxOverRgbaFloat(sky, params, hwc_gpu, flip_y);
+            ASSERT_TRUE(out_hwc_res.has_value()) << out_hwc_res.error();
+            auto out_chw_res = lfs::rendering::compositeSkyboxOverRgbaFloat(sky, params, chw_gpu, flip_y);
+            ASSERT_TRUE(out_chw_res.has_value()) << out_chw_res.error();
+
+            const auto hwc_cpu = out_hwc_res->cpu();
+            const auto chw_cpu = out_chw_res->cpu();
+            ASSERT_EQ(hwc_cpu.shape(), lfs::core::TensorShape({HEIGHT, WIDTH, 3}));
+            ASSERT_EQ(chw_cpu.shape(), lfs::core::TensorShape({3, HEIGHT, WIDTH}));
+            const float* hp = hwc_cpu.ptr<float>();
+            const float* cp = chw_cpu.ptr<float>();
+
+            const float exposure_factor = std::exp2(params.exposure);
+            const float rot_rad = glm::radians(params.rotation_degrees);
+            for (int y = 0; y < HEIGHT; ++y) {
+                const float sample_y = flip_y ? static_cast<float>(HEIGHT - 1 - y) : static_cast<float>(y);
+                for (int x = 0; x < WIDTH; ++x) {
+                    auto dir = envmath::environmentWorldDirection(
+                        static_cast<float>(x), sample_y,
+                        static_cast<float>(WIDTH), static_cast<float>(HEIGHT),
+                        false, params.focal_x, params.focal_y, params.center_x, params.center_y,
+                        &params.camera_rotation[0][0], false);
+                    dir = envmath::rotateAroundY(dir, rot_rad);
+                    const glm::vec3 data_dir = glm::normalize(
+                        params.skybox_world_to_data * glm::vec3(dir.x, dir.y, dir.z));
+                    const auto sky_rgb = lfs::core::eval_skybox_sh_rgb(sky, data_dir.x, data_dir.y, data_dir.z);
+                    const envmath::Vec3 bg{
+                        std::max(sky_rgb[0] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[1] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[2] * exposure_factor, 0.0f)};
+                    const size_t idx = static_cast<size_t>(y) * WIDTH + x;
+                    const envmath::Vec3 fg{rgb_host[idx], rgb_host[plane + idx], rgb_host[2u * plane + idx]};
+                    const envmath::Vec3 ref = envmath::mix(bg, fg, alpha_host[idx]);
+                    EXPECT_NEAR(hp[idx * 3u + 0u], ref.x, 1e-5f);
+                    EXPECT_NEAR(hp[idx * 3u + 1u], ref.y, 1e-5f);
+                    EXPECT_NEAR(hp[idx * 3u + 2u], ref.z, 1e-5f);
+                    EXPECT_NEAR(cp[0u * plane + idx], ref.x, 1e-5f);
+                    EXPECT_NEAR(cp[1u * plane + idx], ref.y, 1e-5f);
+                    EXPECT_NEAR(cp[2u * plane + idx], ref.z, 1e-5f);
+                }
+            }
+        }
     }
 
 } // namespace

@@ -2,7 +2,9 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "environment_math.hpp"
 #include "point_cloud_raster.cuh"
+#include "point_cloud_style.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -13,6 +15,7 @@ namespace lfs::rendering::pcraster {
     namespace {
 
         constexpr std::uint64_t kEmptyPacked = ~0ULL;
+        constexpr int kMaxPointRadiusPx = 32;
 
         __device__ inline float matMulRow(const float* M, int row, float x, float y, float z, float w) {
             return M[row + 0] * x + M[row + 4] * y + M[row + 8] * z + M[row + 12] * w;
@@ -39,8 +42,9 @@ namespace lfs::rendering::pcraster {
         }
 
         __global__ void rasterizePointsKernel(LaunchParams params, std::uint64_t* packed_buffer) {
-            const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-            if (idx >= static_cast<int>(params.n_points)) {
+            const std::size_t idx =
+                static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= params.n_points) {
                 return;
             }
             if (params.deleted_mask && params.deleted_mask[idx]) {
@@ -119,6 +123,33 @@ namespace lfs::rendering::pcraster {
                     }
                     desaturate = true;
                 }
+            } else if (params.has_crop_polygon) {
+                const auto& polygon = params.crop_polygon;
+                const float* T = polygon.to_local;
+                const float lx = matMulRow(T, 0, x, y, z, 1.0f);
+                const float ly = matMulRow(T, 1, x, y, z, 1.0f);
+                const float lz = matMulRow(T, 2, x, y, z, 1.0f);
+                // |z| <= half depth and the even-odd rule over the outline, as in soft_crop_by_polygon.
+                bool inside = fabsf(lz) <= polygon.half_depth && polygon.count >= 3;
+                if (inside) {
+                    bool crossing = false;
+                    for (int i = 0, j = polygon.count - 1; i < polygon.count; j = i++) {
+                        const float ax = polygon.vertices[2 * i];
+                        const float ay = polygon.vertices[2 * i + 1];
+                        const float bx = polygon.vertices[2 * j];
+                        const float by = polygon.vertices[2 * j + 1];
+                        if ((ay > ly) != (by > ly) && lx < (bx - ax) * (ly - ay) / (by - ay) + ax)
+                            crossing = !crossing;
+                    }
+                    inside = crossing;
+                }
+                const bool visible = polygon.inverse ? !inside : inside;
+                if (!visible) {
+                    if (!polygon.desaturate) {
+                        return;
+                    }
+                    desaturate = true;
+                }
             }
 
             const float* V = params.view;
@@ -138,11 +169,9 @@ namespace lfs::rendering::pcraster {
                 const float dx = view_x / len;
                 const float dy = view_y / len;
                 const float dz = view_z / len;
-                const float pi = 3.14159265358979323846f;
-                const float u = 0.5f + atan2f(dx, -dz) / (2.0f * pi);
-                const float v = 0.5f + asinf(fminf(fmaxf(dy, -1.0f), 1.0f)) / pi;
-                pixel_x = u * static_cast<float>(params.width - 1);
-                pixel_y = v * static_cast<float>(params.height - 1);
+                const auto uv = envmath::equirectUvForDirection({dx, dy, dz});
+                pixel_x = uv.u * static_cast<float>(params.camera_width - 1) - static_cast<float>(params.origin_x);
+                pixel_y = uv.v * static_cast<float>(params.camera_height - 1) - static_cast<float>(params.origin_y);
                 if (!isfinite(pixel_x) || !isfinite(pixel_y) ||
                     pixel_x < 0.0f || pixel_x >= static_cast<float>(params.width) ||
                     pixel_y < 0.0f || pixel_y >= static_cast<float>(params.height)) {
@@ -167,8 +196,10 @@ namespace lfs::rendering::pcraster {
                     ndc_z < 0.0f || ndc_z > 1.0f) {
                     return;
                 }
-                pixel_x = (ndc_x * 0.5f + 0.5f) * static_cast<float>(params.width - 1);
-                pixel_y = (ndc_y * 0.5f + 0.5f) * static_cast<float>(params.height - 1);
+                pixel_x = (ndc_x * 0.5f + 0.5f) * static_cast<float>(params.camera_width - 1) -
+                          static_cast<float>(params.origin_x);
+                pixel_y = (0.5f - ndc_y * 0.5f) * static_cast<float>(params.camera_height - 1) -
+                          static_cast<float>(params.origin_y);
                 depth = params.orthographic ? -view_z : fmaxf(-view_z, 0.0f);
                 if (depth <= 0.0f && !params.orthographic) {
                     return;
@@ -176,48 +207,91 @@ namespace lfs::rendering::pcraster {
             }
 
             const float voxel = fmaxf(params.voxel_size * params.scaling_modifier, 1e-5f);
-            int radius = 1;
+            float radius_f = 0.0f;
             if (params.orthographic) {
                 const float pixels_per_world =
-                    static_cast<float>(params.height) / fmaxf(params.ortho_scale, 1e-5f);
-                radius = max(1, static_cast<int>(ceilf(voxel * pixels_per_world * 0.5f)));
+                    static_cast<float>(params.camera_height) / fmaxf(params.ortho_scale, 1e-5f);
+                radius_f = voxel * pixels_per_world * 0.5f;
             } else {
-                radius = max(1, static_cast<int>(ceilf(voxel * params.focal_y / fmaxf(depth, 1e-4f))));
+                radius_f = voxel * params.focal_y / fmaxf(depth, 1e-4f);
             }
+            int radius = radius_f <= 0.5f
+                             ? 0
+                             : min(kMaxPointRadiusPx, static_cast<int>(ceilf(radius_f)));
 
-            float r = params.colors[idx * 3 + 0];
-            float g = params.colors[idx * 3 + 1];
-            float b = params.colors[idx * 3 + 2];
-            r = fminf(fmaxf(r, 0.0f), 1.0f);
-            g = fminf(fmaxf(g, 0.0f), 1.0f);
-            b = fminf(fmaxf(b, 0.0f), 1.0f);
+            float r = 0.0f;
+            float g = 0.0f;
+            float b = 0.0f;
+            if (params.colors_u8) {
+                r = static_cast<float>(params.colors_u8[idx * 3 + 0]) * (1.0f / 255.0f);
+                g = static_cast<float>(params.colors_u8[idx * 3 + 1]) * (1.0f / 255.0f);
+                b = static_cast<float>(params.colors_u8[idx * 3 + 2]) * (1.0f / 255.0f);
+            } else {
+                r = fminf(fmaxf(params.colors[idx * 3 + 0], 0.0f), 1.0f);
+                g = fminf(fmaxf(params.colors[idx * 3 + 1], 0.0f), 1.0f);
+                b = fminf(fmaxf(params.colors[idx * 3 + 2], 0.0f), 1.0f);
+            }
             if (desaturate) {
                 const float gray = 0.299f * r + 0.587f * g + 0.114f * b;
-                r = r + (gray - r) * 0.75f;
-                g = g + (gray - g) * 0.75f;
-                b = b + (gray - b) * 0.75f;
+                r = r + (gray - r) * DESATURATE_BLEND;
+                g = g + (gray - g) * DESATURATE_BLEND;
+                b = b + (gray - b) * DESATURATE_BLEND;
+            }
+
+            // Match the selection-group and additive/subtractive preview colors
+            // used by the Vulkan point renderer. Unmarked points keep their RGB.
+            const unsigned group = params.selection_mask ? params.selection_mask[idx] : 0;
+            const bool committed = group != 0;
+            const bool in_preview = params.preview_mask && params.preview_mask[idx] != 0;
+            const bool preview = in_preview && (params.preview_additive ? !committed : committed);
+            if (params.selection_colors && (committed || preview)) {
+                const float* tint = params.selection_colors + 4 * (preview ? SELECTION_PREVIEW_COLOR_INDEX : group);
+                const float blend = preview ? SELECTION_PREVIEW_BLEND : SELECTION_COMMITTED_BLEND;
+                r += (tint[0] - r) * blend;
+                g += (tint[1] - g) * blend;
+                b += (tint[2] - b) * blend;
+                const float scale = preview ? SELECTION_PREVIEW_SCALE : SELECTION_COMMITTED_SCALE;
+                const float base_r = static_cast<float>(max(radius, 1));
+                radius = min(kMaxPointRadiusPx,
+                             static_cast<int>(ceilf(fmaxf(base_r + 1.0f, base_r * scale))));
             }
 
             const std::uint64_t packed = packDepthColor(depth, r, g, b);
             const int center_x = static_cast<int>(rintf(pixel_x));
             const int center_y = static_cast<int>(rintf(pixel_y));
-            const int r_sq = radius * radius;
 
-            for (int dy = -radius; dy <= radius; ++dy) {
-                const int yy = center_y + dy;
-                if (yy < 0 || yy >= params.height) {
-                    continue;
+            if (radius == 0) {
+                if (center_x >= 0 && center_x < params.width &&
+                    center_y >= 0 && center_y < params.height) {
+                    const int off = center_y * params.width + center_x;
+                    if (packed < packed_buffer[off]) {
+                        atomicMin(reinterpret_cast<unsigned long long*>(&packed_buffer[off]),
+                                  static_cast<unsigned long long>(packed));
+                    }
                 }
-                for (int dx = -radius; dx <= radius; ++dx) {
-                    const int xx = center_x + dx;
-                    if (xx < 0 || xx >= params.width) {
+                return;
+            }
+
+            const int r_sq = radius * radius;
+            const int y0 = max(0, center_y - radius);
+            const int y1 = min(params.height - 1, center_y + radius);
+            const int x0 = max(0, center_x - radius);
+            const int x1 = min(params.width - 1, center_x + radius);
+
+            for (int yy = y0; yy <= y1; ++yy) {
+                const int dy = yy - center_y;
+                const int dy2 = dy * dy;
+                const int row_off = yy * params.width;
+                for (int xx = x0; xx <= x1; ++xx) {
+                    const int dx = xx - center_x;
+                    if (dx * dx + dy2 > r_sq) {
                         continue;
                     }
-                    if (dx * dx + dy * dy > r_sq) {
-                        continue;
+                    const int off = row_off + xx;
+                    if (packed < packed_buffer[off]) {
+                        atomicMin(reinterpret_cast<unsigned long long*>(&packed_buffer[off]),
+                                  static_cast<unsigned long long>(packed));
                     }
-                    atomicMin(reinterpret_cast<unsigned long long*>(&packed_buffer[yy * params.width + xx]),
-                              static_cast<unsigned long long>(packed));
                 }
             }
         }
@@ -262,20 +336,30 @@ namespace lfs::rendering::pcraster {
 
     } // namespace
 
-    cudaError_t launchPointCloudRaster(const LaunchParams& params) {
+    cudaError_t launchPointCloudRaster(const LaunchParams& request) {
+        LaunchParams params = request;
+        if (params.camera_width <= 0 || params.camera_height <= 0) {
+            params.camera_width = params.width;
+            params.camera_height = params.height;
+        }
         if (params.width <= 0 || params.height <= 0 || params.n_points == 0 ||
             (params.channels != 3 && params.channels != 4) ||
+            !params.positions || (!params.colors && !params.colors_u8) ||
             !params.image || !params.depth) {
             return cudaErrorInvalidValue;
         }
 
         const std::size_t pixels = static_cast<std::size_t>(params.width) *
                                    static_cast<std::size_t>(params.height);
-        std::uint64_t* packed = nullptr;
-        cudaError_t status = cudaMallocAsync(reinterpret_cast<void**>(&packed),
-                                             pixels * sizeof(std::uint64_t), params.stream);
-        if (status != cudaSuccess) {
-            return status;
+        std::uint64_t* packed = params.packed_scratch;
+        const bool owns_packed = (packed == nullptr);
+        cudaError_t status = cudaSuccess;
+        if (owns_packed) {
+            status = cudaMallocAsync(reinterpret_cast<void**>(&packed),
+                                     pixels * sizeof(std::uint64_t), params.stream);
+            if (status != cudaSuccess) {
+                return status;
+            }
         }
 
         const int clear_threads = 256;
@@ -283,7 +367,9 @@ namespace lfs::rendering::pcraster {
         clearPackedBuffer<<<clear_blocks, clear_threads, 0, params.stream>>>(
             packed, static_cast<int>(pixels));
         if ((status = cudaGetLastError()) != cudaSuccess) {
-            cudaFreeAsync(packed, params.stream);
+            if (owns_packed) {
+                cudaFreeAsync(packed, params.stream);
+            }
             return status;
         }
 
@@ -292,7 +378,9 @@ namespace lfs::rendering::pcraster {
             static_cast<int>((params.n_points + raster_threads - 1) / raster_threads);
         rasterizePointsKernel<<<raster_blocks, raster_threads, 0, params.stream>>>(params, packed);
         if ((status = cudaGetLastError()) != cudaSuccess) {
-            cudaFreeAsync(packed, params.stream);
+            if (owns_packed) {
+                cudaFreeAsync(packed, params.stream);
+            }
             return status;
         }
 
@@ -306,7 +394,9 @@ namespace lfs::rendering::pcraster {
             params.transparent_background, params.far_plane,
             params.image, params.depth);
         status = cudaGetLastError();
-        cudaFreeAsync(packed, params.stream);
+        if (owns_packed) {
+            cudaFreeAsync(packed, params.stream);
+        }
         return status;
     }
 

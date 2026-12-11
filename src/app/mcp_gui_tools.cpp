@@ -5,21 +5,31 @@
 
 #include "app/mcp_gui_tools.hpp"
 #include "app/mcp_app_utils.hpp"
+#include "app/mcp_editor_tools.hpp"
 #include "app/mcp_event_handlers.hpp"
 #include "app/mcp_operator_tools.hpp"
 #include "app/mcp_runtime_tools.hpp"
 #include "app/mcp_sequencer_tools.hpp"
+#include "app/mcp_shader_tools.hpp"
 #include "app/mcp_ui_registry_tools.hpp"
 #include "app/view_info_json.hpp"
 
 #include "core/cuda/sh_layout.cuh"
+#include "core/error.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/json_utils.hpp"
 #include "core/logger.hpp"
+#include "core/optimization_properties.hpp"
+#include "core/parameters.hpp"
 #include "core/path_utils.hpp"
+#include "core/property_display_name.hpp"
+#include "core/property_registry.hpp"
+#include "core/provenance.hpp"
 #include "core/scene.hpp"
+#include "core/scene_export_path.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "io/exporter.hpp"
@@ -33,15 +43,24 @@
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/render_constants.hpp"
 #include "sequencer/keyframe.hpp"
+#include "training/components/temporal_capture.hpp"
+#include "training/noise_infill.hpp"
 #include "training/training_manager.hpp"
+#include "visualizer/apriltag_calibration.hpp"
+#include "visualizer/core/editor_context.hpp"
+#include "visualizer/core/services.hpp"
+#include "visualizer/gui/editor/python_editor.hpp"
 #include "visualizer/gui/html_viewer_export.hpp"
 #include "visualizer/gui/panels/python_console_panel.hpp"
+#include "visualizer/gui/string_keys.hpp"
 #include "visualizer/gui_capabilities.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/operation/undo_entry.hpp"
 #include "visualizer/operation/undo_history.hpp"
 #include "visualizer/operator/operator_properties.hpp"
+#include "visualizer/operator/operator_registry.hpp"
 #include "visualizer/rendering/rendering_manager.hpp"
+#include "visualizer/rendering/scene_upscaler_registry.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer/visualizer.hpp"
@@ -54,12 +73,15 @@
 #include <chrono>
 #include <cmath>
 #include <deque>
+#include <format>
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -67,6 +89,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtx/euler_angles.hpp>
@@ -92,6 +115,23 @@ namespace lfs::app {
         constexpr size_t MAX_MCP_EVENT_QUEUE_BYTES = 4 * 1024 * 1024;
         constexpr size_t MAX_MCP_EVENT_TOTAL_QUEUE_BYTES = 16 * 1024 * 1024;
         constexpr auto MCP_EVENT_SUBSCRIPTION_TTL = std::chrono::minutes(15);
+
+        json number_array_schema(const size_t count, const std::string& description) {
+            return json{{"type", "array"}, {"minItems", count}, {"maxItems", count}, {"items", json{{"type", "number"}}}, {"description", description}};
+        }
+
+        json point_list_schema(const std::string& description) {
+            return json{{"type", "array"}, {"minItems", 3}, {"description", description}, {"items", json{{"type", "array"}, {"minItems", 2}, {"maxItems", 2}, {"items", json{{"type", "number"}}}}}};
+        }
+
+        json bounded_rotation_schema(const std::string& description) {
+            constexpr double full_turn = 2.0 * std::numbers::pi;
+            return json{{"type", "array"}, {"minItems", 3}, {"maxItems", 3}, {"items", json{{"type", "number"}, {"minimum", -full_turn}, {"maximum", full_turn}}}, {"description", description}};
+        }
+
+        json positive_scale_schema(const std::string& description) {
+            return json{{"type", "array"}, {"minItems", 3}, {"maxItems", 3}, {"items", json{{"type", "number"}, {"exclusiveMinimum", 0}}}, {"description", description}};
+        }
 
         constexpr size_t MAX_MCP_GAUSSIAN_ROWS = 1024;
         constexpr size_t MAX_MCP_GAUSSIAN_FIELDS = 6;
@@ -122,17 +162,187 @@ namespace lfs::app {
             return total;
         }
 
-        std::expected<std::string, std::string> render_scene_to_base64(
-            core::Scene& scene,
-            int camera_index = 0,
-            int width = 0,
-            int height = 0) {
-            (void)scene;
-            (void)camera_index;
-            (void)width;
-            (void)height;
-            return std::unexpected(
-                "Camera-index CUDA scene rendering has been removed; use live Vulkan viewport capture");
+        json project_info_json(
+            const vis::ProjectInfo& info) {
+            json payloads = json::array();
+            for (const auto& payload : info.payloads) {
+                payloads.push_back({
+                    {"chapter", payload.chapter},
+                    {"node_uuid", payload.node_uuid},
+                    {"hydration_state",
+                     payload.hydration_state},
+                });
+            }
+            json recent = json::array();
+            for (const auto& entry :
+                 info.recent_projects) {
+                recent.push_back({
+                    {"project_uuid",
+                     entry.project_uuid},
+                    {"last_known_path",
+                     core::path_to_utf8(
+                         entry.last_known_path)},
+                });
+            }
+            return json{
+                {"success", true},
+                {"path",
+                 info.path
+                     ? json(core::path_to_utf8(
+                           *info.path))
+                     : json(nullptr)},
+                {"project_uuid", info.project_uuid},
+                {"license_identifier", info.license_identifier},
+                {"generation", info.generation},
+                {"dirty", info.dirty},
+                {"session_dirty",
+                 info.session_dirty},
+                {"dirty_chapters",
+                 info.dirty_chapters},
+                {"hydration_state",
+                 info.hydration_state},
+                {"payloads", std::move(payloads)},
+                {"contains_embedded_secrets",
+                 info.contains_embedded_secrets},
+                {"reopen_last_project",
+                 info.reopen_last_project},
+                {"auto_save_on_close",
+                 info.auto_save_on_close},
+                {"dataset_external_available",
+                 info.dataset_external_available},
+                {"dataset_embedding_supported", info.dataset_embedding_supported},
+                {"embedded_dataset_complete",
+                 info.embedded_dataset_complete},
+                {"embedded_dataset_entries",
+                 info.embedded_dataset_entries},
+                {"autosave_interval_seconds",
+                 info.autosave_interval_seconds},
+                {"autosave_dirty_epoch_threshold",
+                 info
+                     .autosave_dirty_epoch_threshold},
+                {"project_write_running",
+                 info.project_write_running},
+                {"project_write_stage",
+                 info.project_write_stage},
+                {"project_write_progress",
+                 info.project_write_progress},
+                {"project_write_error",
+                 info.project_write_error.empty()
+                     ? json(nullptr)
+                     : json(
+                           info
+                               .project_write_error)},
+                {"project_write_error_code",
+                 info.project_write_error_code
+                     ? json(lfs::to_string(
+                           *info.project_write_error_code))
+                     : json(nullptr)},
+                {"autosave_sequence",
+                 info.autosave_sequence},
+                {"recovery_session",
+                 info.recovery_session},
+                {"compaction_suggested",
+                 info.compaction_suggested},
+                {"physical_bytes",
+                 info.physical_bytes},
+                {"estimated_live_bytes",
+                 info.estimated_live_bytes},
+                {"dead_bytes",
+                 info.dead_bytes},
+                {"dead_ratio",
+                 info.dead_ratio},
+                {"hydration_error",
+                 info.hydration_error.empty()
+                     ? json(nullptr)
+                     : json(info.hydration_error)},
+                {"recent_projects",
+                 std::move(recent)},
+            };
+        }
+
+        json project_error_json(
+            const lfs::Error& error) {
+            return json{
+                {"error",
+                 {
+                     {"code",
+                      lfs::to_string(error.code())},
+                     {"user_message",
+                      std::string(
+                          error.user_message())},
+                     {"detail",
+                      std::string(error.detail())},
+                 }},
+            };
+        }
+
+        json project_error_json(
+            const lfs::ErrorCode code,
+            std::string user_message,
+            std::string detail) {
+            return project_error_json(
+                lfs::make_error(
+                    lfs::ErrorInit{
+                        .code = code,
+                        .domain =
+                            lfs::ErrorDomain::MCP,
+                        .severity =
+                            lfs::Severity::Error,
+                        .retryability =
+                            lfs::Retryability::
+                                NotRetryable,
+                        .operation_id = {},
+                        .user_message =
+                            std::move(user_message),
+                        .detail =
+                            std::move(detail),
+                        .detection =
+                            LFS_SOURCE_SITE_CURRENT(),
+                        .fields = {},
+                        .native = std::nullopt,
+                    }));
+        }
+
+        // The viewer is pinhole: lens cameras render with their pose and vertical field of view.
+        std::expected<std::string, std::string> render_dataset_camera_to_base64(
+            vis::Visualizer* viewer,
+            const int camera_uid,
+            const int width,
+            const int height) {
+            auto* const scene_manager = viewer->getSceneManager();
+            auto* const rendering_manager = viewer->getRenderingManager();
+            if (!scene_manager || !rendering_manager)
+                return std::unexpected("Viewport rendering is not initialized");
+
+            const auto& scene = scene_manager->getScene();
+            const auto camera = scene.getCameraByUid(camera_uid);
+            if (!camera)
+                return std::unexpected("Camera UID not found: " + std::to_string(camera_uid));
+
+            const auto R = camera->R().cpu().contiguous();
+            const auto T = camera->T().cpu().contiguous();
+            glm::mat4 scene_transform(1.0f);
+            if (const auto transform = scene.getCameraSceneTransformByUid(camera_uid))
+                scene_transform = lfs::rendering::dataWorldTransformToVisualizerWorld(*transform);
+            const auto pose = lfs::rendering::visualizerCameraPoseFromDataWorldToCamera(
+                lfs::rendering::mat3FromRowMajor3x3(R.ptr<float>()),
+                glm::vec3(T.ptr<float>()[0], T.ptr<float>()[1], T.ptr<float>()[2]),
+                scene_transform);
+
+            const int camera_width = camera->image_width();
+            const int camera_height = camera->image_height();
+            const float focal_y = std::get<1>(camera->get_intrinsics());
+            if (camera_width <= 0 || camera_height <= 0 || !(focal_y > 0.0f))
+                return std::unexpected("Camera UID " + std::to_string(camera_uid) + " has no image size");
+            const float fov_y_degrees =
+                glm::degrees(2.0f * std::atan(static_cast<float>(camera_height) / (2.0f * focal_y)));
+
+            const auto image = rendering_manager->renderPreviewImage(
+                scene_manager, pose.rotation, pose.translation,
+                lfs::rendering::vFovToFocalLength(fov_y_degrees), camera_width, camera_height);
+            if (!image || !image->is_valid())
+                return std::unexpected("Rendering camera UID " + std::to_string(camera_uid) + " failed");
+            return mcp::encode_render_tensor_to_base64(*image, width, height);
         }
 
         template <typename F>
@@ -156,14 +366,116 @@ namespace lfs::app {
         }
 
         template <typename F>
-        auto capture_after_gui_render(vis::Visualizer* viewer, F&& fn) {
+        auto capture_after_gui_render(vis::Visualizer* viewer, F&& fn,
+                                      const bool scene_before_overlays = false) {
             using R = std::invoke_result_t<F>;
 
             auto* const viewer_impl = dynamic_cast<vis::VisualizerImpl*>(viewer);
             if (!viewer_impl)
                 return make_post_failure<R>("Composited capture requires a GUI visualizer");
 
+            if (scene_before_overlays) {
+                if (viewer_impl->isOnViewerThread()) {
+                    // A synchronous caller cannot wait for a later frame on the
+                    // render thread. Still defer its capture so this frame's
+                    // already-passed gate cannot be armed or consumed inline.
+                    auto task = std::make_shared<std::decay_t<F>>(std::forward<F>(fn));
+                    const bool posted = viewer_impl->postSceneCaptureWork({
+                        .run = [task] {
+                            try {
+                                (void)std::invoke(*task);
+                            } catch (...) {
+                                LOG_WARN("Deferred viewport capture failed after the MCP caller returned");
+                            } },
+                        .cancel = [] {},
+                    });
+                    return make_post_failure<R>(posted ? "No rendered viewport image is available yet"
+                                                       : "Viewer is shutting down");
+                }
+                return detail::post_and_wait_impl(
+                    [viewer_impl](vis::Visualizer::WorkItem work) {
+                        return viewer_impl->postSceneCaptureWork(std::move(work));
+                    },
+                    std::forward<F>(fn));
+            }
             return post_render_and_wait(viewer_impl, std::forward<F>(fn));
+        }
+
+        // Draws `render` through `post` with the shaders the viewport binds: an
+        // export freezes them, a live render draws what the viewport would; see
+        // RenderingManager::drawWithShaders. `frame` is what `render` draws.
+        template <typename Post, typename Render>
+        auto draw_with_viewport_shaders(vis::Visualizer* viewer, Post post, Render render,
+                                        const std::function<vis::RenderingManager::ExportFrame()>& frame,
+                                        const bool exporting = false) {
+            auto* const rendering_manager = viewer->getRenderingManager();
+            if (!rendering_manager)
+                return post(render);
+            return rendering_manager->drawWithShaders(exporting, post, render, frame);
+        }
+
+        // The preview render_dataset_camera_to_base64 draws: the camera's image size.
+        vis::RenderingManager::ExportFrame dataset_camera_frame(vis::Visualizer* viewer, const int camera_uid) {
+            auto* const scene_manager = viewer->getSceneManager();
+            const auto camera = scene_manager ? scene_manager->getScene().getCameraByUid(camera_uid) : nullptr;
+            if (!camera)
+                return {};
+            return {.width = camera->image_width(), .height = camera->image_height()};
+        }
+
+        std::expected<std::string, std::string> render_dataset_camera_with_shaders(vis::Visualizer* viewer,
+                                                                                   const int camera_uid) {
+            return draw_with_viewport_shaders(
+                viewer, [viewer](auto draw) { return post_and_wait(viewer, std::move(draw)); },
+                [viewer, camera_uid] { return render_dataset_camera_to_base64(viewer, camera_uid, 0, 0); },
+                [viewer, camera_uid] { return dataset_camera_frame(viewer, camera_uid); });
+        }
+
+        std::expected<std::string, std::string> capture_viewport_from_window(
+            vis::VisualizerImpl* viewer_impl,
+            const vis::RenderingManager& rendering_manager,
+            const int width,
+            const int height,
+            const bool scene_before_overlays = false) {
+            const auto rect = rendering_manager.framebufferViewportRect();
+            if (!rect.valid())
+                return std::unexpected("No rendered viewport image is available yet");
+
+            auto* const window_manager = viewer_impl->getWindowManager();
+            auto* const vulkan_context = window_manager ? window_manager->getVulkanContext() : nullptr;
+            if (!vulkan_context)
+                return std::unexpected("Viewport capture requires a Vulkan window");
+
+            auto capture = vulkan_context->captureAndEndActiveFrameRgba(scene_before_overlays);
+            if (!capture)
+                return std::unexpected(capture.error());
+
+            const int left = std::clamp(rect.top_left.x, 0, capture->width);
+            const int top = std::clamp(rect.top_left.y, 0, capture->height);
+            const int right = std::clamp(left + rect.size.x, left, capture->width);
+            const int bottom = std::clamp(top + rect.size.y, top, capture->height);
+            const int crop_width = right - left;
+            const int crop_height = bottom - top;
+            if (crop_width <= 0 || crop_height <= 0)
+                return std::unexpected("Viewport region lies outside the captured window");
+
+            constexpr int kChannels = 4;
+            std::vector<std::uint8_t> cropped(
+                static_cast<std::size_t>(crop_width) * crop_height * kChannels);
+            for (int row = 0; row < crop_height; ++row) {
+                const auto src = (static_cast<std::size_t>(top + row) * capture->width + left) * kChannels;
+                const auto dst = static_cast<std::size_t>(row) * crop_width * kChannels;
+                std::copy_n(capture->rgba.begin() + static_cast<std::ptrdiff_t>(src),
+                            static_cast<std::size_t>(crop_width) * kChannels,
+                            cropped.begin() + static_cast<std::ptrdiff_t>(dst));
+            }
+
+            return mcp::encode_pixels_to_base64(cropped.data(),
+                                                crop_width,
+                                                crop_height,
+                                                kChannels,
+                                                width,
+                                                height);
         }
 
         std::expected<std::string, std::string> capture_live_viewport_to_base64(
@@ -178,11 +490,17 @@ namespace lfs::app {
             if (!rendering_manager)
                 return std::unexpected("Viewport capture is not initialized");
 
-            auto image = rendering_manager->captureViewportImage();
-            if (!image || !image->is_valid())
-                return std::unexpected("No rendered viewport image is available yet");
+            // Meshes are composited after the offscreen splat image. Read the
+            // scene before viewport overlays whenever that pass contributes.
+            const bool has_mesh = rendering_manager->hasVulkanMeshItems();
+            if (!has_mesh) {
+                if (auto image = rendering_manager->captureViewportImage(); image && image->is_valid())
+                    return mcp::encode_render_tensor_to_base64(*image, width, height);
+            }
 
-            return mcp::encode_render_tensor_to_base64(*image, width, height);
+            // GPU-only scenes also have no offscreen image to read back.
+            return capture_viewport_from_window(viewer_impl, *rendering_manager, width, height,
+                                                has_mesh);
         }
 
         std::expected<std::string, std::string> capture_full_window_to_base64(
@@ -212,17 +530,16 @@ namespace lfs::app {
 
         json selection_state_json(core::Scene& scene, const int max_indices = 100000) {
             auto mask = scene.getSelectionMask();
-            if (!mask)
-                return json{{"selected_count", 0}, {"indices", json::array()}, {"truncated", false}};
+            const int64_t count = static_cast<int64_t>(scene.selectedCount());
+            if (!mask || max_indices == 0)
+                return json{{"selected_count", count}, {"indices", json::array()}, {"truncated", count > 0}};
 
             auto mask_vec = mask->to_vector_uint8();
 
-            int64_t count = 0;
             std::vector<int64_t> indices;
             for (size_t i = 0; i < mask_vec.size(); ++i) {
                 if (mask_vec[i] == 0)
                     continue;
-                ++count;
                 if (static_cast<int>(indices.size()) < max_indices)
                     indices.push_back(static_cast<int64_t>(i));
             }
@@ -260,6 +577,8 @@ namespace lfs::app {
                 return "crop_box";
             case core::NodeType::ELLIPSOID:
                 return "ellipsoid";
+            case core::NodeType::CROP_POLYGON:
+                return "crop_polygon";
             case core::NodeType::DATASET:
                 return "dataset";
             case core::NodeType::CAMERA_GROUP:
@@ -272,6 +591,8 @@ namespace lfs::app {
                 return "image";
             case core::NodeType::MESH:
                 return "mesh";
+            case core::NodeType::COLLISION:
+                return "collision";
             case core::NodeType::KEYFRAME_GROUP:
                 return "keyframe_group";
             case core::NodeType::KEYFRAME:
@@ -284,29 +605,29 @@ namespace lfs::app {
             return vis::cap::decomposeTransform(matrix);
         }
 
-        glm::mat4 compose_transform(const TransformComponents& components) {
-            return vis::cap::composeTransform(components);
+        int64_t selected_gaussian_count(vis::SceneManager& scene_manager) {
+            scene_manager.completePendingSelectionCounts();
+            return static_cast<int64_t>(scene_manager.getScene().selectedCount());
         }
 
-        int64_t selected_gaussian_count(const core::Scene& scene) {
-            const auto mask = scene.getSelectionMask();
-            if (!mask || !mask->is_valid())
-                return 0;
-            return static_cast<int64_t>(mask->count_nonzero());
-        }
-
-        json node_summary_json(const core::Scene& scene, const core::SceneNode& node) {
+        json node_summary_json(const core::Scene& scene, const core::SceneNode& node,
+                               SceneNodeCounts* counts = nullptr) {
+            SceneNodeCounts local_counts(scene);
             json result{
                 {"name", node.name},
+                {"uuid", node.uuid.to_string()},
                 {"type", node_type_to_string(node.type)},
                 {"visible", static_cast<bool>(node.visible)},
                 {"locked", static_cast<bool>(node.locked)},
-                {"gaussian_count", node.gaussian_count.load(std::memory_order_acquire)},
+                {"gaussian_count", (counts ? *counts : local_counts).get(node)},
             };
 
             if (node.parent_id != core::NULL_NODE) {
                 if (const auto* const parent = scene.getNodeById(node.parent_id)) {
                     result["parent"] = parent->name;
+                    const auto role = node.cropRole();
+                    if (role && (vis::isPreTrainingPointCloud(scene, *parent) || vis::isTrainingRoi(scene, node)))
+                        result["crop_role"] = *role == core::CropRole::Secondary ? "crop" : "roi";
                 }
             }
 
@@ -318,14 +639,71 @@ namespace lfs::app {
             return result;
         }
 
+        enum class NodeReferenceErrorCode : uint8_t {
+            INVALID_UUID,
+            UUID_NOT_FOUND,
+            NAME_NOT_FOUND,
+            MISSING_REFERENCE,
+        };
+
+        struct NodeReferenceError {
+            NodeReferenceErrorCode code = NodeReferenceErrorCode::MISSING_REFERENCE;
+            std::string message;
+        };
+
+        std::expected<const core::SceneNode*, NodeReferenceError> resolve_node_reference(
+            const core::Scene& scene,
+            const json& args,
+            const std::string_view name_key = "name",
+            const std::string_view uuid_key = "uuid") {
+            const std::string uuid_key_string(uuid_key);
+            if (args.contains(uuid_key_string) && !args[uuid_key_string].is_null()) {
+                if (!args[uuid_key_string].is_string())
+                    return std::unexpected(NodeReferenceError{
+                        .code = NodeReferenceErrorCode::INVALID_UUID,
+                        .message = "Field '" + uuid_key_string + "' must be a UUID string",
+                    });
+                const std::string uuid_text = args[uuid_key_string].get<std::string>();
+                const auto uuid = core::Uuid::from_string(uuid_text);
+                if (!uuid)
+                    return std::unexpected(NodeReferenceError{
+                        .code = NodeReferenceErrorCode::INVALID_UUID,
+                        .message = "Invalid node UUID: " + uuid_text,
+                    });
+                const auto* node = scene.getNodeByUuid(*uuid);
+                if (!node)
+                    return std::unexpected(NodeReferenceError{
+                        .code = NodeReferenceErrorCode::UUID_NOT_FOUND,
+                        .message = "Node UUID does not resolve: " + uuid_text,
+                    });
+                return node;
+            }
+
+            const std::string name_key_string(name_key);
+            if (!args.contains(name_key_string) || !args[name_key_string].is_string())
+                return std::unexpected(NodeReferenceError{
+                    .code = NodeReferenceErrorCode::MISSING_REFERENCE,
+                    .message = "Either '" + uuid_key_string + "' or '" + name_key_string + "' is required",
+                });
+            const std::string name = args[name_key_string].get<std::string>();
+            const auto* node = scene.getNode(name);
+            if (!node)
+                return std::unexpected(NodeReferenceError{
+                    .code = NodeReferenceErrorCode::NAME_NOT_FOUND,
+                    .message = "Node not found: " + name,
+                });
+            return node;
+        }
+
         json transform_info_json(const core::Scene& scene, const core::SceneNode& node) {
-            const glm::mat4 local = scene.getNodeTransform(node.name);
+            const glm::mat4 local = scene.getNodeTransform(node.id);
             const glm::mat4 world = vis::scene_coords::nodeVisualizerWorldTransform(scene, node.id);
             const auto local_components = decompose_transform(local);
             const auto world_components = decompose_transform(world);
 
             return json{
                 {"name", node.name},
+                {"uuid", node.uuid.to_string()},
                 {"type", node_type_to_string(node.type)},
                 {"local", json{
                               {"translation", vec3_to_json(local_components.translation)},
@@ -342,14 +720,30 @@ namespace lfs::app {
             };
         }
 
-        json selection_result_json(const vis::SceneManager& scene_manager, const vis::SelectionResult& result) {
+        int64_t changed_selection_count(const std::shared_ptr<core::Tensor>& before,
+                                        const std::shared_ptr<core::Tensor>& after) {
+            const bool has_before = before && before->is_valid();
+            const bool has_after = after && after->is_valid();
+            if (has_before && has_after && before->numel() == after->numel()) {
+                const core::Tensor prior = before->device() == after->device() ? *before : before->to(after->device());
+                return static_cast<int64_t>(after->ne(prior).count_nonzero());
+            }
+            if (has_after)
+                return static_cast<int64_t>(after->count_nonzero());
+            return has_before ? static_cast<int64_t>(before->count_nonzero()) : 0;
+        }
+
+        template <typename Command>
+        json selection_result_json(vis::SceneManager& scene_manager, Command&& command) {
+            const auto before = scene_manager.getScene().getSelectionMask();
+            const vis::SelectionResult result = std::forward<Command>(command)();
             if (!result.success)
                 return json{{"error", result.error}};
 
             return json{
                 {"success", true},
-                {"affected_count", static_cast<int64_t>(result.affected_count)},
-                {"selected_count", selected_gaussian_count(scene_manager.getScene())},
+                {"affected_count", changed_selection_count(before, scene_manager.getScene().getSelectionMask())},
+                {"selected_count", selected_gaussian_count(scene_manager)},
             };
         }
 
@@ -364,102 +758,28 @@ namespace lfs::app {
                 return std::optional<glm::vec3>{};
 
             const auto& value = args[key];
-            if (!value.is_array() || value.size() != 3)
-                return std::unexpected(std::string("Field '") + key + "' must be a 3-element array");
-
-            return glm::vec3(value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
+            if (!value.is_array() || value.size() != 3 ||
+                !std::ranges::all_of(value, [](const json& item) { return item.is_number(); }))
+                return std::unexpected(std::format("Field '{}' must be a 3-element number array (got {})", key, value.dump()));
+            const glm::vec3 result(value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
+            if (!std::isfinite(result.x) || !std::isfinite(result.y) || !std::isfinite(result.z))
+                return std::unexpected(std::format("Field '{}' must contain finite float values (got {})", key, value.dump()));
+            return result;
         }
 
-        void show_python_console() {
-            core::events::cmd::ShowWindow{.window_name = "python_console", .show = true}.emit();
-        }
-
-        json text_payload_json(std::string text, const int max_chars, const bool tail = true) {
-            if (max_chars >= 0 && static_cast<int>(text.size()) > max_chars) {
-                const size_t keep = static_cast<size_t>(max_chars);
-                if (tail) {
-                    text = text.substr(text.size() - keep);
-                } else {
-                    text.resize(keep);
-                }
-                return json{
-                    {"text", std::move(text)},
-                    {"truncated", true},
-                };
-            }
-
-            return json{
-                {"text", std::move(text)},
-                {"truncated", false},
+        std::optional<std::string> view_vectors_error(const glm::vec3& eye, const glm::vec3& target) {
+            constexpr float limit = 1.0e20f;
+            const auto coordinates_valid = [](const glm::vec3& value) {
+                constexpr float max_value = 1.0e20f;
+                return std::abs(value.x) <= max_value && std::abs(value.y) <= max_value &&
+                       std::abs(value.z) <= max_value;
             };
-        }
-
-        struct EditorOutputObservation {
-            std::string text;
-            int64_t total_chars = 0;
-            bool running = false;
-            bool completed = false;
-            bool timed_out = false;
-            bool saw_output = false;
-        };
-
-        json editor_output_json(const std::string& text, const int max_chars, const bool tail = true) {
-            auto payload = text_payload_json(text, max_chars, tail);
-            payload["total_chars"] = static_cast<int64_t>(text.size());
-            return payload;
-        }
-
-        EditorOutputObservation observe_editor_output(vis::gui::panels::PythonConsoleState& console,
-                                                      const bool wait_for_completion,
-                                                      const bool wait_for_output,
-                                                      const int timeout_ms) {
-            using Clock = std::chrono::steady_clock;
-
-            constexpr auto POLL_INTERVAL = std::chrono::milliseconds(25);
-            const int bounded_timeout_ms = std::max(timeout_ms, 0);
-            const auto deadline = Clock::now() + std::chrono::milliseconds(bounded_timeout_ms);
-
-            EditorOutputObservation observation;
-            while (true) {
-                observation.text = console.getOutputText();
-                observation.total_chars = static_cast<int64_t>(observation.text.size());
-                observation.running = console.isScriptRunning();
-                observation.completed = !observation.running;
-                observation.saw_output = !observation.text.empty();
-
-                const bool output_ready = !wait_for_output || observation.saw_output || observation.completed;
-                const bool completion_ready = !wait_for_completion || observation.completed;
-                if (output_ready && completion_ready) {
-                    observation.timed_out = false;
-                    return observation;
-                }
-
-                if (bounded_timeout_ms == 0 || Clock::now() >= deadline) {
-                    observation.timed_out = true;
-                    return observation;
-                }
-
-                std::this_thread::sleep_for(POLL_INTERVAL);
-            }
-        }
-
-        json editor_output_response_json(vis::gui::panels::PythonConsoleState& console,
-                                         const bool wait_for_completion,
-                                         const bool wait_for_output,
-                                         const int timeout_ms,
-                                         const int output_max_chars,
-                                         const bool output_tail) {
-            auto observation = observe_editor_output(
-                console, wait_for_completion, wait_for_output, timeout_ms);
-
-            json response{
-                {"running", observation.running},
-                {"completed", observation.completed},
-                {"timed_out", observation.timed_out},
-                {"saw_output", observation.saw_output},
-            };
-            response["output"] = editor_output_json(observation.text, output_max_chars, output_tail);
-            return response;
+            if (!coordinates_valid(eye) || !coordinates_valid(target))
+                return std::format("Camera eye and target coordinates must be within +/-{}", limit);
+            const glm::vec3 direction = target - eye;
+            if (!std::isfinite(glm::length(direction)) || glm::length(direction) <= 1.0e-6f)
+                return "Camera eye and target must not coincide";
+            return std::nullopt;
         }
 
         std::expected<std::vector<std::string>, std::string> resolve_transform_targets(
@@ -516,7 +836,6 @@ namespace lfs::app {
         }
 
         json crop_box_info_json(const vis::SceneManager& scene_manager,
-                                const vis::RenderingManager* rendering_manager,
                                 const core::NodeId cropbox_id) {
             const auto& scene = scene_manager.getScene();
             const auto* const node = scene.getNodeById(cropbox_id);
@@ -571,6 +890,144 @@ namespace lfs::app {
             return vis::cap::resetCropBox(scene_manager, rendering_manager, cropbox_id);
         }
 
+        const char* optimization_property_type(const core::prop::PropType type) {
+            using core::prop::PropType;
+            switch (type) {
+            case PropType::Bool: return "bool";
+            case PropType::Int: return "int";
+            case PropType::Float: return "float";
+            case PropType::String: return "string";
+            case PropType::SizeT: return "size";
+            case PropType::Enum: return "enum";
+            default: return "unsupported";
+            }
+        }
+
+        std::string_view enum_wire_value(const core::prop::EnumItem& item) {
+            return item.wire_value.empty() ? item.identifier : item.wire_value;
+        }
+
+        json optimization_value_json(const core::prop::PropertyMeta& meta, const std::any& value) {
+            using core::prop::PropType;
+            switch (meta.type) {
+            case PropType::Bool: return std::any_cast<bool>(value);
+            case PropType::Int: return std::any_cast<int>(value);
+            case PropType::Float: return std::any_cast<float>(value);
+            case PropType::String: return std::any_cast<std::string>(value);
+            case PropType::SizeT: return std::any_cast<size_t>(value);
+            case PropType::Enum: {
+                const int raw = std::any_cast<int>(value);
+                for (const auto& item : meta.enum_items)
+                    if (item.value == raw)
+                        return std::string(enum_wire_value(item));
+                return raw;
+            }
+            default: return nullptr;
+            }
+        }
+
+        lfs::Error optimization_value_error(const core::prop::PropertyMeta& meta, std::string message) {
+            lfs::SmallFields fields;
+            fields.add("property", meta.id);
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::MCP,
+                .severity = lfs::Severity::Error,
+                .retryability = lfs::Retryability::NotRetryable,
+                .operation_id = {},
+                .user_message = message,
+                .detail = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+                .fields = std::move(fields),
+                .native = std::nullopt,
+            });
+        }
+
+        lfs::Result<std::any> optimization_value_from_json(const core::prop::PropertyMeta& meta,
+                                                           const json& value) {
+            using core::prop::PropType;
+            const auto in_range = [&meta](const double v) -> lfs::Result<void> {
+                if ((meta.min_value && v < *meta.min_value) || (meta.max_value && v > *meta.max_value))
+                    return lfs::Result<void>::failure(optimization_value_error(
+                        meta, std::format("{} must be within [{}, {}]", meta.id, meta.min_value.value_or(-INFINITY),
+                                          meta.max_value.value_or(INFINITY))));
+                return {};
+            };
+            try {
+                switch (meta.type) {
+                case PropType::Bool:
+                    return std::any(value.get<bool>());
+                case PropType::Int:
+                case PropType::Float:
+                case PropType::SizeT: {
+                    if (!value.is_number())
+                        return optimization_value_error(meta, meta.id + " must be a number");
+                    if (auto checked = in_range(value.get<double>()); !checked)
+                        return checked.error();
+                    if (meta.type == PropType::Float)
+                        return std::any(value.get<float>());
+                    if (!value.is_number_integer())
+                        return optimization_value_error(meta, meta.id + " must be an integer");
+                    if (meta.type == PropType::Int)
+                        return std::any(value.get<int>());
+                    return std::any(value.get<size_t>());
+                }
+                case PropType::String:
+                    return std::any(value.get<std::string>());
+                case PropType::Enum: {
+                    const auto wire = value.get<std::string>();
+                    for (const auto& item : meta.enum_items)
+                        if (enum_wire_value(item) == wire)
+                            return std::any(item.value);
+                    return optimization_value_error(meta, meta.id + " must be one of the listed options");
+                }
+                default:
+                    return optimization_value_error(meta, meta.id + " cannot be set over MCP");
+                }
+            } catch (const json::exception&) {
+                return optimization_value_error(meta, meta.id + " has the wrong value type");
+            }
+        }
+
+        json optimization_params_json(core::param::OptimizationParameters params, const bool advanced_only, const vis::TrainerManager* trainer) {
+            if (trainer && trainer->getTrainer() && trainer->getTrainer()->isTemporalTraining()) {
+                for (const auto& property : core::param::temporal_calibration_properties())
+                    params.*property.field = false;
+            }
+            params.resolve_mrnf_capacity_defaults();
+            auto ref = core::prop::PropertyObjectRef::cpp(&params);
+            const auto group = core::prop::PropertyRegistry::instance().get_group_snapshot("optimization");
+            json properties = json::array();
+            if (group) {
+                for (const auto& meta : group->properties) {
+                    if ((advanced_only && !meta.is_advanced()) || !meta.getter)
+                        continue;
+                    json entry{{"id", meta.id},
+                               {"name", meta.name},
+                               {"description", meta.description},
+                               {"type", optimization_property_type(meta.type)},
+                               {"value", optimization_value_json(meta, meta.getter(ref))},
+                               {"advanced", meta.is_advanced()},
+                               {"live_update", meta.is_live_update()},
+                               {"readonly", meta.is_readonly()}};
+                    if (meta.min_value)
+                        entry["min"] = *meta.min_value;
+                    if (meta.max_value)
+                        entry["max"] = *meta.max_value;
+                    if (meta.type == core::prop::PropType::Enum) {
+                        json options = json::array();
+                        for (const auto& item : meta.enum_items)
+                            options.push_back(std::string(enum_wire_value(item)));
+                        entry["options"] = std::move(options);
+                    }
+                    if (!meta.strategies.empty())
+                        entry["strategies"] = meta.strategies;
+                    properties.push_back(std::move(entry));
+                }
+            }
+            return json{{"strategy", params.strategy}, {"properties", std::move(properties)}};
+        }
+
         json render_settings_json(const vis::RenderSettingsProxy& settings) {
             return json{
                 {"success", true},
@@ -581,10 +1038,19 @@ namespace lfs::app {
                                  {"mip_filter", settings.mip_filter},
                                  {"sh_degree", settings.sh_degree},
                                  {"render_scale", settings.render_scale},
+                                 {"scene_upscaler", settings.scene_upscaler},
+                                 {"scene_upscaler_preset", settings.scene_upscaler_preset},
                                  {"show_crop_box", settings.show_crop_box},
                                  {"use_crop_box", settings.use_crop_box},
                                  {"show_ellipsoid", settings.show_ellipsoid},
                                  {"use_ellipsoid", settings.use_ellipsoid},
+                                 {"selection_outline", settings.selection_outline},
+                                 {"selection_outline_opacity", settings.selection_outline_opacity},
+                                 {"selection_outline_width", settings.selection_outline_width},
+                                 {"selection_outline_threshold", settings.selection_outline_threshold},
+                                 {"selection_outline_holes", settings.selection_outline_holes},
+                                 {"selection_outline_color", settings.selection_outline_color},
+                                 {vis::RenderSettingsProxy::ISOLATION_PROPERTY, settings.isolate_selected_gaussians},
                                  {"desaturate_unselected", settings.desaturate_unselected},
                                  {"desaturate_cropping", settings.desaturate_cropping},
                                  {"hide_outside_depth_box", settings.hide_outside_depth_box},
@@ -628,19 +1094,23 @@ namespace lfs::app {
                                  {"show_center_markers", settings.show_center_markers},
                                  {"show_camera_frustums", settings.show_camera_frustums},
                                  {"camera_frustum_scale", settings.camera_frustum_scale},
+                                 {"hide_disabled_camera_frustums", settings.hide_disabled_camera_frustums},
                                  {"train_camera_color", json::array({settings.train_camera_color[0], settings.train_camera_color[1], settings.train_camera_color[2]})},
                                  {"eval_camera_color", json::array({settings.eval_camera_color[0], settings.eval_camera_color[1], settings.eval_camera_color[2]})},
                                  {"show_pivot", settings.show_pivot},
                                  {"split_view_mode", settings.split_view_mode},
                                  {"split_position", settings.split_position},
+                                 {"split_view_offset", settings.split_view_offset},
                                  {"raster_backend", std::string(lfs::rendering::gaussianRasterBackendId(static_cast<lfs::rendering::GaussianRasterBackend>(settings.raster_backend)))},
+                                 {"transparency_mode", std::string(lfs::rendering::gaussianTransparencyModeId(static_cast<lfs::rendering::GaussianTransparencyMode>(settings.transparency_mode)))},
+                                 {"stochastic_max_frames", settings.stochastic_max_frames},
                                  {"equirectangular", settings.equirectangular},
                                  {"orthographic", settings.orthographic},
                                  {"ortho_scale", settings.ortho_scale},
+                                 {"depth_view", settings.depth_view},
                                  {"depth_view_min", settings.depth_view_min},
                                  {"depth_view_max", settings.depth_view_max},
                                  {"depth_visualization_mode", static_cast<int>(settings.depth_visualization_mode)},
-                                 {"selection_color_committed", json::array({settings.selection_color_committed[0], settings.selection_color_committed[1], settings.selection_color_committed[2]})},
                                  {"selection_color_preview", json::array({settings.selection_color_preview[0], settings.selection_color_preview[1], settings.selection_color_preview[2]})},
                                  {"selection_color_center_marker", json::array({settings.selection_color_center_marker[0], settings.selection_color_center_marker[1], settings.selection_color_center_marker[2]})},
                                  {"depth_clip_enabled", settings.depth_clip_enabled},
@@ -708,6 +1178,28 @@ namespace lfs::app {
                 touched = true;
                 return {};
             };
+            const auto set_scene_reconstruction = [&args, &touched](vis::RenderSettingsProxy& settings)
+                -> std::expected<void, std::string> {
+                const std::string backend_id = args.value("scene_upscaler", settings.scene_upscaler);
+                const auto backend = vis::sceneUpscalerBackendFromId(backend_id);
+                if (!backend) {
+                    return std::unexpected("Field 'scene_upscaler' must name a registered scene reconstruction backend");
+                }
+                std::string preset_id = args.value("scene_upscaler_preset", settings.scene_upscaler_preset);
+                if (!args.contains("scene_upscaler_preset") &&
+                    !vis::sceneUpscalerPreset(*backend, preset_id)) {
+                    preset_id = std::string(vis::defaultSceneUpscalerPreset(*backend).id);
+                }
+                if (!vis::sceneUpscalerPreset(*backend, preset_id)) {
+                    return std::unexpected("Field 'scene_upscaler_preset' is not valid for the selected scene reconstruction backend");
+                }
+                if (args.contains("scene_upscaler"))
+                    settings.scene_upscaler = backend_id;
+                if (args.contains("scene_upscaler_preset"))
+                    settings.scene_upscaler_preset = preset_id;
+                touched = touched || args.contains("scene_upscaler") || args.contains("scene_upscaler_preset");
+                return {};
+            };
 
             const auto set_vec3 = [&args, &touched](const char* key,
                                                     std::array<float, 3>& field) -> std::expected<void, std::string> {
@@ -740,11 +1232,75 @@ namespace lfs::app {
             set_bool("antialiasing", settings.antialiasing);
             set_bool("mip_filter", settings.mip_filter);
             set_int("sh_degree", settings.sh_degree);
-            set_float("render_scale", settings.render_scale);
+            if (args.contains("render_scale")) {
+                const auto& value = args["render_scale"];
+                if (!value.is_number()) {
+                    return std::unexpected(
+                        "Field 'render_scale' must be a number between 0.25 and 1.0");
+                }
+                const double render_scale = value.get<double>();
+                if (!std::isfinite(render_scale) || render_scale < 0.25 ||
+                    render_scale > 1.0) {
+                    return std::unexpected(
+                        "Field 'render_scale' must be between 0.25 and 1.0");
+                }
+                settings.render_scale = static_cast<float>(render_scale);
+                touched = true;
+            }
+            if (auto result = set_scene_reconstruction(settings); !result)
+                return result;
             set_bool("show_crop_box", settings.show_crop_box);
             set_bool("use_crop_box", settings.use_crop_box);
             set_bool("show_ellipsoid", settings.show_ellipsoid);
             set_bool("use_ellipsoid", settings.use_ellipsoid);
+            set_bool("selection_outline", settings.selection_outline);
+            set_bool("selection_outline_holes", settings.selection_outline_holes);
+            if (args.contains("selection_outline_opacity")) {
+                const auto& value = args["selection_outline_opacity"];
+                if (!value.is_number())
+                    return std::unexpected("Invalid selection_outline_opacity");
+                const double number = value.get<double>();
+                if (!std::isfinite(number) || number < 0 || number > 1)
+                    return std::unexpected("Invalid selection_outline_opacity");
+                settings.selection_outline_opacity = static_cast<float>(number);
+                touched = true;
+            }
+            if (args.contains("selection_outline_width")) {
+                const auto& value = args["selection_outline_width"];
+                if (!value.is_number())
+                    return std::unexpected("Invalid selection_outline_width");
+                const double number = value.get<double>();
+                if (!std::isfinite(number) || number < 1 || number > 12)
+                    return std::unexpected("Invalid selection_outline_width");
+                settings.selection_outline_width = static_cast<float>(number);
+                touched = true;
+            }
+            if (args.contains("selection_outline_threshold")) {
+                const auto& value = args["selection_outline_threshold"];
+                if (!value.is_number())
+                    return std::unexpected("Invalid selection_outline_threshold");
+                const double number = value.get<double>();
+                if (!std::isfinite(number) || number < 0.05 || number > 0.95)
+                    return std::unexpected("Invalid selection_outline_threshold");
+                settings.selection_outline_threshold = static_cast<float>(number);
+                touched = true;
+            }
+            if (args.contains("selection_outline_color")) {
+                const auto& value = args["selection_outline_color"];
+                if (!value.is_array() || value.size() != 3)
+                    return std::unexpected("Invalid selection_outline_color");
+                for (int i = 0; i < 3; ++i) {
+                    if (!value[i].is_number())
+                        return std::unexpected("Invalid selection_outline_color");
+                    const double channel = value[i].get<double>();
+                    if (!std::isfinite(channel) || channel < 0.0 || channel > 1.0)
+                        return std::unexpected("Invalid selection_outline_color");
+                    settings.selection_outline_color[i] = static_cast<float>(channel);
+                }
+                touched = true;
+            }
+
+            set_bool(vis::RenderSettingsProxy::ISOLATION_PROPERTY, settings.isolate_selected_gaussians);
             set_bool("desaturate_unselected", settings.desaturate_unselected);
             set_bool("desaturate_cropping", settings.desaturate_cropping);
             set_bool("hide_outside_depth_box", settings.hide_outside_depth_box);
@@ -767,14 +1323,35 @@ namespace lfs::app {
             set_bool("show_center_markers", settings.show_center_markers);
             set_bool("show_camera_frustums", settings.show_camera_frustums);
             set_float("camera_frustum_scale", settings.camera_frustum_scale);
+            set_bool("hide_disabled_camera_frustums", settings.hide_disabled_camera_frustums);
             set_bool("show_pivot", settings.show_pivot);
             set_int("split_view_mode", settings.split_view_mode);
             set_float("split_position", settings.split_position);
+            if (args.contains("split_view_offset")) {
+                settings.split_view_offset = args["split_view_offset"].get<size_t>();
+                touched = true;
+            }
             if (auto result = set_raster_backend(settings); !result)
                 return std::unexpected(result.error());
+            if (args.contains("transparency_mode")) {
+                const auto& value = args["transparency_mode"];
+                if (!value.is_string() || !lfs::rendering::isGaussianTransparencyModeId(value.get<std::string>()))
+                    return std::unexpected("Field 'transparency_mode' must be 'alpha_blend', 'stochastic', or 'steady_splats'");
+                settings.transparency_mode = static_cast<int>(
+                    lfs::rendering::gaussianTransparencyModeFromId(value.get<std::string>()));
+                touched = true;
+            }
+            if (args.contains("stochastic_max_frames")) {
+                const auto& value = args["stochastic_max_frames"];
+                if (!value.is_number_integer() || value < 1 || value > 1024)
+                    return std::unexpected("Field 'stochastic_max_frames' must be an integer in [1, 1024]");
+                settings.stochastic_max_frames = value.get<int>();
+                touched = true;
+            }
             set_bool("equirectangular", settings.equirectangular);
             set_bool("orthographic", settings.orthographic);
             set_float("ortho_scale", settings.ortho_scale);
+            set_bool("depth_view", settings.depth_view);
             set_float("depth_view_min", settings.depth_view_min);
             set_float("depth_view_max", settings.depth_view_max);
             set_int("depth_visualization_mode", settings.depth_visualization_mode);
@@ -795,8 +1372,6 @@ namespace lfs::app {
             if (auto result = set_vec3("train_camera_color", settings.train_camera_color); !result)
                 return result;
             if (auto result = set_vec3("eval_camera_color", settings.eval_camera_color); !result)
-                return result;
-            if (auto result = set_vec3("selection_color_committed", settings.selection_color_committed); !result)
                 return result;
             if (auto result = set_vec3("selection_color_preview", settings.selection_color_preview); !result)
                 return result;
@@ -1013,179 +1588,6 @@ namespace lfs::app {
             return json{{"success", true}, {"count", nodes.size()}, {"nodes", nodes}};
         }
 
-        std::expected<void, std::string> prepare_scene_select_node_operator(
-            vis::Visualizer& viewer,
-            const json& /*args*/,
-            vis::op::OperatorProperties& props) {
-            auto* const scene_manager = viewer.getSceneManager();
-            if (!scene_manager)
-                return std::unexpected("Scene manager not initialized");
-
-            const auto name = props.get<std::string>("name");
-            if (!name || name->empty())
-                return std::unexpected("Field 'name' must be provided");
-            if (!scene_manager->getScene().getNode(*name))
-                return std::unexpected("Node not found: " + *name);
-
-            const auto mode = props.get_or<std::string>("mode", "replace");
-            if (mode != "replace" && mode != "add")
-                return std::unexpected("Unsupported node selection mode: " + mode);
-
-            return {};
-        }
-
-        json scene_select_node_result(vis::Visualizer& viewer,
-                                      const json& /*args*/,
-                                      const vis::op::OperatorProperties& /*props*/,
-                                      const vis::op::OperatorReturnValue& /*result*/) {
-            auto* const scene_manager = viewer.getSceneManager();
-            if (!scene_manager)
-                return json{{"error", "Scene manager not initialized"}};
-
-            const auto& scene = scene_manager->getScene();
-            json nodes = json::array();
-            for (const auto& selected_name : scene_manager->getSelectedNodeNames()) {
-                if (const auto* const node = scene.getNode(selected_name))
-                    nodes.push_back(node_summary_json(scene, *node));
-            }
-
-            return json{{"success", true}, {"count", nodes.size()}, {"nodes", nodes}};
-        }
-
-        std::expected<void, std::string> prepare_crop_box_add_operator(
-            vis::Visualizer& viewer,
-            const json& /*args*/,
-            vis::op::OperatorProperties& props) {
-            auto* const scene_manager = viewer.getSceneManager();
-            if (!scene_manager)
-                return std::unexpected("Scene manager not initialized");
-
-            auto parent_id = vis::cap::resolveCropBoxParentId(
-                *scene_manager, props.get<std::string>("node"));
-            if (!parent_id)
-                return std::unexpected(parent_id.error());
-            return {};
-        }
-
-        std::expected<void, std::string> prepare_crop_box_set_operator(
-            vis::Visualizer& viewer,
-            const json& /*args*/,
-            vis::op::OperatorProperties& props) {
-            auto* const scene_manager = viewer.getSceneManager();
-            if (!scene_manager)
-                return std::unexpected("Scene manager not initialized");
-
-            auto cropbox_id = vis::cap::resolveCropBoxId(*scene_manager, props.get<std::string>("node"));
-            if (!cropbox_id)
-                return std::unexpected(cropbox_id.error());
-
-            if (!props.has("min") && !props.has("max") &&
-                !props.has("translation") && !props.has("rotation") && !props.has("scale") &&
-                !props.has("inverse") && !props.has("enabled") && !props.has("show") && !props.has("use")) {
-                return std::unexpected("No crop box fields were provided");
-            }
-            return {};
-        }
-
-        std::expected<void, std::string> prepare_crop_box_target_operator(
-            vis::Visualizer& viewer,
-            const json& /*args*/,
-            vis::op::OperatorProperties& props) {
-            auto* const scene_manager = viewer.getSceneManager();
-            if (!scene_manager)
-                return std::unexpected("Scene manager not initialized");
-
-            auto cropbox_id = vis::cap::resolveCropBoxId(*scene_manager, props.get<std::string>("node"));
-            if (!cropbox_id)
-                return std::unexpected(cropbox_id.error());
-            return {};
-        }
-
-        json crop_box_operator_result(vis::Visualizer& viewer,
-                                      const json& /*args*/,
-                                      const vis::op::OperatorProperties& props,
-                                      const vis::op::OperatorReturnValue& /*result*/) {
-            auto* const scene_manager = viewer.getSceneManager();
-            auto* const rendering_manager = viewer.getRenderingManager();
-            if (!scene_manager)
-                return json{{"error", "Scene manager not initialized"}};
-
-            const auto cropbox_id = props.get<core::NodeId>("resolved_cropbox_id");
-            if (!cropbox_id)
-                return json{{"error", "Crop box result did not resolve a target"}};
-
-            return crop_box_info_json(*scene_manager, rendering_manager, *cropbox_id);
-        }
-
-        json ellipsoid_info_json(const vis::SceneManager& scene_manager,
-                                 const vis::RenderingManager* rendering_manager,
-                                 const core::NodeId ellipsoid_id);
-
-        std::expected<void, std::string> prepare_ellipsoid_add_operator(
-            vis::Visualizer& viewer,
-            const json& /*args*/,
-            vis::op::OperatorProperties& props) {
-            auto* const scene_manager = viewer.getSceneManager();
-            if (!scene_manager)
-                return std::unexpected("Scene manager not initialized");
-
-            auto parent_id = vis::cap::resolveEllipsoidParentId(
-                *scene_manager, props.get<std::string>("node"));
-            if (!parent_id)
-                return std::unexpected(parent_id.error());
-            return {};
-        }
-
-        std::expected<void, std::string> prepare_ellipsoid_set_operator(
-            vis::Visualizer& viewer,
-            const json& /*args*/,
-            vis::op::OperatorProperties& props) {
-            auto* const scene_manager = viewer.getSceneManager();
-            if (!scene_manager)
-                return std::unexpected("Scene manager not initialized");
-
-            auto ellipsoid_id = vis::cap::resolveEllipsoidId(*scene_manager, props.get<std::string>("node"));
-            if (!ellipsoid_id)
-                return std::unexpected(ellipsoid_id.error());
-
-            if (!props.has("radii") && !props.has("translation") && !props.has("rotation") &&
-                !props.has("scale") && !props.has("inverse") && !props.has("enabled") &&
-                !props.has("show") && !props.has("use")) {
-                return std::unexpected("No ellipsoid fields were provided");
-            }
-            return {};
-        }
-
-        std::expected<void, std::string> prepare_ellipsoid_target_operator(
-            vis::Visualizer& viewer,
-            const json& /*args*/,
-            vis::op::OperatorProperties& props) {
-            auto* const scene_manager = viewer.getSceneManager();
-            if (!scene_manager)
-                return std::unexpected("Scene manager not initialized");
-
-            auto ellipsoid_id = vis::cap::resolveEllipsoidId(*scene_manager, props.get<std::string>("node"));
-            if (!ellipsoid_id)
-                return std::unexpected(ellipsoid_id.error());
-            return {};
-        }
-
-        json ellipsoid_operator_result(vis::Visualizer& viewer,
-                                       const json& /*args*/,
-                                       const vis::op::OperatorProperties& props,
-                                       const vis::op::OperatorReturnValue& /*result*/) {
-            auto* const scene_manager = viewer.getSceneManager();
-            auto* const rendering_manager = viewer.getRenderingManager();
-            if (!scene_manager)
-                return json{{"error", "Scene manager not initialized"}};
-
-            const auto ellipsoid_id = props.get<core::NodeId>("resolved_ellipsoid_id");
-            if (!ellipsoid_id)
-                return json{{"error", "Ellipsoid result did not resolve a target"}};
-
-            return ellipsoid_info_json(*scene_manager, rendering_manager, *ellipsoid_id);
-        }
-
         json camera_node_json(const core::Scene& scene, const core::SceneNode& node) {
             assert(node.camera);
 
@@ -1197,6 +1599,7 @@ namespace lfs::app {
 
             json camera{
                 {"name", node.name},
+                {"uuid", node.uuid.to_string()},
                 {"uid", node.camera_uid},
                 {"camera_id", node.camera->camera_id()},
                 {"image_name", node.camera->image_name()},
@@ -1266,7 +1669,6 @@ namespace lfs::app {
         }
 
         json ellipsoid_info_json(const vis::SceneManager& scene_manager,
-                                 const vis::RenderingManager* rendering_manager,
                                  const core::NodeId ellipsoid_id) {
             const auto& scene = scene_manager.getScene();
             const auto* const node = scene.getNodeById(ellipsoid_id);
@@ -1379,7 +1781,42 @@ namespace lfs::app {
             const auto& scene = scene_manager.getScene();
 
             std::vector<std::string> requested;
-            if (args.contains("nodes")) {
+            if (args.contains("uuids")) {
+                const auto& uuids = args["uuids"];
+                if (!uuids.is_array())
+                    return std::unexpected("Field 'uuids' must be an array of UUID strings");
+                requested.reserve(uuids.size());
+                for (const auto& item : uuids) {
+                    if (!item.is_string())
+                        return std::unexpected("Field 'uuids' must contain only UUID strings");
+                    const std::string uuid_text = item.get<std::string>();
+                    const auto uuid = core::Uuid::from_string(uuid_text);
+                    if (!uuid)
+                        return std::unexpected("Invalid node UUID: " + uuid_text);
+                    const auto* node = scene.getNodeByUuid(*uuid);
+                    if (!node)
+                        return std::unexpected("Node UUID does not resolve: " + uuid_text);
+                    requested.push_back(node->name);
+                }
+            } else if (args.contains("uuid")) {
+                const auto node = resolve_node_reference(scene, args, "node", "uuid");
+                if (!node)
+                    return std::unexpected(node.error().message);
+                requested.push_back((*node)->name);
+            } else if (args.contains("node_ids")) {
+                const auto& ids = args["node_ids"];
+                if (!ids.is_array())
+                    return std::unexpected("Field 'node_ids' must be an array of node IDs");
+                for (const auto& id : ids) {
+                    if (!id.is_number_integer() || id.get<int64_t>() < 0 ||
+                        id.get<uint64_t>() > static_cast<uint64_t>(std::numeric_limits<core::NodeId>::max()))
+                        return std::unexpected("Field 'node_ids' must contain valid non-negative node IDs");
+                    const auto* node = scene.getNodeById(id.get<core::NodeId>());
+                    if (!node)
+                        return std::unexpected("Node ID does not resolve");
+                    requested.push_back(node->name);
+                }
+            } else if (args.contains("nodes")) {
                 const auto& nodes = args["nodes"];
                 if (!nodes.is_array())
                     return std::unexpected("Field 'nodes' must be an array of node names");
@@ -1391,9 +1828,8 @@ namespace lfs::app {
             } else {
                 requested = scene_manager.getSelectedNodeNames();
                 if (requested.empty()) {
-                    const auto& training_name = scene.getTrainingModelNodeName();
-                    if (!training_name.empty())
-                        requested.push_back(training_name);
+                    if (const auto* training_node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid()))
+                        requested.push_back(training_node->name);
                 }
                 if (requested.empty()) {
                     const auto* node = find_first_visible_splat_node(scene);
@@ -1426,13 +1862,39 @@ namespace lfs::app {
             splat.set_sh_degree(target_degree);
         }
 
+        std::optional<int> requested_export_sh_degree(const json& args) {
+            if (!args.contains("sh_degree"))
+                return std::nullopt;
+            return args.at("sh_degree").get<int>();
+        }
+
         struct BorrowExportPlan {
             core::Scene::MergeStorageMode storage_mode = core::Scene::MergeStorageMode::Clone;
             std::optional<std::shared_lock<std::shared_mutex>> model_lock;
         };
 
+        [[nodiscard]] core::ProvenanceStamp make_gui_export_stamp(const vis::SceneManager& scene_manager) {
+            auto stamp = core::make_provenance_stamp();
+            const auto* const trainer_manager = scene_manager.getTrainerManager();
+            if (trainer_manager) {
+                const int iteration = trainer_manager->getCurrentIteration();
+                // iteration 0 means an untrained scene, deliberately not stamped.
+                if (iteration > 0)
+                    stamp.iteration = iteration;
+            }
+            const auto* const trainer = trainer_manager ? trainer_manager->getTrainer() : nullptr;
+            if (trainer) {
+                const auto strategy = core::param::canonical_strategy_name(
+                    trainer->getParams().optimization.strategy);
+                if (!strategy.empty())
+                    stamp.strategy = std::string(strategy);
+            }
+            return stamp;
+        }
+
         BorrowExportPlan make_borrow_single_identity_export_plan(const vis::SceneManager& scene_manager,
-                                                                 const std::vector<std::string>& node_names) {
+                                                                 const std::vector<std::string>& node_names,
+                                                                 const core::ExportFormat format) {
             BorrowExportPlan plan;
             if (node_names.size() != 1)
                 return plan;
@@ -1445,7 +1907,11 @@ namespace lfs::app {
             if (node->model->has_deleted_mask())
                 return plan;
 
-            if (node->name == scene.getTrainingModelNodeName()) {
+            // Only RAD stores an LOD tree; other formats need the merge to flatten it to its leaves.
+            if (format != core::ExportFormat::RAD && node->model->lod_tree && node->model->lod_tree->has_tree())
+                return plan;
+
+            if (node->uuid == scene.getTrainingModelNodeUuid()) {
                 const auto* const trainer_manager = scene_manager.getTrainerManager();
                 const auto* const trainer = trainer_manager ? trainer_manager->getTrainer() : nullptr;
                 if (trainer && trainer->is_running() && !trainer->is_paused())
@@ -1458,25 +1924,78 @@ namespace lfs::app {
             return plan;
         }
 
-        std::expected<void, std::string> export_scene_nodes(const vis::SceneManager& scene_manager,
-                                                            const std::vector<std::string>& node_names,
-                                                            const core::ExportFormat format,
-                                                            const std::filesystem::path& path,
-                                                            const int sh_degree) {
+        json with_scene_export_warning(json result, const core::ExportFormat format,
+                                       const std::filesystem::path& path,
+                                       const std::optional<std::string>& sh_degree_warning = std::nullopt) {
+            if (core::scene_export_path_status(format, path) == core::SceneExportPathStatus::Warn) {
+                result["warning"] = LOCF(lichtfeld::Strings::Runtime::EXPORT_EXTENSION_WARNING,
+                                         core::scene_export_format_name(format));
+            }
+            if (sh_degree_warning) {
+                if (result.contains("warning"))
+                    result["warning"] = result["warning"].get<std::string>() + " " + *sh_degree_warning;
+                else
+                    result["warning"] = *sh_degree_warning;
+            }
+            return result;
+        }
+
+        std::expected<std::optional<std::string>, std::string> export_scene_nodes(const vis::SceneManager& scene_manager,
+                                                                                  const std::vector<std::string>& node_names,
+                                                                                  const core::ExportFormat format,
+                                                                                  const std::filesystem::path& path,
+                                                                                  const std::optional<int> sh_degree,
+                                                                                  const bool include_provenance = true,
+                                                                                  io::SsogSaveOptions ssog_options = {}) {
+            if (auto reason = scene_manager.temporalSplatExportError(format, node_names); !reason.empty())
+                return std::unexpected(std::move(reason));
+            if (core::scene_export_path_status(format, path) == core::SceneExportPathStatus::Conflict)
+                return std::unexpected(LOCF(lichtfeld::Strings::Runtime::EXPORT_EXTENSION_REQUIRED,
+                                            core::required_scene_export_extension(format)));
+
             const auto& scene = scene_manager.getScene();
+            auto borrow_plan = make_borrow_single_identity_export_plan(scene_manager, node_names, format);
+            const auto* const trainer_manager = scene_manager.getTrainerManager();
+            const auto export_crop = trainer_manager ? trainer_manager->exportCropBox() : std::nullopt;
+            // Copies of the training model without its noise infill and cropped; the scene model stays whole so a stopped
+            // run can resume.
+            std::deque<core::SplatData> copies;
             std::vector<std::pair<const core::SplatData*, glm::mat4>> splats;
             splats.reserve(node_names.size());
             for (const auto& name : node_names) {
                 const auto* const node = scene.getNode(name);
                 if (node && node->type == core::NodeType::SPLAT && node->model) {
-                    splats.emplace_back(node->model.get(), vis::scene_coords::nodeDataWorldTransform(scene, node->id));
+                    if (const auto& tree = node->model->lod_tree;
+                        tree && tree->has_tree() && node->model->size() < tree->total_nodes()) {
+                        return std::unexpected(std::format(
+                            "Cannot export '{}': the model is too large to fit in memory and streams from disk", name));
+                    }
+                    const core::SplatData* data = node->model.get();
+                    if (auto kept = training::without_noise_infill(*data))
+                        data = &copies.emplace_back(std::move(*kept));
+                    if (export_crop && node->uuid == scene.getTrainingModelNodeUuid()) {
+                        if (auto cropped = training::crop_copy_to_training_cropbox(*data, *export_crop)) {
+                            if (cropped->size() == 0)
+                                continue;
+                            data = &copies.emplace_back(std::move(*cropped));
+                        }
+                    }
+                    splats.emplace_back(data, vis::scene_coords::nodeDataWorldTransform(scene, node->id));
                 }
             }
 
             if (splats.empty())
                 return std::unexpected("The requested node set does not contain any splat nodes");
 
-            auto borrow_plan = make_borrow_single_identity_export_plan(scene_manager, node_names);
+            int max_sh_degree = 3;
+            if (!splats.empty()) {
+                max_sh_degree = std::min_element(splats.begin(), splats.end(), [](const auto& left, const auto& right) {
+                                    return left.first->get_max_sh_degree() < right.first->get_max_sh_degree();
+                                })->first->get_max_sh_degree();
+            }
+            const int effective_sh_degree = std::clamp(sh_degree.value_or(max_sh_degree), 0, max_sh_degree);
+            const bool sh_degree_was_clamped = sh_degree && effective_sh_degree != *sh_degree;
+
             auto merged = core::Scene::mergeSplatsWithTransforms(splats, borrow_plan.storage_mode);
             if (!merged)
                 return std::unexpected("Failed to merge scene nodes for export");
@@ -1489,52 +2008,75 @@ namespace lfs::app {
                 }
             } cleanup{merged};
 
-            truncate_sh_degree(*merged, sh_degree);
+            truncate_sh_degree(*merged, effective_sh_degree);
             borrow_plan.model_lock.reset();
+
+            const auto stamp = include_provenance ? make_gui_export_stamp(scene_manager)
+                                                  : core::make_minimal_provenance_stamp();
 
             switch (format) {
             case core::ExportFormat::PLY: {
                 if (auto result = io::save_ply(
-                        *merged, io::PlySaveOptions{.output_path = path, .binary = true, .async = false, .extra_attributes = {}});
+                        *merged, io::PlySaveOptions{.output_path = path, .binary = true, .async = false, .extra_attributes = {}, .provenance = stamp});
                     !result)
                     return std::unexpected(result.error().message);
                 break;
             }
             case core::ExportFormat::SOG: {
-                if (auto result = io::save_sog(*merged, io::SogSaveOptions{.output_path = path, .kmeans_iterations = 10}); !result)
+                if (auto result = io::save_sog(*merged, io::SogSaveOptions{.output_path = path, .kmeans_iterations = 10, .provenance = stamp}); !result)
+                    return std::unexpected(result.error().message);
+                break;
+            }
+            case core::ExportFormat::SSOG: {
+                ssog_options.output_path = path;
+                ssog_options.provenance = stamp;
+                if (auto result = io::save_ssog(*merged, ssog_options); !result)
                     return std::unexpected(result.error().message);
                 break;
             }
             case core::ExportFormat::SPZ: {
-                if (auto result = io::save_spz(*merged, io::SpzSaveOptions{.output_path = path}); !result)
+                if (auto result = io::save_spz(*merged, io::SpzSaveOptions{.output_path = path, .provenance = stamp}); !result)
                     return std::unexpected(result.error().message);
                 break;
             }
             case core::ExportFormat::HTML_VIEWER: {
-                if (auto result = vis::gui::export_html_viewer(*merged, vis::gui::HtmlViewerExportOptions{.output_path = path}); !result)
+                const auto bg_color = vis::gui::resolve_html_export_background_color();
+                if (auto result = vis::gui::export_html_viewer(*merged, vis::gui::HtmlViewerExportOptions{
+                                                                            .output_path = path,
+                                                                            .provenance = stamp,
+                                                                            .background_color = bg_color});
+                    !result)
                     return std::unexpected(result.error());
                 break;
             }
             case core::ExportFormat::USD: {
-                if (auto result = io::save_usd(*merged, io::UsdSaveOptions{.output_path = path}); !result)
+                if (auto result = io::save_usd(*merged, io::UsdSaveOptions{.output_path = path, .provenance = stamp}); !result)
                     return std::unexpected(result.error().message);
                 break;
             }
             case core::ExportFormat::NUREC_USDZ: {
-                if (auto result = io::save_nurec_usdz(*merged, io::NurecUsdzSaveOptions{.output_path = path}); !result)
+                if (auto result = io::save_nurec_usdz(*merged, io::NurecUsdzSaveOptions{.output_path = path, .provenance = stamp}); !result)
                     return std::unexpected(result.error().message);
                 break;
             }
             case core::ExportFormat::RAD: {
-                if (auto result = io::save_rad(*merged, io::RadSaveOptions{.output_path = path}); !result)
+                if (auto result = io::save_rad(*merged, io::RadSaveOptions{.output_path = path, .provenance = stamp}); !result)
                     return std::unexpected(result.error().message);
                 break;
             }
             case core::ExportFormat::COLMAP:
                 return std::unexpected("COLMAP export uses scene_export_colmap");
+            case core::ExportFormat::GALLERY_SCENE:
+            case core::ExportFormat::GALLERY_SOG:
+            case core::ExportFormat::GALLERY_SSOG:
+            case core::ExportFormat::GALLERY_SPZ:
+                return std::unexpected("Use prepare_gallery_scene() to prepare a gallery upload.");
             }
 
-            return {};
+            if (sh_degree_was_clamped)
+                return std::optional<std::string>{LOCF(lichtfeld::Strings::Runtime::EXPORT_SH_DEGREE_CLAMPED,
+                                                       effective_sh_degree)};
+            return std::optional<std::string>{};
         }
 
         io::ColmapWriteFormat parse_colmap_write_format(const std::string& value) {
@@ -1549,51 +2091,20 @@ namespace lfs::app {
             const vis::SceneManager& scene_manager,
             const std::filesystem::path& source_path,
             const std::filesystem::path& output_sparse_path,
-            const io::ColmapWriteFormat format) {
-            const auto& scene = scene_manager.getScene();
-            auto cameras = scene.getAllCameras();
-            if (cameras.empty()) {
+            const io::ColmapWriteFormat format,
+            const vis::SceneManager::ColmapExportSource* source) {
+            const auto snapshot = scene_manager.captureColmapExportSnapshot(
+                source ? source->original_points : nullptr);
+            if (snapshot.cameras.empty())
                 return std::unexpected("Scene has no COLMAP cameras to export");
-            }
-
-            std::vector<io::ColmapCameraWriteData> camera_exports;
-            camera_exports.reserve(cameras.size());
-            for (const auto& camera : cameras) {
-                if (!camera)
-                    continue;
-                camera_exports.push_back(io::ColmapCameraWriteData{
-                    .camera = camera,
-                    .data_world_transform = scene.getCameraSceneTransformByUid(camera->uid()).value_or(glm::mat4(1.0f)),
-                });
-            }
-
-            const core::PointCloud* point_cloud = nullptr;
-            glm::mat4 point_cloud_transform{1.0f};
-            for (const auto* node : scene.getNodes()) {
-                if (!node || node->type != core::NodeType::POINTCLOUD || !node->point_cloud ||
-                    !scene.isNodeEffectivelyVisible(node->id)) {
-                    continue;
-                }
-                point_cloud = node->point_cloud.get();
-                point_cloud_transform = scene.getWorldTransform(node->id);
-                break;
-            }
-            if (!point_cloud) {
-                for (const auto* node : scene.getNodes()) {
-                    if (node && node->type == core::NodeType::DATASET) {
-                        point_cloud_transform = scene.getWorldTransform(node->id);
-                        break;
-                    }
-                }
-            }
 
             auto result = io::write_colmap_reconstruction(
                 source_path,
                 output_sparse_path,
-                camera_exports,
-                point_cloud,
-                point_cloud_transform,
-                io::ColmapWriteOptions{.format = format});
+                snapshot.cameras,
+                snapshot.point_cloud.get(),
+                snapshot.point_cloud_transform,
+                io::ColmapWriteOptions{.format = format, .from_scene = source && source->from_scene});
             if (!result) {
                 return std::unexpected(result.error().message);
             }
@@ -1620,11 +2131,9 @@ namespace lfs::app {
                     return selected_name;
             }
 
-            const auto& training_name = scene.getTrainingModelNodeName();
-            if (!training_name.empty()) {
-                const auto* const node = scene.getNode(training_name);
-                if (node && node->model)
-                    return training_name;
+            if (const auto* node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
+                node && node->model) {
+                return node->name;
             }
 
             const auto* fallback = find_first_visible_splat_node(scene);
@@ -1648,10 +2157,6 @@ namespace lfs::app {
             if (field_name == "shN")
                 return &splat_data.shN_raw();
             return nullptr;
-        }
-
-        const core::Tensor* resolve_gaussian_field(const core::SplatData& splat_data, std::string_view field_name) {
-            return resolve_gaussian_field(const_cast<core::SplatData&>(splat_data), field_name);
         }
 
         json tensor_payload_json(const core::Tensor& tensor) {
@@ -1708,14 +2213,6 @@ namespace lfs::app {
                 result.push_back(static_cast<float>(parsed));
             }
             return result;
-        }
-
-        size_t product_of_tail_dims(const core::Tensor& tensor) {
-            size_t product = 1;
-            const auto& shape = tensor.shape();
-            for (size_t i = 1; i < shape.rank(); ++i)
-                product *= shape[i];
-            return product;
         }
 
         class EventSubscriptionRegistry {
@@ -1867,6 +2364,10 @@ namespace lfs::app {
                     });
             }
 
+            ~EventSubscriptionRegistry() {
+                handlers_ = event::ScopedHandler{};
+            }
+
             void prune_expired_locked(const Clock::time_point now) {
                 for (auto it = subscriptions_.begin(); it != subscriptions_.end();) {
                     if (now - it->second.last_access >= MCP_EVENT_SUBSCRIPTION_TTL) {
@@ -1939,6 +2440,268 @@ namespace lfs::app {
             }
         };
 
+        [[nodiscard]] lfs::Error crop_role_error(const lfs::ErrorCode code, std::string message) {
+            return lfs::make_error({.code = code, .domain = lfs::ErrorDomain::Core, .user_message = message, .detail = std::move(message), .detection = LFS_SOURCE_SITE_CURRENT()});
+        }
+
+        [[nodiscard]] lfs::Result<core::NodeId> resolve_role_volume(
+            const vis::SceneManager& manager, const json& args, const bool allow_training_roi = false) {
+            const auto role_name = args.value("role", std::string{});
+            if (role_name != "roi" && role_name != "crop")
+                return crop_role_error(lfs::ErrorCode::InvalidArgument, "Crop role must be roi or crop");
+            const auto& scene = manager.getScene();
+            const core::SceneNode* owner = nullptr;
+            if (args.contains("owner_uuid")) {
+                const auto uuid = core::Uuid::from_string(args.at("owner_uuid").get<std::string>());
+                owner = uuid ? scene.getNodeByUuid(*uuid) : nullptr;
+            } else if (args.contains("owner")) {
+                owner = scene.getNode(args.at("owner").get<std::string>());
+            } else {
+                const auto selected = manager.getSelectedNodeIds();
+                owner = selected.size() == 1 ? scene.getNodeById(selected.front()) : nullptr;
+                if (owner && owner->cropRole())
+                    owner = scene.getNodeById(owner->parent_id);
+            }
+            const bool training_owner = allow_training_roi && role_name == "roi" && owner &&
+                                        !scene.getTrainingModelNodeUuid().is_nil() &&
+                                        owner->uuid == scene.getTrainingModelNodeUuid();
+            if (!owner || (owner->type != core::NodeType::POINTCLOUD && !training_owner))
+                return crop_role_error(lfs::ErrorCode::NotFound, "A point cloud owner is required");
+            const auto role = role_name == "roi" ? core::CropRole::Primary : core::CropRole::Secondary;
+            core::NodeId result = core::NULL_NODE;
+            for (const auto child_id : owner->children) {
+                const auto* child = scene.getNodeById(child_id);
+                if (!child || child->cropRole() != role)
+                    continue;
+                if (result != core::NULL_NODE)
+                    return crop_role_error(lfs::ErrorCode::InvalidArgument, "Crop role is ambiguous for this owner");
+                result = child_id;
+            }
+            if (result == core::NULL_NODE)
+                return crop_role_error(lfs::ErrorCode::NotFound, "The requested crop role does not exist");
+            return result;
+        }
+
+        json role_volume_json(const vis::SceneManager& manager, const core::NodeId id) {
+            const auto& scene = manager.getScene();
+            const auto* node = scene.getNodeById(id);
+            json volume = node_summary_json(scene, *node);
+            volume["shape"] = node->cropbox ? "box" : node->ellipsoid ? "ellipsoid"
+                                                                      : "polygon";
+            const auto components = decompose_transform(vis::scene_coords::nodeVisualizerWorldTransform(scene, id));
+            volume["translation"] = vec3_to_json(components.translation);
+            volume["rotation"] = vec3_to_json(components.rotation);
+            volume["scale"] = vec3_to_json(components.scale);
+            if (node->cropbox) {
+                volume["min"] = vec3_to_json(node->cropbox->min);
+                volume["max"] = vec3_to_json(node->cropbox->max);
+                volume["enabled"] = node->cropbox->enabled;
+                volume["inverse"] = node->cropbox->inverse;
+            } else if (node->ellipsoid) {
+                volume["radii"] = vec3_to_json(node->ellipsoid->radii);
+                volume["enabled"] = node->ellipsoid->enabled;
+                volume["inverse"] = node->ellipsoid->inverse;
+            } else if (node->crop_polygon) {
+                volume["vertices"] = json::array();
+                for (const auto& v : node->crop_polygon->vertices)
+                    volume["vertices"].push_back(json::array({v.x, v.y}));
+                volume["half_depth"] = node->crop_polygon->half_depth;
+                volume["enabled"] = node->crop_polygon->enabled;
+                volume["inverse"] = node->crop_polygon->inverse;
+            }
+            return json{{"success", true}, {"volume", std::move(volume)}};
+        }
+
+        [[nodiscard]] lfs::LegacyErrorContext crop_role_legacy_context() {
+            return {.code = lfs::ErrorCode::InvalidArgument, .domain = lfs::ErrorDomain::Core, .operation = "Update crop volume", .source = LFS_SOURCE_SITE_CURRENT()};
+        }
+
+        [[nodiscard]] lfs::Error crop_role_failure(const lfs::ErrorCode code, std::string message) {
+            return crop_role_error(code, std::move(message));
+        }
+
+        // Converts the role's volume to the requested shape in place of the old one. Box and ellipsoid
+        // convert in place; a polygon replaces the volume, starting from its footprint when no outline is given.
+        [[nodiscard]] lfs::Result<core::NodeId> convert_role_volume(
+            vis::SceneManager& manager, vis::RenderingManager* rendering, const core::NodeId id,
+            const core::NodeType target, std::vector<glm::vec2> vertices, const std::optional<float> half_depth) {
+            auto& scene = manager.getScene();
+            const auto* node = scene.getNodeById(id);
+            if (!node)
+                return crop_role_failure(lfs::ErrorCode::NotFound, "Crop volume not found");
+            const core::NodeId owner_id = node->parent_id;
+            const auto role = node->cropRole().value_or(core::CropRole::Primary);
+            if (target == core::NodeType::CROPBOX || target == core::NodeType::ELLIPSOID) {
+                auto converted = target == core::NodeType::CROPBOX
+                                     ? vis::cap::ensureCropBox(manager, rendering, owner_id, role)
+                                     : vis::cap::ensureEllipsoid(manager, rendering, owner_id, role);
+                if (!converted)
+                    return crop_role_failure(lfs::ErrorCode::InvalidArgument, converted.error());
+                return *converted;
+            }
+            glm::mat4 local = node->local_transform.get();
+            float depth = 0.5f;
+            if (vertices.empty()) {
+                glm::vec3 lo(-0.5f), hi(0.5f);
+                if (node->cropbox) {
+                    lo = node->cropbox->min;
+                    hi = node->cropbox->max;
+                } else if (node->ellipsoid) {
+                    lo = -node->ellipsoid->radii;
+                    hi = node->ellipsoid->radii;
+                }
+                vertices = {{lo.x, lo.y}, {hi.x, lo.y}, {hi.x, hi.y}, {lo.x, hi.y}};
+                depth = 0.5f * (hi.z - lo.z);
+                local = local * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 0.5f * (lo.z + hi.z)));
+            }
+            core::CropPolygonData data;
+            data.vertices = std::move(vertices);
+            data.half_depth = half_depth.value_or(depth);
+            data.role = role;
+            return vis::cap::createCropPolygon(manager, rendering, owner_id, std::move(data), local);
+        }
+
+        // Edits one role's volume as one undo step; returns the volume, which a polygon conversion replaces.
+        [[nodiscard]] lfs::Result<core::NodeId> update_role_volume(
+            vis::SceneManager& manager, vis::RenderingManager* rendering, core::NodeId id, const json& args) {
+            auto& scene = manager.getScene();
+            const auto* node = scene.getNodeById(id);
+            if (!node)
+                return crop_role_failure(lfs::ErrorCode::NotFound, "Crop volume not found");
+            const auto* editor = vis::services().editorOrNull();
+            // Locks guard every edit, including same-shape updates and outlines.
+            if (scene.isNodeEffectivelyLocked(id) || (editor && editor->isToolsDisabled()) || vis::op::operators().hasModalOperator())
+                return crop_role_failure(lfs::ErrorCode::PermissionDenied, "Crop volume editing is unavailable");
+            if (!args.contains("shape") && !args.contains("min") && !args.contains("max") &&
+                !args.contains("radii") && !args.contains("translation") && !args.contains("rotation") &&
+                !args.contains("scale") && !args.contains("vertices") && !args.contains("half_depth") &&
+                !args.contains("enabled") && !args.contains("inverse"))
+                return crop_role_failure(lfs::ErrorCode::InvalidArgument, "No crop volume fields were provided");
+            const auto shape = args.value("shape", std::string{});
+            if (!shape.empty() && shape != "box" && shape != "ellipsoid" && shape != "polygon")
+                return crop_role_failure(lfs::ErrorCode::InvalidArgument, "Shape must be box, ellipsoid or polygon");
+            if (shape == "ellipsoid" && node->cropRole() == core::CropRole::Primary)
+                return crop_role_failure(lfs::ErrorCode::InvalidArgument, "Ellipsoid is not supported for a training ROI");
+            const auto minimum = lfs::from_legacy_expected(optional_vec3_arg(args, "min"), crop_role_legacy_context());
+            const auto maximum = lfs::from_legacy_expected(optional_vec3_arg(args, "max"), crop_role_legacy_context());
+            const auto radii = lfs::from_legacy_expected(optional_vec3_arg(args, "radii"), crop_role_legacy_context());
+            const auto translation = lfs::from_legacy_expected(optional_vec3_arg(args, "translation"), crop_role_legacy_context());
+            const auto rotation = lfs::from_legacy_expected(optional_vec3_arg(args, "rotation"), crop_role_legacy_context());
+            const auto scale = lfs::from_legacy_expected(optional_vec3_arg(args, "scale"), crop_role_legacy_context());
+            for (const auto* value : {&minimum, &maximum, &radii, &translation, &rotation, &scale})
+                if (!*value)
+                    return (*value).error();
+            const auto target = shape.empty()          ? node->type
+                                : shape == "box"       ? core::NodeType::CROPBOX
+                                : shape == "ellipsoid" ? core::NodeType::ELLIPSOID
+                                                       : core::NodeType::CROP_POLYGON;
+            if ((target != core::NodeType::CROPBOX && (minimum->has_value() || maximum->has_value())) ||
+                (target != core::NodeType::ELLIPSOID && radii->has_value()) ||
+                (target != core::NodeType::CROP_POLYGON && (args.contains("vertices") || args.contains("half_depth"))))
+                return crop_role_failure(lfs::ErrorCode::InvalidArgument, "Fields do not match the crop shape");
+            // Validate the resulting bounds before anything changes, including the side left as it is.
+            if (target == core::NodeType::CROPBOX && (minimum->has_value() || maximum->has_value())) {
+                if (node->type != core::NodeType::CROPBOX && !(minimum->has_value() && maximum->has_value()))
+                    return crop_role_failure(lfs::ErrorCode::InvalidArgument,
+                                             "Changing the shape to a box needs both min and max");
+                const glm::vec3 proposed_min = minimum->value_or(node->cropbox ? node->cropbox->min : glm::vec3(0.0f));
+                const glm::vec3 proposed_max = maximum->value_or(node->cropbox ? node->cropbox->max : glm::vec3(0.0f));
+                if (glm::any(glm::lessThanEqual(proposed_max, proposed_min)))
+                    return crop_role_failure(lfs::ErrorCode::InvalidArgument,
+                                             "Each crop box minimum must be smaller than its maximum");
+            }
+            if (radii->has_value() && glm::any(glm::lessThanEqual(**radii, glm::vec3(0.0f))))
+                return crop_role_failure(lfs::ErrorCode::InvalidArgument, "Ellipsoid radii must be positive");
+            std::vector<glm::vec2> vertices;
+            if (args.contains("vertices")) {
+                if (!args.at("vertices").is_array())
+                    return crop_role_failure(lfs::ErrorCode::InvalidArgument, "Vertices must be an array of [x, y]");
+                for (const auto& vertex : args.at("vertices")) {
+                    if (!vertex.is_array() || vertex.size() != 2 || !vertex.at(0).is_number() || !vertex.at(1).is_number())
+                        return crop_role_failure(lfs::ErrorCode::InvalidArgument, "Vertices must be an array of [x, y]");
+                    vertices.emplace_back(vertex.at(0).get<float>(), vertex.at(1).get<float>());
+                }
+                if (!core::crop_polygon::isValidOutline(vertices))
+                    return crop_role_failure(lfs::ErrorCode::InvalidArgument, "Invalid crop polygon outline");
+            }
+            std::optional<float> half_depth;
+            if (args.contains("half_depth")) {
+                if (!args.at("half_depth").is_number())
+                    return crop_role_failure(lfs::ErrorCode::InvalidArgument, "half_depth must be a number");
+                half_depth = args.at("half_depth").get<float>();
+                if (!core::crop_polygon::isValidHalfDepth(*half_depth))
+                    return crop_role_failure(lfs::ErrorCode::InvalidArgument, "Invalid crop polygon half_depth");
+            }
+
+            vis::op::TransactionGuard transaction(LOC("tool_defs.crop"));
+            if (target != node->type) {
+                auto converted = convert_role_volume(manager, rendering, id, target, vertices, half_depth);
+                if (!converted)
+                    return converted.error();
+                id = *converted;
+                // The new polygon already has its outline and depth.
+                if (target == core::NodeType::CROP_POLYGON) {
+                    vertices.clear();
+                    half_depth.reset();
+                }
+            }
+            if (target == core::NodeType::CROPBOX) {
+                vis::cap::CropBoxUpdate update;
+                update.min_bounds = *minimum;
+                update.max_bounds = *maximum;
+                update.has_inverse = args.contains("inverse");
+                update.inverse = args.value("inverse", false);
+                update.has_enabled = args.contains("enabled");
+                update.enabled = args.value("enabled", false);
+                if (update.min_bounds || update.max_bounds || update.has_inverse || update.has_enabled) {
+                    if (auto result = lfs::from_legacy_expected(vis::cap::updateCropBox(manager, rendering, id, update),
+                                                                crop_role_legacy_context());
+                        !result)
+                        return result.error();
+                }
+            } else if (target == core::NodeType::ELLIPSOID) {
+                vis::cap::EllipsoidUpdate update;
+                update.radii = *radii;
+                update.has_inverse = args.contains("inverse");
+                update.inverse = args.value("inverse", false);
+                update.has_enabled = args.contains("enabled");
+                update.enabled = args.value("enabled", false);
+                if (update.radii || update.has_inverse || update.has_enabled) {
+                    if (auto result = lfs::from_legacy_expected(vis::cap::updateEllipsoid(manager, rendering, id, update),
+                                                                crop_role_legacy_context());
+                        !result)
+                        return result.error();
+                }
+            } else {
+                vis::cap::CropPolygonUpdate update;
+                update.half_depth = half_depth;
+                update.has_inverse = args.contains("inverse");
+                update.inverse = args.value("inverse", false);
+                update.has_enabled = args.contains("enabled");
+                update.enabled = args.value("enabled", false);
+                if (update.half_depth || update.has_inverse || update.has_enabled) {
+                    if (auto result = vis::cap::updateCropPolygon(manager, rendering, id, update); !result)
+                        return result.error();
+                }
+                if (!vertices.empty()) {
+                    if (auto result = vis::cap::setCropPolygonOutline(manager, rendering, id, std::move(vertices)); !result)
+                        return result.error();
+                }
+            }
+            if (*translation || *rotation || *scale) {
+                const auto* updated = scene.getNodeById(id);
+                if (!updated)
+                    return crop_role_failure(lfs::ErrorCode::Internal, "Crop volume not found after the edit");
+                if (auto result = lfs::from_legacy_expected(
+                        vis::cap::setTransform(manager, {updated->name}, *translation, *rotation, *scale),
+                        crop_role_legacy_context());
+                    !result)
+                    return result.error();
+            }
+            transaction.commit();
+            return id;
+        }
+
     } // namespace
 
     void register_gui_scene_tools(vis::Visualizer* viewer) {
@@ -1956,19 +2719,120 @@ namespace lfs::app {
             return;
         }
 
+        register_shader_tools(registry, viewer, [viewer_impl] { return viewer_impl->getShaderService(); });
+
         // --- Scene operations (posted to GUI thread) ---
+        registry.register_tool(
+            McpTool{
+                .name = "camera_selection.start",
+                .description = "Start a cancellable camera-group selection job. Blurry visually selects enabled cameras below the sharpness threshold; it does not change training flags.",
+                .input_schema = {.type = "object", .properties = json{{"operation", {{"type", "string"}, {"enum", json::array({"enable_all", "disable_all", "invert", "random", "every_n", "distinct", "cropbox_visibility", "blurry"})}}}, {"camera_group", {{"type", "string"}}}, {"percentage", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}, {"every_n", {{"type", "integer"}, {"minimum", 1}}}, {"overlap", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}, {"coverage", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}, {"cropbox", {{"type", "string"}}}, {"sharpness_threshold", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}}, .required = {"operation", "camera_group"}},
+                .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
+            [viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
+                    auto* manager = viewer_impl->getSceneManager();
+                    auto* gui = viewer_impl->getGuiManager();
+                    if (!manager || !gui)
+                        return json{{"error", "Scene manager not initialized"}};
+                    auto& scene = manager->getScene();
+                    const auto operation = args.at("operation").get<std::string>();
+                    using Selection = vis::gui::AsyncTaskManager;
+                    const auto type = operation == "enable_all"           ? Selection::CameraSelectionOperation::EnableAll
+                                      : operation == "disable_all"        ? Selection::CameraSelectionOperation::DisableAll
+                                      : operation == "invert"             ? Selection::CameraSelectionOperation::Invert
+                                      : operation == "random"             ? Selection::CameraSelectionOperation::Random
+                                      : operation == "every_n"            ? Selection::CameraSelectionOperation::EveryN
+                                      : operation == "distinct"           ? Selection::CameraSelectionOperation::Distinct
+                                      : operation == "blurry"             ? Selection::CameraSelectionOperation::Blurry
+                                      : operation == "cropbox_visibility" ? Selection::CameraSelectionOperation::CropBoxVisibility
+                                                                          : Selection::CameraSelectionOperation::Random;
+                    if (operation != "enable_all" && operation != "disable_all" && operation != "invert" &&
+                        operation != "random" && operation != "every_n" && operation != "distinct" && operation != "cropbox_visibility" && operation != "blurry")
+                        return mcp::invalid_argument_result("Unsupported camera selection operation", "operation");
+                    const auto group_id = scene.getNodeIdByName(args.value("camera_group", ""));
+                    const auto* group = scene.getNodeById(group_id);
+                    if (!group || group->type != core::NodeType::CAMERA_GROUP)
+                        return mcp::invalid_argument_result(LOC("scene.camera_selection_group_required"), "camera_group");
+                    core::NodeId cropbox_id = core::NULL_NODE;
+                    if (type == Selection::CameraSelectionOperation::CropBoxVisibility) {
+                        cropbox_id = scene.getNodeIdByName(args.value("cropbox", ""));
+                        const auto* cropbox = scene.getNodeById(cropbox_id);
+                        if (!cropbox || !cropbox->cropbox)
+                            return mcp::invalid_argument_result("A valid crop box is required", "cropbox");
+                    }
+                    const auto handle = gui->asyncTasks().startCameraSelection({.operation = type,
+                                                                                .percentage = args.value("percentage", 25.0F),
+                                                                                .every_n = args.value("every_n", 2),
+                                                                                .overlap = args.value("overlap", 65.0F),
+                                                                                .coverage = args.value("coverage", 40.0F),
+                                                                                .sharpness_threshold = args.value("sharpness_threshold", 10.0),
+                                                                                .camera_group_id = group_id,
+                                                                                .cropbox_id = cropbox_id});
+                    if (!handle)
+                        return json{{"error", std::string(handle.error().user_message())}};
+                    return json{{"job_id", "camera.selection"}, {"handle", handle->id}, {"operation", operation}};
+                });
+            });
+        registry.register_tool(
+            McpTool{
+                .name = "camera_group.remove_disabled",
+                .description = "Remove disabled direct cameras from a camera group in one undoable operation",
+                .input_schema = {.type = "object", .properties = json{{"camera_group", {{"type", "string"}}}}, .required = {"camera_group"}},
+                .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .destructive = true, .user_visible = true}},
+            [viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
+                    auto* const scene_manager = viewer_impl->getSceneManager();
+                    if (!scene_manager)
+                        return json{{"error", "Scene manager not initialized"}};
+                    const auto group_id = scene_manager->getScene().getNodeIdByName(args.at("camera_group").get<std::string>());
+                    const auto* const group = scene_manager->getScene().getNodeById(group_id);
+                    if (!group || group->type != core::NodeType::CAMERA_GROUP)
+                        return mcp::invalid_argument_result(LOC("scene.camera_selection_group_required"), "camera_group");
+                    const auto removal = scene_manager->removeDisabledCamerasWithResult(group_id);
+                    if (!removal)
+                        return json{{"error", lfs::format_for_developer(removal.error())}};
+                    return json{{"removed", *removal}};
+                });
+            });
+        registry.register_tool(
+            McpTool{.name = "scene.generate_collision",
+                    .description = "Voxelize exactly one selected loaded splat into a new undoable collision node; observe collision.main",
+                    .input_schema = {.type = "object", .properties = json{{"voxel_size", {{"type", "number"}}}, {"opacity", {{"type", "number"}}}, {"auto_resolution", {{"type", "boolean"}}}, {"cleanup", {{"type", "boolean"}}}, {"max_gaussian_area", {{"type", "number"}}}}, .required = {}},
+                    .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
+            [viewer, viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer, [viewer_impl, args]() -> json {
+                    if (!viewer_impl->getGuiManager())
+                        throw std::runtime_error("GUI manager is not initialized");
+                    viewer_impl->getGuiManager()->asyncTasks().startCollision({.voxel_size = args.value("voxel_size", .05f), .opacity = args.value("opacity", .1f), .max_gaussian_area = args.value("max_gaussian_area", 0.f), .auto_resolution = args.value("auto_resolution", false), .cleanup = args.value("cleanup", true)});
+                    return json{{"job_id", "collision.main"}};
+                });
+            });
+        registry.register_tool(
+            McpTool{.name = "scene.export_collision",
+                    .description = "Export a collision node UUID to a voxel JSON/binary pair; caller approves replacing both files",
+                    .input_schema = {.type = "object", .properties = json{{"uuid", {{"type", "string"}}}, {"path", {{"type", "string"}}}}, .required = {"uuid", "path"}},
+                    .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
+            [viewer, viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer, [viewer_impl, args]() -> json {
+                    const auto uuid = core::Uuid::from_string(args.at("uuid").get<std::string>());
+                    if (!uuid || !viewer_impl->getGuiManager())
+                        throw std::invalid_argument("Invalid collision UUID or unavailable GUI");
+                    viewer_impl->getGuiManager()->asyncTasks().startCollisionExport(*uuid, core::utf8_to_path(args.at("path").get<std::string>()));
+                    return json{{"job_id", "collision.main"}};
+                });
+            });
 
         registry.register_tool(
             McpTool{
                 .name = "scene.load_ply",
-                .description = "Load a PLY file for viewing",
+                .description = "Load a splat file for viewing, including SSOG (.ssog, lod-meta.json)",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
-                        {"path", json{{"type", "string"}, {"description", "Path to PLY file"}}}},
+                        {"path", json{{"type", "string"}, {"description", "Path to a splat file or SSOG directory"}}}},
                     .required = {"path"}}},
             [viewer](const json& args) -> json {
-                std::filesystem::path path = args["path"].get<std::string>();
+                std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
 
                 auto result = post_and_wait(viewer, [viewer, path]() {
                     return viewer->loadPLY(path);
@@ -1980,17 +2844,286 @@ namespace lfs::app {
                 return json{{"success", true}, {"path", core::path_to_utf8(path)}};
             });
 
+        registry.register_tool(
+            McpTool{
+                .name = "project_save",
+                .description = "Append one explicit generation to the active .licht project",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json::object(),
+                    .required = {}},
+                .metadata = {
+                    .category = "project",
+                    .kind = "mutation",
+                    .runtime = "gui",
+                    .thread_affinity = "gui_thread",
+                    .long_running = true,
+                    .user_visible = true,
+                }},
+            [viewer, viewer_impl](const json&) -> json {
+                auto before = post_and_wait(
+                    viewer, [viewer] {
+                        return viewer->projectGetInfo();
+                    });
+                if (!before) {
+                    return project_error_json(
+                        before.error());
+                }
+                if (!before->path) {
+                    return project_error_json(
+                        lfs::ErrorCode::
+                            FailedPrecondition,
+                        "The active project has no path.",
+                        "Use project_save_as with a .licht destination.");
+                }
+                const auto expected_path =
+                    before->path->lexically_normal();
+                auto result = post_render_and_wait(
+                    viewer_impl, [viewer] {
+                        return viewer->projectSave(
+                            true);
+                    });
+                if (!result) {
+                    return project_error_json(
+                        result.error());
+                }
+                auto info =
+                    wait_for_project_generation(
+                        viewer,
+                        before->generation,
+                        expected_path, true);
+                return info
+                           ? project_info_json(*info)
+                           : project_error_json(
+                                 info.error());
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "project_save_as",
+                .description = "Save the active project to a new .licht path and bind that path as the master",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json{
+                        {"path", json{
+                                     {"type", "string"},
+                                     {"description", "Destination .licht path"}}}},
+                    .required = {"path"}},
+                .metadata = {
+                    .category = "project",
+                    .kind = "mutation",
+                    .runtime = "gui",
+                    .thread_affinity = "gui_thread",
+                    .long_running = true,
+                    .user_visible = true,
+                }},
+            [viewer, viewer_impl](const json& args) -> json {
+                const bool explicit_destination =
+                    !args.at("path").get<std::string>().empty();
+                const auto path =
+                    core::utf8_to_path(
+                        args.at("path")
+                            .get<std::string>());
+                auto before = post_and_wait(
+                    viewer, [viewer] {
+                        return viewer->projectGetInfo();
+                    });
+                if (!before) {
+                    return project_error_json(
+                        before.error());
+                }
+                std::error_code path_error;
+                const auto expected_path =
+                    std::filesystem::absolute(
+                        path, path_error)
+                        .lexically_normal();
+                if (path_error) {
+                    return project_error_json(
+                        lfs::ErrorCode::
+                            InvalidArgument,
+                        "The destination path could not be resolved.",
+                        path_error.message());
+                }
+                auto result = post_render_and_wait(
+                    viewer_impl, [viewer, viewer_impl, path,
+                                  explicit_destination] {
+                        return explicit_destination
+                                   ? viewer_impl->projectSaveAsExplicit(path, true)
+                                   : viewer->projectSaveAs(path, true);
+                    });
+                if (!result) {
+                    return project_error_json(
+                        result.error());
+                }
+                auto info =
+                    wait_for_project_generation(
+                        viewer,
+                        before->generation,
+                        expected_path,
+                        before->path &&
+                            before->path
+                                    ->lexically_normal() ==
+                                expected_path);
+                return info
+                           ? project_info_json(*info)
+                           : project_error_json(
+                                 info.error());
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "project_open",
+                .description = "Transactionally open a .licht project and return once its interactive shell is ready",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json{
+                        {"path", json{
+                                     {"type", "string"},
+                                     {"description", "Existing .licht project path"}}},
+                        {"discard_changes", json{{"type", "boolean"}, {"default", false}, {"description", "Explicitly authorize discarding unsaved changes only after the candidate passes Phase A"}}}},
+                    .required = {"path"}},
+                .metadata = {
+                    .category = "project",
+                    .kind = "mutation",
+                    .runtime = "gui",
+                    .thread_affinity = "gui_thread",
+                    .long_running = true,
+                    .user_visible = true,
+                }},
+            [viewer](const json& args) -> json {
+                const auto path =
+                    core::utf8_to_path(
+                        args.at("path")
+                            .get<std::string>());
+                const auto disposition =
+                    args.value(
+                        "discard_changes", false)
+                        ? vis::
+                              ProjectSwitchDisposition::
+                                  DiscardChanges
+                        : vis::
+                              ProjectSwitchDisposition::
+                                  RequireClean;
+                auto result = post_and_wait(
+                    viewer,
+                    [viewer, path, disposition] {
+                        return viewer->projectOpen(
+                            path, disposition);
+                    });
+                if (!result) {
+                    return project_error_json(
+                        result.error());
+                }
+                if (*result ==
+                    vis::ProjectOpenOutcome::
+                        RecoveryPromptPending) {
+                    return json{
+                        {"status",
+                         "recovery_decision_pending"},
+                        {"recovery_decision_pending",
+                         true},
+                    };
+                }
+                if (*result == vis::ProjectOpenOutcome::Deferred)
+                    return json{{"status", "switch_pending"}};
+                auto info = post_and_wait(
+                    viewer, [viewer] {
+                        return viewer->projectGetInfo();
+                    });
+                return info
+                           ? project_info_json(*info)
+                           : project_error_json(
+                                 info.error());
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "project_compact",
+                .description = "Verify, compact, and atomically replace the active .licht master",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json::object(),
+                    .required = {}},
+                .metadata = {
+                    .category = "project",
+                    .kind = "mutation",
+                    .runtime = "gui",
+                    .thread_affinity = "gui_thread",
+                    .long_running = true,
+                    .user_visible = true,
+                }},
+            [viewer](const json&) -> json {
+                auto started = post_and_wait(
+                    viewer, [viewer] {
+                        return viewer
+                            ->projectCompact();
+                    });
+                if (!started) {
+                    return project_error_json(
+                        started.error());
+                }
+                auto info =
+                    wait_for_project_write(
+                        viewer,
+                        "Project compaction");
+                return info
+                           ? project_info_json(*info)
+                           : project_error_json(
+                                 info.error());
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "project_get_info",
+                .description = "Read the active project path, identity, generation, dirty chapters, and hydration state",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json::object(),
+                    .required = {}},
+                .metadata = {
+                    .category = "project",
+                    .kind = "query",
+                    .runtime = "gui",
+                    .thread_affinity = "gui_thread",
+                }},
+            [viewer](const json&) -> json {
+                auto info = post_and_wait(
+                    viewer, [viewer] {
+                        return viewer->projectGetInfo();
+                    });
+                return info
+                           ? project_info_json(*info)
+                           : project_error_json(
+                                 info.error());
+            });
+
         mcp::register_shared_scene_tools(mcp::SharedSceneToolBackend{
             .runtime = "gui",
             .thread_affinity = "gui_thread",
             .load_dataset =
-                [viewer](const std::filesystem::path& path,
-                         const core::param::TrainingParameters& params) {
+                [viewer, viewer_impl](const std::filesystem::path& path,
+                                      const core::param::TrainingParameters& params) {
                     auto immediate_params = params;
                     immediate_params.dataset.data_path.clear();
-                    return post_and_wait(viewer, [viewer, params = std::move(immediate_params), path]() {
+                    return post_and_wait(viewer, [viewer, viewer_impl, params = std::move(immediate_params), path]() -> mcp::SharedSceneToolBackend::LoadDatasetHandler::result_type {
+                        // Admission must precede parameter changes and trainer teardown.
+                        if (const auto* trainer = viewer_impl->getTrainerManager();
+                            trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())) {
+                            return std::unexpected("Cannot load a dataset while training is active or stopping. Stop training and wait for completion first.");
+                        }
+                        using DatasetLoad = mcp::SharedSceneToolBackend::DatasetLoad;
+                        auto* gui = viewer_impl->getGuiManager();
+                        if (gui && gui->asyncTasks().canCancelDatasetImport())
+                            return std::unexpected("A synchronized dataset import is already pending.");
+                        if (training::is_synchronized_colmap_capture_manifest(path)) {
+                            if (!gui || !gui->asyncTasks().queueSynchronizedColmapImport(path, params))
+                                return std::unexpected("Could not start synchronized dataset import.");
+                            return DatasetLoad::Queued;
+                        }
                         viewer->setParameters(params);
-                        return viewer->loadDataset(path);
+                        if (auto loaded = viewer->loadDataset(path); !loaded)
+                            return std::unexpected(std::move(loaded).error());
+                        return DatasetLoad::Completed;
                     });
                 },
             .load_checkpoint =
@@ -1999,42 +3132,75 @@ namespace lfs::app {
                         return viewer->loadCheckpointForTraining(path);
                     });
                 },
-            .save_checkpoint =
-                [viewer](const std::optional<std::filesystem::path>& path)
-                -> std::expected<std::filesystem::path, std::string> {
-                return post_and_wait(viewer, [viewer, path]() {
-                    return viewer->saveCheckpoint(path);
-                });
-            },
             .save_ply =
-                [viewer](const std::filesystem::path& path) {
-                    return post_and_wait(viewer, [viewer, path]() -> std::expected<void, std::string> {
+                [viewer](const std::filesystem::path& path, const bool include_provenance) {
+                    return post_and_wait(viewer, [viewer, path, include_provenance]() -> std::expected<void, std::string> {
                         auto& scene = viewer->getScene();
                         auto* model = scene.getTrainingModel();
                         if (!model)
                             return std::unexpected("No model to save");
 
-                        io::PlySaveOptions options{.output_path = path, .binary = true};
-                        auto result = io::save_ply(*model, options);
+                        const auto stamp = include_provenance
+                                               ? (viewer->getSceneManager()
+                                                      ? make_gui_export_stamp(*viewer->getSceneManager())
+                                                      : core::make_provenance_stamp())
+                                               : core::make_minimal_provenance_stamp();
+
+                        // Copies without the noise infill and cropped with "Crop to ROI at end" on; the model stays whole so
+                        // a stopped run can resume.
+                        const auto without_noise = training::without_noise_infill(*model);
+                        const core::SplatData* exported = without_noise ? &*without_noise : model;
+                        std::optional<core::SplatData> cropped;
+                        const auto* const trainer_manager =
+                            viewer->getSceneManager() ? viewer->getSceneManager()->getTrainerManager() : nullptr;
+                        if (const auto crop = trainer_manager ? trainer_manager->exportCropBox() : std::nullopt)
+                            cropped = training::crop_copy_to_training_cropbox(*exported, *crop);
+                        if (cropped && cropped->size() == 0)
+                            return std::unexpected("No splat lies inside the crop box or polygon");
+
+                        io::PlySaveOptions options{.output_path = path, .binary = true, .provenance = stamp};
+                        auto result = io::save_ply(cropped ? *cropped : *exported, options);
                         if (!result)
                             return std::unexpected(result.error().message);
                         return {};
                     });
                 },
             .start_training =
-                [viewer]() {
-                    return post_and_wait(viewer, [viewer]() {
+                [viewer, viewer_impl]() {
+                    // The GUI hop only acknowledges Starting. MCP keeps its
+                    // historical start contract by waiting for worker-side
+                    // initialization before returning to the caller.
+                    auto result = post_and_wait(viewer, [viewer]() {
                         return viewer->startTraining();
                     });
+                    if (result) {
+                        if (auto initialized = viewer_impl->getTrainerManager()->waitForInitialization();
+                            !initialized) {
+                            result = std::unexpected(lfs::format_for_developer(initialized.error()));
+                        }
+                    }
+                    return result;
                 },
             .render_capture =
-                [viewer](std::optional<int> camera_index, int width, int height) {
-                    return post_and_wait(viewer, [viewer, camera_index, width, height]() {
-                        if (camera_index)
-                            return render_scene_to_base64(viewer->getScene(), *camera_index, width, height);
-                        return capture_live_viewport_to_base64(viewer, width, height);
-                    });
-                },
+                [viewer](std::optional<int> camera_index, int width, int height) -> lfs::Result<std::string> {
+                const auto render = [viewer, camera_index, width, height] {
+                    return lfs::from_legacy_expected(
+                        camera_index ? render_dataset_camera_to_base64(viewer, *camera_index, width, height)
+                                     : capture_live_viewport_to_base64(viewer, width, height),
+                        lfs::LegacyErrorContext{
+                            .code = lfs::ErrorCode::FailedPrecondition,
+                            .domain = lfs::ErrorDomain::MCP,
+                            .operation = "Capture scene",
+                            .source = LFS_SOURCE_SITE_CURRENT(),
+                        });
+                };
+                // The window-crop fallback needs an active GUI frame.
+                if (!camera_index)
+                    return capture_after_gui_render(viewer, render, true);
+                return draw_with_viewport_shaders(
+                    viewer, [viewer](auto draw) { return capture_after_gui_render(viewer, std::move(draw)); }, render,
+                    [viewer, camera_index] { return dataset_camera_frame(viewer, *camera_index); }, true);
+            },
             .gaussian_count =
                 [viewer]() -> std::expected<int64_t, std::string> {
                 return post_and_wait(viewer, [viewer]() -> std::expected<int64_t, std::string> {
@@ -2047,15 +3213,102 @@ namespace lfs::app {
                 return trainer_manager ? trainer_manager->lastTrainingError() : std::nullopt;
             }});
 
+        // CommandCenter's generated session.pause/stop only set trainer flags. A
+        // checkpoint-installed trainer has no worker yet, so route GUI MCP pause
+        // and stop through TrainerManager. session.resume keeps the canResume()
+        // guard (resume-only; training.start starts a fresh run) then goes through
+        // VisualizerImpl::startTraining so a paused ungranted trainer shares the
+        // training.start save-grant gate.
+        registry.register_tool(
+            McpTool{
+                .name = "session.pause",
+                .description = "Pause training in the current runtime",
+                .input_schema = {.type = "object", .properties = json::object(), .required = {}},
+                .metadata = mcp::McpToolMetadata{
+                    .category = "training",
+                    .kind = "command",
+                    .runtime = "gui",
+                    .thread_affinity = "gui_thread",
+                }},
+            [viewer_impl](const json&) -> json {
+                auto result = post_and_wait(viewer_impl, [viewer_impl]() -> std::expected<void, std::string> {
+                    auto* const trainer_manager = viewer_impl->getTrainerManager();
+                    if (!trainer_manager)
+                        return std::unexpected("Trainer manager is not initialized");
+                    if (!trainer_manager->canPause())
+                        return std::unexpected(std::string(trainer_manager->getActionBlockedReason(
+                            vis::TrainingAction::Pause)));
+                    trainer_manager->pauseTraining();
+                    return {};
+                });
+                if (!result)
+                    return json{{"error", result.error()}};
+                return json{{"success", true}, {"operation", "session.pause"}};
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "session.resume",
+                .description = "Resume training in the current runtime",
+                .input_schema = {.type = "object", .properties = json::object(), .required = {}},
+                .metadata = mcp::McpToolMetadata{
+                    .category = "training",
+                    .kind = "command",
+                    .runtime = "gui",
+                    .thread_affinity = "gui_thread",
+                }},
+            [viewer_impl](const json&) -> json {
+                auto result = post_and_wait(viewer_impl, [viewer_impl]() -> std::expected<void, std::string> {
+                    auto* const trainer_manager = viewer_impl->getTrainerManager();
+                    if (!trainer_manager)
+                        return std::unexpected("Trainer manager is not initialized");
+                    if (!trainer_manager->canResume())
+                        return std::unexpected(std::string(trainer_manager->getActionBlockedReason(
+                            vis::TrainingAction::Resume)));
+                    return viewer_impl->startTraining();
+                });
+                if (!result)
+                    return json{{"error", result.error()}};
+                return json{{"success", true}, {"operation", "session.resume"}};
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "session.request_stop",
+                .description = "Stop training in the current runtime",
+                .input_schema = {.type = "object", .properties = json::object(), .required = {}},
+                .metadata = mcp::McpToolMetadata{
+                    .category = "training",
+                    .kind = "command",
+                    .runtime = "gui",
+                    .thread_affinity = "gui_thread",
+                }},
+            [viewer_impl](const json&) -> json {
+                auto result = post_and_wait(viewer_impl, [viewer_impl]() -> std::expected<void, std::string> {
+                    auto* const trainer_manager = viewer_impl->getTrainerManager();
+                    if (!trainer_manager)
+                        return std::unexpected("Trainer manager is not initialized");
+                    if (!trainer_manager->canStop())
+                        return std::unexpected(std::string(trainer_manager->getActionBlockedReason(
+                            vis::TrainingAction::Stop)));
+                    trainer_manager->stopTraining();
+                    return {};
+                });
+                if (!result)
+                    return json{{"error", result.error()}};
+                return json{{"success", true}, {"operation", "session.request_stop"}};
+            });
+
         registry.register_tool(
             McpTool{
                 .name = "render.capture_window",
-                .description = "Capture the current composited app window. Unlike render_capture without camera_index, this includes the full window, including panels, toolbars, and GUI overlays.",
+                .description = "Capture the current composited app window, including panels, toolbars, and GUI overlays. Pass panel_id to capture an open native floating panel window instead.",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
-                        {"width", json{{"type", "integer"}, {"description", "Optional output width; preserves aspect ratio when height is omitted"}}},
-                        {"height", json{{"type", "integer"}, {"description", "Optional output height; preserves aspect ratio when width is omitted"}}}},
+                        {"width", json{{"type", "integer"}, {"minimum", 1}, {"maximum", mcp::MAX_CAPTURE_DIMENSION}, {"description", "Optional output width; preserves aspect ratio when height is omitted"}}},
+                        {"height", json{{"type", "integer"}, {"minimum", 1}, {"maximum", mcp::MAX_CAPTURE_DIMENSION}, {"description", "Optional output height; preserves aspect ratio when width is omitted"}}},
+                        {"panel_id", json{{"type", "string"}, {"description", "Optional native floating panel id; the panel must be open and not minimized"}}}},
                     .required = {}},
                 .metadata = mcp::McpToolMetadata{
                     .category = "render",
@@ -2067,11 +3320,55 @@ namespace lfs::app {
                 const int width = args.value("width", 0);
                 const int height = args.value("height", 0);
 
-                auto result = capture_after_gui_render(viewer, [viewer, width, height]() {
-                    return capture_full_window_to_base64(viewer, width, height);
-                });
+                const auto panel_id = args.value("panel_id", std::string{});
+                auto result = [&]() -> lfs::Result<std::string> {
+                    if (panel_id.empty())
+                        return lfs::from_legacy_expected(
+                            capture_after_gui_render(viewer, [viewer, width, height]() { return capture_full_window_to_base64(viewer, width, height); }, true), lfs::LegacyErrorContext{
+                                                                                                                                                                    .code = lfs::ErrorCode::Unavailable,
+                                                                                                                                                                    .domain = lfs::ErrorDomain::MCP,
+                                                                                                                                                                    .operation = "Capture composited app window",
+                                                                                                                                                                    .source = LFS_SOURCE_SITE_CURRENT(),
+                                                                                                                                                                });
+                    auto promise = std::make_shared<std::promise<lfs::Result<vis::VulkanContext::WindowCapture>>>();
+                    auto future = promise->get_future();
+                    const auto accepted = capture_after_gui_render(viewer, [viewer, panel_id, promise]() -> lfs::Result<bool> {
+                        auto* impl = dynamic_cast<vis::VisualizerImpl*>(viewer);
+                        auto* gui = impl ? impl->getGuiManager() : nullptr;
+                        return gui && gui->requestNativeWindowCapture(panel_id, [promise](auto capture) {
+                            promise->set_value(std::move(capture));
+                        });
+                    });
+                    if (!accepted)
+                        return accepted.error();
+                    if (!*accepted)
+                        return lfs::make_error(lfs::ErrorInit{
+                            .code = lfs::ErrorCode::Unavailable,
+                            .domain = lfs::ErrorDomain::MCP,
+                            .user_message = "Native panel window is unavailable, minimized, or already being captured",
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        });
+                    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+                        return lfs::make_error(lfs::ErrorInit{
+                            .code = lfs::ErrorCode::DeadlineExceeded,
+                            .domain = lfs::ErrorDomain::MCP,
+                            .user_message = "Native window capture timed out",
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        });
+                    auto capture = future.get();
+                    if (!capture)
+                        return capture.error();
+                    return lfs::from_legacy_expected(
+                        mcp::encode_pixels_to_base64(capture->rgba.data(), capture->width, capture->height, 4, width, height),
+                        lfs::LegacyErrorContext{
+                            .code = lfs::ErrorCode::Internal,
+                            .domain = lfs::ErrorDomain::MCP,
+                            .operation = "Encode native panel window capture",
+                            .source = LFS_SOURCE_SITE_CURRENT(),
+                        });
+                }();
                 if (!result)
-                    return json{{"error", result.error()}};
+                    return json{{"error", lfs::format_for_developer(result.error())}};
 
                 return json{
                     {"success", true},
@@ -2086,7 +3383,7 @@ namespace lfs::app {
                 .description = "Get the current interactive viewport camera state",
                 .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
             [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl]() -> json {
                     const auto info = vis::get_current_view_info();
                     if (!info)
                         return json{{"error", "Viewport camera bridge is not available"}};
@@ -2094,6 +3391,8 @@ namespace lfs::app {
                 });
             });
 
+        const float camera_fov_min = lfs::rendering::focalLengthToVFov(lfs::rendering::MAX_FOCAL_LENGTH_MM);
+        const float camera_fov_max = lfs::rendering::focalLengthToVFov(lfs::rendering::MIN_FOCAL_LENGTH_MM);
         registry.register_tool(
             McpTool{
                 .name = "camera.set_view",
@@ -2101,30 +3400,40 @@ namespace lfs::app {
                 .input_schema = {
                     .type = "object",
                     .properties = json{
-                        {"eye", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Camera eye position [x,y,z]"}}},
-                        {"target", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Camera target/pivot position [x,y,z]"}}},
-                        {"up", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional up vector [x,y,z], defaults to [0,1,0]"}}},
+                        {"eye", number_array_schema(3, "Camera eye position [x,y,z]")},
+                        {"target", number_array_schema(3, "Camera target/pivot position [x,y,z]")},
+                        {"up", number_array_schema(3, "Optional up vector [x,y,z], defaults to [0,1,0]")},
                         {"fov_degrees", json{{"type", "number"}, {"description", "Optional vertical field of view in degrees"}}}},
                     .required = {"eye", "target"}}},
-            [viewer_impl](const json& args) -> json {
+            [viewer_impl, camera_fov_min, camera_fov_max](const json& args) -> json {
                 auto eye = optional_vec3_arg(args, "eye");
                 if (!eye)
-                    return json{{"error", eye.error()}};
+                    return mcp::invalid_argument_result(eye.error(), "eye");
                 auto target = optional_vec3_arg(args, "target");
                 if (!target)
-                    return json{{"error", target.error()}};
+                    return mcp::invalid_argument_result(target.error(), "target");
                 auto up = optional_vec3_arg(args, "up");
                 if (!up)
-                    return json{{"error", up.error()}};
+                    return mcp::invalid_argument_result(up.error(), "up");
                 if (!eye->has_value() || !target->has_value())
-                    return json{{"error", "Fields 'eye' and 'target' must be provided"}};
+                    return mcp::invalid_argument_result("Fields 'eye' and 'target' must be provided", "eye");
+                if (auto error = view_vectors_error(**eye, **target))
+                    return mcp::invalid_argument_result(*error, "eye");
 
                 const glm::vec3 up_value = up->value_or(glm::vec3(0.0f, 1.0f, 0.0f));
-                const std::optional<float> fov = args.contains("fov_degrees")
-                                                     ? std::optional<float>(args["fov_degrees"].get<float>())
-                                                     : std::nullopt;
+                std::optional<float> fov;
+                bool fov_was_clamped = false;
+                if (args.contains("fov_degrees")) {
+                    const float requested_fov = args["fov_degrees"].get<float>();
+                    if (!std::isfinite(requested_fov) || requested_fov <= 0.0f || requested_fov >= 180.0f) {
+                        return mcp::invalid_argument_result(
+                            LOC("runtime.camera_fov_out_of_range"), "fov_degrees");
+                    }
+                    fov_was_clamped = requested_fov < camera_fov_min || requested_fov > camera_fov_max;
+                    fov = std::clamp(requested_fov, camera_fov_min, camera_fov_max);
+                }
 
-                return post_and_wait(viewer_impl, [eye = **eye, target = **target, up_value, fov]() -> json {
+                return post_and_wait(viewer_impl, [eye = **eye, target = **target, up_value, fov, fov_was_clamped]() -> json {
                     vis::apply_set_view(vis::SetViewParams{
                         .eye = {eye.x, eye.y, eye.z},
                         .target = {target.x, target.y, target.z},
@@ -2134,9 +3443,14 @@ namespace lfs::app {
                         vis::apply_set_fov(*fov);
 
                     const auto info = vis::get_current_view_info();
-                    if (!info)
-                        return json{{"success", true}};
-                    return view_info_json(*info);
+                    json result = info ? view_info_json(*info) : json{{"success", true}};
+                    if (fov) {
+                        result["fov_degrees"] = *fov;
+                        result["fov_clamped"] = fov_was_clamped;
+                        if (fov_was_clamped)
+                            result["warning"] = LOCF("runtime.camera_fov_clamped", *fov);
+                    }
+                    return result;
                 });
             });
 
@@ -2146,7 +3460,7 @@ namespace lfs::app {
                 .description = "Reset the interactive viewport camera to its saved home position",
                 .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
             [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl]() -> json {
                     core::events::cmd::ResetCamera{}.emit();
                     const auto info = vis::get_current_view_info();
                     if (!info)
@@ -2219,6 +3533,7 @@ namespace lfs::app {
                     }
 
                     core::events::cmd::GoToCamView{.cam_id = target->camera_uid}.emit();
+                    viewer_impl->projectMarkSessionChapterCommitted("VIEW");
                     return json{{"success", true}, {"camera", camera_node_json(scene, *target)}};
                 });
             });
@@ -2229,7 +3544,7 @@ namespace lfs::app {
                 .description = "Inspect the shared undo/redo history state",
                 .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
             [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl]() -> json {
                     return history_json();
                 });
             });
@@ -2240,7 +3555,7 @@ namespace lfs::app {
                 .description = "List the full undo and redo stacks for the shared history service",
                 .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
             [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl]() -> json {
                     auto payload = history_json();
                     payload["performed"] = "list";
                     return payload;
@@ -2307,7 +3622,9 @@ namespace lfs::app {
                 .input_schema = {.type = "object", .properties = json::object(), .required = {}},
                 .metadata = {.category = "history", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread"}},
             [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl]() -> json {
+                    if (auto* const scene_manager = viewer_impl->getSceneManager())
+                        scene_manager->completePendingSelectionCounts();
                     const auto result = vis::op::undoHistory().undo();
                     auto payload = history_json();
                     append_history_result(payload, result);
@@ -2323,7 +3640,9 @@ namespace lfs::app {
                 .input_schema = {.type = "object", .properties = json::object(), .required = {}},
                 .metadata = {.category = "history", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread"}},
             [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl]() -> json {
+                    if (auto* const scene_manager = viewer_impl->getSceneManager())
+                        scene_manager->completePendingSelectionCounts();
                     const auto result = vis::op::undoHistory().redo();
                     auto payload = history_json();
                     append_history_result(payload, result);
@@ -2346,7 +3665,9 @@ namespace lfs::app {
             [viewer_impl](const json& args) -> json {
                 const auto stack = args.value("stack", std::string{});
                 const auto count = static_cast<size_t>(std::max<int64_t>(1, args.value("count", 1)));
-                return post_and_wait(viewer_impl, [stack, count]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, stack, count]() -> json {
+                    if (auto* const scene_manager = viewer_impl->getSceneManager())
+                        scene_manager->completePendingSelectionCounts();
                     vis::op::HistoryResult result;
                     if (stack == "undo") {
                         result = vis::op::undoHistory().undoMultiple(count);
@@ -2400,6 +3721,20 @@ namespace lfs::app {
                 });
             });
 
+        json scene_upscaler_backend_enum = json::array();
+        json scene_upscaler_preset_enum = json::array();
+        for (const auto& descriptor : vis::sceneUpscalerDescriptors()) {
+            scene_upscaler_backend_enum.push_back(std::string(descriptor.id));
+            for (const auto& preset : descriptor.presets) {
+                const std::string preset_id(preset.id);
+                if (std::find(scene_upscaler_preset_enum.begin(),
+                              scene_upscaler_preset_enum.end(),
+                              preset_id) == scene_upscaler_preset_enum.end()) {
+                    scene_upscaler_preset_enum.push_back(preset_id);
+                }
+            }
+        }
+
         registry.register_tool(
             McpTool{
                 .name = "render.settings.set",
@@ -2409,16 +3744,28 @@ namespace lfs::app {
                     .properties = json{
                         {"focal_length_mm", json{{"type", "number"}}},
                         {"render_scale", json{{"type", "number"}}},
+                        {"scene_upscaler", json{{"type", "string"}, {"enum", scene_upscaler_backend_enum}}},
+                        {"scene_upscaler_preset", json{{"type", "string"}, {"enum", scene_upscaler_preset_enum}}},
                         {"background_color", json{{"type", "array"}, {"items", json{{"type", "number"}}}}},
                         {"environment_mode", json{{"type", "integer"}}},
                         {"environment_map_path", json{{"type", "string"}}},
                         {"environment_exposure", json{{"type", "number"}}},
                         {"environment_rotation_degrees", json{{"type", "number"}}},
                         {"raster_backend", json{{"type", "string"}, {"enum", json::array({"3dgs", "3dgut"})}}},
+                        {"transparency_mode", json{{"type", "string"}, {"enum", json::array({"alpha_blend", "stochastic", "steady_splats"})}}},
+                        {"stochastic_max_frames", json{{"type", "integer"}, {"minimum", 1}, {"maximum", 1024}}},
                         {"antialiasing", json{{"type", "boolean"}}},
                         {"show_grid", json{{"type", "boolean"}}},
                         {"show_camera_frustums", json{{"type", "boolean"}}},
+                        {"hide_disabled_camera_frustums", json{{"type", "boolean"}}},
                         {"point_cloud_mode", json{{"type", "boolean"}}},
+                        {vis::RenderSettingsProxy::ISOLATION_PROPERTY, json{{"type", "boolean"}}},
+                        {"selection_outline", json{{"type", "boolean"}}},
+                        {"selection_outline_holes", json{{"type", "boolean"}}},
+                        {"selection_outline_color", json{{"type", "array"}, {"items", json{{"type", "number"}, {"minimum", 0}, {"maximum", 1}}}, {"minItems", 3}, {"maxItems", 3}}},
+                        {"selection_outline_opacity", json{{"type", "number"}, {"minimum", 0}, {"maximum", 1}}},
+                        {"selection_outline_width", json{{"type", "number"}, {"minimum", 1}, {"maximum", 12}}},
+                        {"selection_outline_threshold", json{{"type", "number"}, {"minimum", 0.05}, {"maximum", 0.95}}},
                         {"show_crop_box", json{{"type", "boolean"}}},
                         {"use_crop_box", json{{"type", "boolean"}}},
                         {"show_ellipsoid", json{{"type", "boolean"}}},
@@ -2435,7 +3782,13 @@ namespace lfs::app {
                     if (auto result = apply_render_settings_patch(args, *settings); !result)
                         return json{{"error", result.error()}};
 
-                    vis::update_render_settings(*settings);
+                    try {
+                        vis::update_render_settings(*settings);
+                    } catch (const std::invalid_argument& error) {
+                        return mcp::invalid_argument_result(error.what(), "environment_map_path");
+                    }
+                    if (args.size() != 1 || !vis::RenderSettingsProxy::isViewportOnly(args.begin().key()))
+                        viewer_impl->projectMarkSessionChapterCommitted("VIEW");
 
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     auto* const rendering_manager = viewer_impl->getRenderingManager();
@@ -2483,6 +3836,135 @@ namespace lfs::app {
 
         registry.register_tool(
             McpTool{
+                .name = "training.params.get",
+                .description = "Read the training parameters for the next run, with type, range, options and whether each is advanced or applies live",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json{{"advanced_only", json{{"type", "boolean"}}}},
+                    .required = {}}},
+            [viewer_impl](const json& args) -> json {
+                const bool advanced_only = args.value("advanced_only", false);
+                return post_and_wait(viewer_impl, [viewer_impl, advanced_only]() -> json {
+                    auto* const params = viewer_impl->getParameterManager();
+                    if (!params)
+                        return json{{"error", "Training parameters are not available"}};
+                    return optimization_params_json(params->copyActiveParams(), advanced_only, viewer_impl->getTrainerManager());
+                });
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "training.params.set",
+                .description = "Set training parameters by id, e.g. {\"values\": {\"thin_structure_weight\": 1.0}}. Options are passed by name. Live-update parameters also change a running training",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json{{"values", json{{"type", "object"}}}},
+                    .required = {"values"}}},
+            [viewer_impl](const json& args) -> json {
+                if (!args.contains("values") || !args["values"].is_object() || args["values"].empty())
+                    return json{{"error", "values must be a non-empty object of parameter ids"}};
+                const json values = args["values"];
+                return post_and_wait(viewer_impl, [viewer_impl, values]() -> json {
+                    auto* const params = viewer_impl->getParameterManager();
+                    if (!params)
+                        return json{{"error", "Training parameters are not available"}};
+                    auto& registry = core::prop::PropertyRegistry::instance();
+
+                    struct Change {
+                        core::prop::PropertyMeta meta;
+                        std::any value;
+                    };
+                    std::vector<Change> changes;
+                    std::optional<std::string> strategy;
+                    for (const auto& [id, value] : values.items()) {
+                        auto meta = registry.get_property("optimization", id);
+                        if (!meta || !meta->setter)
+                            return json{{"error", "Unknown training parameter: " + id}};
+                        if (meta->is_readonly())
+                            return json{{"error", "Training parameter is read-only: " + id}};
+                        if (id == "strategy") {
+                            if (!value.is_string() || core::param::canonical_strategy_name(value.get<std::string>()).empty())
+                                return json{{"error", "strategy must be 'mcmc', 'mrnf', or 'igs+'"}};
+                            strategy = std::string(core::param::canonical_strategy_name(value.get<std::string>()));
+                            continue;
+                        }
+                        auto converted = optimization_value_from_json(*meta, value);
+                        if (!converted)
+                            return json{{"error", converted.error().user_message()}};
+                        if (auto* trainer = viewer_impl->getTrainerManager(); trainer && trainer->isFixedTemporalProperty(id)) {
+                            if (std::any_cast<bool>(*converted))
+                                return json{{"error", std::string(LOC("training.parameters_rejected")) + " " + core::prop::property_display_name(*meta)}};
+                            continue;
+                        }
+                        changes.push_back({std::move(*meta), std::move(*converted)});
+                    }
+
+                    if (strategy) {
+                        const auto* trainer = viewer_impl->getTrainerManager();
+                        if (trainer && !trainer->canChangeStrategy(*strategy))
+                            return json{{"error", LOC("training.reset_before_strategy_change")}};
+                    }
+                    if (const auto* trainer = viewer_impl->getTrainerManager(); trainer) {
+                        auto ref = core::prop::PropertyObjectRef::cpp(&params->getActiveParams());
+                        for (const auto& change : changes) {
+                            if (change.meta.id == "iterations" &&
+                                trainer->rejectsIterationLimit(std::any_cast<size_t>(change.value))) {
+                                return json{{"error", LOC("training.iterations_must_exceed_current")}};
+                            }
+                            if (change.meta.needs_restart()) {
+                                auto current_val = change.meta.getter(ref);
+                                if (!trainer->canChangeProperty(change.meta, current_val, change.value)) {
+                                    return json{{"error", LOCF("training.reset_before_param_change", core::prop::property_display_name(change.meta))}};
+                                }
+                            }
+                        }
+                    }
+                    const auto before = params->copyActiveParams();
+                    const auto* const trainer = viewer_impl->getTrainerManager();
+                    const bool manual_temporal_edit = trainer && trainer->getTrainer() &&
+                                                      trainer->getTrainer()->isTemporalTraining() &&
+                                                      std::ranges::any_of(changes, [](const Change& change) { return change.meta.id == "iterations"; });
+                    const std::string_view manual_temporal_strategy =
+                        strategy ? std::string_view(*strategy) : std::string_view(params->getActiveStrategy());
+                    std::vector<std::any> previous;
+                    previous.reserve(changes.size());
+                    try {
+                        params->modifyActiveParams([&](auto& active) {
+                            auto candidate = strategy ? params->getCurrentParams(*strategy) : active;
+                            if (strategy && *strategy == core::param::kStrategyIGSPlus)
+                                candidate.gut = false;
+                            auto ref = core::prop::PropertyObjectRef::cpp(&candidate);
+                            for (const auto& change : changes) {
+                                previous.push_back(change.meta.getter(ref));
+                                change.meta.setter(ref, change.value);
+                            }
+                            if (auto error = candidate.validate(); !error.empty())
+                                throw std::invalid_argument(error);
+                            if (const auto* trainer = viewer_impl->getTrainerManager()) {
+                                if (auto error = trainer->validateTemporalOptimizationEdit(candidate); !error.empty())
+                                    throw std::invalid_argument(error);
+                            }
+                            if (strategy)
+                                params->setActiveStrategy(*strategy);
+                            params->getActiveParams() = std::move(candidate);
+                        },
+                                                   manual_temporal_edit ? std::optional<std::string_view>{manual_temporal_strategy} : std::nullopt);
+                    } catch (const std::invalid_argument& rejection) {
+                        return json{{"error", rejection.what()}};
+                    }
+                    if (strategy)
+                        registry.notify("optimization", "strategy", before.strategy, *strategy);
+                    for (size_t i = 0; i < changes.size(); ++i)
+                        registry.notify("optimization", changes[i].meta.id, previous[i], changes[i].value);
+
+                    auto result = optimization_params_json(params->copyActiveParams(), false, viewer_impl->getTrainerManager());
+                    result["success"] = true;
+                    return result;
+                });
+            });
+
+        registry.register_tool(
+            McpTool{
                 .name = "dataset.get_info",
                 .description = "Inspect the current dataset/training scene metadata",
                 .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
@@ -2503,20 +3985,21 @@ namespace lfs::app {
                     .type = "object",
                     .properties = json{
                         {"name", json{{"type", "string"}, {"description", "Node name"}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Durable node UUID; wins over name"}}},
                         {"visible", json{{"type", "boolean"}, {"description", "Whether the node should be visible"}}}},
-                    .required = {"name", "visible"}}},
+                    .required = {"visible"}}},
             [viewer_impl](const json& args) -> json {
-                const std::string name = args["name"].get<std::string>();
                 const bool visible = args["visible"].get<bool>();
 
-                return post_and_wait(viewer_impl, [viewer_impl, name, visible]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, visible]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
                     const auto& scene = scene_manager->getScene();
-                    const auto* const node = scene.getNode(name);
-                    if (!node)
-                        return json{{"error", "Node not found: " + name}};
+                    const auto resolved = resolve_node_reference(scene, args);
+                    if (!resolved)
+                        return json{{"error", resolved.error().message}};
+                    const auto* const node = *resolved;
 
                     core::events::cmd::SetNodeVisibilityById{
                         .node_id = node->id,
@@ -2524,7 +4007,7 @@ namespace lfs::app {
                         .emit();
                     if (const auto* const updated = scene.getNodeById(node->id))
                         return json{{"success", true}, {"node", node_summary_json(scene, *updated)}};
-                    return json{{"success", true}, {"name", name}, {"visible", visible}};
+                    return json{{"success", true}, {"name", node->name}, {"visible", visible}};
                 });
             });
 
@@ -2536,19 +4019,21 @@ namespace lfs::app {
                     .type = "object",
                     .properties = json{
                         {"name", json{{"type", "string"}, {"description", "Node name"}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Durable node UUID; wins over name"}}},
                         {"locked", json{{"type", "boolean"}, {"description", "Whether the node should be locked"}}}},
-                    .required = {"name", "locked"}}},
+                    .required = {"locked"}}},
             [viewer_impl](const json& args) -> json {
-                const std::string name = args["name"].get<std::string>();
                 const bool locked = args["locked"].get<bool>();
 
-                return post_and_wait(viewer_impl, [viewer_impl, name, locked]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, locked]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
                     const auto& scene = scene_manager->getScene();
-                    if (!scene.getNode(name))
-                        return json{{"error", "Node not found: " + name}};
+                    const auto resolved = resolve_node_reference(scene, args);
+                    if (!resolved)
+                        return json{{"error", resolved.error().message}};
+                    const std::string name = (*resolved)->name;
 
                     core::events::cmd::SetNodeLocked{.name = name, .locked = locked}.emit();
                     if (const auto* const node = scene.getNode(name))
@@ -2565,20 +4050,21 @@ namespace lfs::app {
                     .type = "object",
                     .properties = json{
                         {"old_name", json{{"type", "string"}, {"description", "Current node name"}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Durable node UUID; wins over old_name"}}},
                         {"new_name", json{{"type", "string"}, {"description", "New node name"}}}},
-                    .required = {"old_name", "new_name"}}},
+                    .required = {"new_name"}}},
             [viewer_impl](const json& args) -> json {
-                const std::string old_name = args["old_name"].get<std::string>();
                 const std::string new_name = args["new_name"].get<std::string>();
 
-                return post_and_wait(viewer_impl, [viewer_impl, old_name, new_name]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, new_name]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
                     const auto& scene = scene_manager->getScene();
-                    const auto* const node = scene.getNode(old_name);
-                    if (!node)
-                        return json{{"error", "Node not found: " + old_name}};
+                    const auto resolved = resolve_node_reference(scene, args, "old_name", "uuid");
+                    if (!resolved)
+                        return json{{"error", resolved.error().message}};
+                    const auto* const node = *resolved;
 
                     core::events::cmd::RenameNodeById{.node_id = node->id, .new_name = new_name}.emit();
                     if (const auto* const updated = scene.getNodeById(node->id);
@@ -2596,26 +4082,28 @@ namespace lfs::app {
                     .type = "object",
                     .properties = json{
                         {"name", json{{"type", "string"}, {"description", "Node to move"}}},
-                        {"parent", json{{"type", "string"}, {"description", "New parent node; omit or null for root"}}}},
-                    .required = {"name"}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Durable node UUID; wins over name"}}},
+                        {"parent", json{{"type", "string"}, {"description", "New parent node; omit or null for root"}}},
+                        {"parent_uuid", json{{"type", "string"}, {"description", "Durable parent UUID; wins over parent"}}}},
+                    .required = {}}},
             [viewer_impl](const json& args) -> json {
-                const std::string name = args["name"].get<std::string>();
-                const auto parent = optional_string_arg(args, "parent");
-
-                return post_and_wait(viewer_impl, [viewer_impl, name, parent]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
                     const auto& scene = scene_manager->getScene();
-                    const auto* const node = scene.getNode(name);
-                    if (!node)
-                        return json{{"error", "Node not found: " + name}};
+                    const auto resolved = resolve_node_reference(scene, args);
+                    if (!resolved)
+                        return json{{"error", resolved.error().message}};
+                    const auto* const node = *resolved;
+                    const std::string name = node->name;
                     core::NodeId parent_id = core::NULL_NODE;
-                    if (parent) {
-                        const auto* const parent_node = scene.getNode(*parent);
-                        if (!parent_node)
-                            return json{{"error", "Parent node not found: " + *parent}};
-                        parent_id = parent_node->id;
+                    if ((args.contains("parent_uuid") && !args["parent_uuid"].is_null()) ||
+                        (args.contains("parent") && !args["parent"].is_null())) {
+                        const auto parent = resolve_node_reference(scene, args, "parent", "parent_uuid");
+                        if (!parent)
+                            return json{{"error", parent.error().message}};
+                        parent_id = (*parent)->id;
                     }
 
                     core::events::cmd::ReparentNodeById{
@@ -2639,23 +4127,24 @@ namespace lfs::app {
                     .type = "object",
                     .properties = json{
                         {"name", json{{"type", "string"}, {"description", "Requested group name"}}},
-                        {"parent", json{{"type", "string"}, {"description", "Optional parent node name"}}}},
+                        {"parent", json{{"type", "string"}, {"description", "Optional parent node name"}}},
+                        {"parent_uuid", json{{"type", "string"}, {"description", "Optional durable parent UUID; wins over parent"}}}},
                     .required = {"name"}}},
             [viewer_impl](const json& args) -> json {
                 const std::string name = args["name"].get<std::string>();
-                const auto parent = optional_string_arg(args, "parent");
 
-                return post_and_wait(viewer_impl, [viewer_impl, name, parent]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, name]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
                     const auto& scene = scene_manager->getScene();
                     core::NodeId parent_id = core::NULL_NODE;
-                    if (parent) {
-                        const auto* const parent_node = scene.getNode(*parent);
-                        if (!parent_node)
-                            return json{{"error", "Parent node not found: " + *parent}};
-                        parent_id = parent_node->id;
+                    if ((args.contains("parent_uuid") && !args["parent_uuid"].is_null()) ||
+                        (args.contains("parent") && !args["parent"].is_null())) {
+                        const auto parent = resolve_node_reference(scene, args, "parent", "parent_uuid");
+                        if (!parent)
+                            return json{{"error", parent.error().message}};
+                        parent_id = (*parent)->id;
                     }
 
                     std::unordered_set<std::string> before;
@@ -2682,19 +4171,19 @@ namespace lfs::app {
                 .input_schema = {
                     .type = "object",
                     .properties = json{
-                        {"name", json{{"type", "string"}, {"description", "Node to duplicate"}}}},
-                    .required = {"name"}}},
+                        {"name", json{{"type", "string"}, {"description", "Node to duplicate"}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Durable node UUID; wins over name"}}}},
+                    .required = {}}},
             [viewer_impl](const json& args) -> json {
-                const std::string name = args["name"].get<std::string>();
-
-                return post_and_wait(viewer_impl, [viewer_impl, name]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
                     const auto& scene = scene_manager->getScene();
-                    const auto* const node = scene.getNode(name);
-                    if (!node)
-                        return json{{"error", "Node not found: " + name}};
+                    const auto resolved = resolve_node_reference(scene, args);
+                    if (!resolved)
+                        return json{{"error", resolved.error().message}};
+                    const auto* const node = *resolved;
 
                     std::unordered_set<std::string> before;
                     for (const auto* const node : scene.getNodes()) {
@@ -2704,10 +4193,11 @@ namespace lfs::app {
 
                     core::events::cmd::DuplicateNodeById{.node_id = node->id}.emit();
 
+                    SceneNodeCounts counts(scene);
                     json nodes = json::array();
                     for (const auto* const node : scene.getNodes()) {
                         if (node && !before.contains(node->name))
-                            nodes.push_back(node_summary_json(scene, *node));
+                            nodes.push_back(node_summary_json(scene, *node, &counts));
                     }
 
                     if (nodes.empty())
@@ -2723,34 +4213,28 @@ namespace lfs::app {
                 .input_schema = {
                     .type = "object",
                     .properties = json{
-                        {"name", json{{"type", "string"}, {"description", "Group node to merge"}}}},
-                    .required = {"name"}}},
+                        {"name", json{{"type", "string"}, {"description", "Group node to merge"}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Durable group UUID; wins over name"}}}},
+                    .required = {}}},
             [viewer_impl](const json& args) -> json {
-                const std::string name = args["name"].get<std::string>();
-
-                return post_and_wait(viewer_impl, [viewer_impl, name]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
                     const auto& scene = scene_manager->getScene();
-                    const auto* const group = scene.getNode(name);
-                    if (!group)
-                        return json{{"error", "Node not found: " + name}};
+                    const auto resolved = resolve_node_reference(scene, args);
+                    if (!resolved)
+                        return json{{"error", resolved.error().message}};
+                    const auto* const group = *resolved;
+                    const std::string name = group->name;
                     if (group->type != core::NodeType::GROUP)
                         return json{{"error", "Node is not a group: " + name}};
 
-                    std::unordered_set<std::string> before;
-                    for (const auto* const node : scene.getNodes()) {
-                        if (node)
-                            before.insert(node->name);
-                    }
-
                     core::events::cmd::MergeGroupById{.node_id = group->id}.emit();
 
-                    for (const auto* const node : scene.getNodes()) {
-                        if (node && !before.contains(node->name))
-                            return json{{"success", true}, {"node", node_summary_json(scene, *node)}};
-                    }
+                    if (const auto* const merged = scene.getNode(name);
+                        merged && merged->type == core::NodeType::SPLAT)
+                        return json{{"success", true}, {"node", node_summary_json(scene, *merged)}};
 
                     return json{{"error", "Group merge did not create a merged node"}};
                 });
@@ -2778,13 +4262,17 @@ namespace lfs::app {
                         {"path", json{{"type", "string"}, {"description", "Destination file path"}}},
                         {"node", json{{"type", "string"}, {"description", "Optional node name"}}},
                         {"nodes", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional list of node names"}}},
-                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}},
+                        {"uuids", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional durable node UUIDs; win over nodes"}}},
+                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
+                        {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
+                const bool include_provenance = args.value("include_provenance", true);
 
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
@@ -2793,17 +4281,19 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::PLY, path, sh_degree); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::PLY, path, sh_degree, include_provenance);
+                    if (!export_result)
+                        return json{{"error", export_result.error()}};
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "ply"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "ply"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::PLY, path, *export_result);
                 });
             });
 
@@ -2817,13 +4307,17 @@ namespace lfs::app {
                         {"path", json{{"type", "string"}, {"description", "Destination file path"}}},
                         {"node", json{{"type", "string"}, {"description", "Optional node name"}}},
                         {"nodes", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional list of node names"}}},
-                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}},
+                        {"uuids", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional durable node UUIDs; win over nodes"}}},
+                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
+                        {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
+                const bool include_provenance = args.value("include_provenance", true);
 
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
@@ -2832,17 +4326,81 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SOG, path, sh_degree); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SOG, path, sh_degree, include_provenance);
+                    if (!export_result)
+                        return json{{"error", export_result.error()}};
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "sog"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "sog"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::SOG, path, *export_result);
+                });
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "scene.export_ssog",
+                .description = "Export scene nodes synchronously to a PlayCanvas multi-LOD SSOG bundle or directory",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json{
+                        {"path", json{{"type", "string"}, {"description", "Destination .ssog file or directory (contains lod-meta.json)"}}},
+                        {"node", json{{"type", "string"}, {"description", "Optional node name"}}},
+                        {"nodes", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional list of node names"}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}},
+                        {"uuids", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional durable node UUIDs; win over nodes"}}},
+                        {"node_ids", json{{"type", "array"}, {"items", json{{"type", "integer"}}}, {"description", "Optional session-local node IDs"}}},
+                        {"lod_levels", json{{"type", "integer"}, {"default", 4}, {"minimum", 1}, {"maximum", 8}}},
+                        {"lod_ratio", json{{"type", "number"}, {"default", 0.5}, {"exclusiveMinimum", 0}, {"exclusiveMaximum", 1}}},
+                        {"chunk_count_k", json{{"type", "integer"}, {"default", 512}, {"minimum", 1}}},
+                        {"chunk_extent", json{{"type", "number"}, {"default", 16.0}, {"minimum", 0.01}}},
+                        {"chunk_min_k", json{{"type", "integer"}, {"default", 8}, {"minimum", 0}}},
+                        {"kmeans_iterations", json{{"type", "integer"}, {"default", 10}, {"minimum", 1}}},
+                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
+                        {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
+                    .required = {"path"}}},
+            [viewer_impl](const json& args) -> json {
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
+                const bool include_provenance = args.value("include_provenance", true);
+
+                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
+                    auto* const scene_manager = viewer_impl->getSceneManager();
+                    if (!scene_manager)
+                        return json{{"error", "Scene manager not initialized"}};
+
+                    auto node_names = resolve_export_nodes(*scene_manager, args);
+                    if (!node_names)
+                        return json{{"error", node_names.error()}};
+
+                    io::SsogSaveOptions options;
+                    options.lod_levels = args.value("lod_levels", 4);
+                    options.lod_ratio = args.value("lod_ratio", 0.5f);
+                    options.chunk_count_k = args.value("chunk_count_k", 512);
+                    options.chunk_extent = args.value("chunk_extent", 16.0f);
+                    options.chunk_min_k = args.value("chunk_min_k", 8);
+                    options.kmeans_iterations = args.value("kmeans_iterations", 10);
+                    if (!options.validate())
+                        return json{{"error", "Invalid SSOG export options"}};
+
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SSOG, path, sh_degree, include_provenance, options);
+                    if (!export_result)
+                        return json{{"error", export_result.error()}};
+
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "ssog"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::SSOG, path, *export_result);
                 });
             });
 
@@ -2856,13 +4414,17 @@ namespace lfs::app {
                         {"path", json{{"type", "string"}, {"description", "Destination file path"}}},
                         {"node", json{{"type", "string"}, {"description", "Optional node name"}}},
                         {"nodes", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional list of node names"}}},
-                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}},
+                        {"uuids", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional durable node UUIDs; win over nodes"}}},
+                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
+                        {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
+                const bool include_provenance = args.value("include_provenance", true);
 
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
@@ -2871,17 +4433,19 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SPZ, path, sh_degree); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SPZ, path, sh_degree, include_provenance);
+                    if (!export_result)
+                        return json{{"error", export_result.error()}};
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "spz"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "spz"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::SPZ, path, *export_result);
                 });
             });
 
@@ -2895,13 +4459,17 @@ namespace lfs::app {
                         {"path", json{{"type", "string"}, {"description", "Destination file path"}}},
                         {"node", json{{"type", "string"}, {"description", "Optional node name"}}},
                         {"nodes", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional list of node names"}}},
-                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}},
+                        {"uuids", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional durable node UUIDs; win over nodes"}}},
+                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
+                        {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
+                const bool include_provenance = args.value("include_provenance", true);
 
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
@@ -2910,17 +4478,19 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::USD, path, sh_degree); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::USD, path, sh_degree, include_provenance);
+                    if (!export_result)
+                        return json{{"error", export_result.error()}};
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "usd"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "usd"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::USD, path, *export_result);
                 });
             });
 
@@ -2934,13 +4504,17 @@ namespace lfs::app {
                         {"path", json{{"type", "string"}, {"description", "Destination .usdz file path"}}},
                         {"node", json{{"type", "string"}, {"description", "Optional node name"}}},
                         {"nodes", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional list of node names"}}},
-                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}},
+                        {"uuids", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional durable node UUIDs; win over nodes"}}},
+                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
+                        {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
+                const bool include_provenance = args.value("include_provenance", true);
 
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
@@ -2949,17 +4523,19 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::NUREC_USDZ, path, sh_degree); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::NUREC_USDZ, path, sh_degree, include_provenance);
+                    if (!export_result)
+                        return json{{"error", export_result.error()}};
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "usdz_nurec"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "usdz_nurec"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::NUREC_USDZ, path, *export_result);
                 });
             });
 
@@ -2973,13 +4549,17 @@ namespace lfs::app {
                         {"path", json{{"type", "string"}, {"description", "Destination file path"}}},
                         {"node", json{{"type", "string"}, {"description", "Optional node name"}}},
                         {"nodes", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional list of node names"}}},
-                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}},
+                        {"uuids", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional durable node UUIDs; win over nodes"}}},
+                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
+                        {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
+                const bool include_provenance = args.value("include_provenance", true);
 
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
@@ -2988,17 +4568,19 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::HTML_VIEWER, path, sh_degree); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::HTML_VIEWER, path, sh_degree, include_provenance);
+                    if (!export_result)
+                        return json{{"error", export_result.error()}};
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "html"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "html"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::HTML_VIEWER, path, *export_result);
                 });
             });
 
@@ -3012,13 +4594,17 @@ namespace lfs::app {
                         {"path", json{{"type", "string"}, {"description", "Destination file path"}}},
                         {"node", json{{"type", "string"}, {"description", "Optional node name"}}},
                         {"nodes", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional list of node names"}}},
-                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}},
+                        {"uuids", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional durable node UUIDs; win over nodes"}}},
+                        {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
+                        {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
+                const bool include_provenance = args.value("include_provenance", true);
 
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
@@ -3027,17 +4613,19 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::RAD, path, sh_degree); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::RAD, path, sh_degree, include_provenance);
+                    if (!export_result)
+                        return json{{"error", export_result.error()}};
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "rad"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "rad"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::RAD, path, *export_result);
                 });
             });
 
@@ -3053,7 +4641,7 @@ namespace lfs::app {
                         {"format", json{{"type", "string"}, {"description", "Output format: auto, binary, or text"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
                 const auto source_arg = optional_string_arg(args, "source_path");
                 const auto format = parse_colmap_write_format(args.value("format", "auto"));
 
@@ -3063,9 +4651,13 @@ namespace lfs::app {
                         return json{{"error", "Scene manager not initialized"}};
 
                     std::filesystem::path source_path;
+                    std::optional<vis::SceneManager::ColmapExportSource> source;
                     if (source_arg && !source_arg->empty()) {
                         source_path = *source_arg;
                     } else {
+                        source = scene_manager->getColmapExportSource();
+                        if (!source)
+                            return json{{"error", "Loaded scene has no COLMAP export source"}};
                         source_path = scene_manager->getDatasetPath();
                     }
                     if (source_path.empty()) {
@@ -3073,7 +4665,7 @@ namespace lfs::app {
                     }
 
                     if (auto result = export_colmap_reconstruction_from_scene(
-                            *scene_manager, source_path, path, format);
+                            *scene_manager, source_path, path, format, source ? &*source : nullptr);
                         !result) {
                         return json{{"error", result.error()}};
                     }
@@ -3129,7 +4721,7 @@ namespace lfs::app {
                         {"y0", json{{"type", "number"}, {"description", "Top edge Y coordinate"}}},
                         {"x1", json{{"type", "number"}, {"description", "Right edge X coordinate"}}},
                         {"y1", json{{"type", "number"}, {"description", "Bottom edge Y coordinate"}}},
-                        {"camera_index", json{{"type", "integer"}, {"description", "Camera index (default: 0)"}}},
+                        {"camera_index", json{{"type", "integer"}, {"minimum", -1}, {"description", "Camera index (default: 0)"}}},
                         {"mode", json{{"type", "string"}, {"enum", json::array({"replace", "add", "remove", "intersect"})}, {"description", "Selection mode (default: replace)"}}}},
                     .required = {"x0", "y0", "x1", "y1"}}},
             [viewer_impl](const json& args) -> json {
@@ -3144,8 +4736,9 @@ namespace lfs::app {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
-                    return selection_result_json(*scene_manager,
-                                                 scene_manager->selectRect(x0, y0, x1, y1, mode, camera_index));
+                    return selection_result_json(*scene_manager, [&] {
+                        return scene_manager->selectRect(x0, y0, x1, y1, mode, camera_index);
+                    });
                 });
             });
 
@@ -3156,8 +4749,8 @@ namespace lfs::app {
                 .input_schema = {
                     .type = "object",
                     .properties = json{
-                        {"points", json{{"type", "array"}, {"items", json{{"type", "array"}, {"items", json{{"type", "number"}}}}}, {"description", "Polygon vertices [[x0,y0], [x1,y1], ...]"}}},
-                        {"camera_index", json{{"type", "integer"}, {"description", "Camera index (default: 0)"}}},
+                        {"points", point_list_schema("Polygon vertices [[x0,y0], [x1,y1], ...]")},
+                        {"camera_index", json{{"type", "integer"}, {"minimum", -1}, {"description", "Camera index (default: 0)"}}},
                         {"mode", json{{"type", "string"}, {"enum", json::array({"replace", "add", "remove", "intersect"})}, {"description", "Selection mode (default: replace)"}}}},
                     .required = {"points"}}},
             [viewer_impl](const json& args) -> json {
@@ -3179,8 +4772,9 @@ namespace lfs::app {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
-                    return selection_result_json(*scene_manager,
-                                                 scene_manager->selectPolygon(vertex_data, mode, camera_index));
+                    return selection_result_json(*scene_manager, [&] {
+                        return scene_manager->selectPolygon(vertex_data, mode, camera_index);
+                    });
                 });
             });
 
@@ -3191,8 +4785,8 @@ namespace lfs::app {
                 .input_schema = {
                     .type = "object",
                     .properties = json{
-                        {"points", json{{"type", "array"}, {"items", json{{"type", "array"}, {"items", json{{"type", "number"}}}}}, {"description", "Lasso points [[x0,y0], [x1,y1], ...]"}}},
-                        {"camera_index", json{{"type", "integer"}, {"description", "Camera index (default: 0)"}}},
+                        {"points", point_list_schema("Lasso points [[x0,y0], [x1,y1], ...]")},
+                        {"camera_index", json{{"type", "integer"}, {"minimum", -1}, {"description", "Camera index (default: 0)"}}},
                         {"mode", json{{"type", "string"}, {"enum", json::array({"replace", "add", "remove", "intersect"})}, {"description", "Selection mode (default: replace)"}}}},
                     .required = {"points"}}},
             [viewer_impl](const json& args) -> json {
@@ -3214,8 +4808,9 @@ namespace lfs::app {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
-                    return selection_result_json(*scene_manager,
-                                                 scene_manager->selectLasso(vertex_data, mode, camera_index));
+                    return selection_result_json(*scene_manager, [&] {
+                        return scene_manager->selectLasso(vertex_data, mode, camera_index);
+                    });
                 });
             });
 
@@ -3228,7 +4823,7 @@ namespace lfs::app {
                     .properties = json{
                         {"x", json{{"type", "number"}, {"description", "X coordinate"}}},
                         {"y", json{{"type", "number"}, {"description", "Y coordinate"}}},
-                        {"camera_index", json{{"type", "integer"}, {"description", "Camera index (default: 0)"}}},
+                        {"camera_index", json{{"type", "integer"}, {"minimum", -1}, {"description", "Camera index (default: 0)"}}},
                         {"mode", json{{"type", "string"}, {"enum", json::array({"replace", "add", "remove", "intersect"})}, {"description", "Selection mode (default: replace)"}}}},
                     .required = {"x", "y"}}},
             [viewer_impl](const json& args) -> json {
@@ -3241,8 +4836,9 @@ namespace lfs::app {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
-                    return selection_result_json(*scene_manager,
-                                                 scene_manager->selectRing(x, y, mode, camera_index));
+                    return selection_result_json(*scene_manager, [&] {
+                        return scene_manager->selectRing(x, y, mode, camera_index);
+                    });
                 });
             });
 
@@ -3256,7 +4852,7 @@ namespace lfs::app {
                         {"x", json{{"type", "number"}, {"description", "X coordinate"}}},
                         {"y", json{{"type", "number"}, {"description", "Y coordinate"}}},
                         {"radius", json{{"type", "number"}, {"description", "Selection radius in pixels (default: 20)"}}},
-                        {"camera_index", json{{"type", "integer"}, {"description", "Camera index (default: 0)"}}},
+                        {"camera_index", json{{"type", "integer"}, {"minimum", -1}, {"description", "Camera index (default: 0)"}}},
                         {"mode", json{{"type", "string"}, {"enum", json::array({"replace", "add", "remove", "intersect"})}, {"description", "Selection mode (default: replace)"}}}},
                     .required = {"x", "y"}}},
             [viewer_impl](const json& args) -> json {
@@ -3270,8 +4866,9 @@ namespace lfs::app {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
-                    return selection_result_json(*scene_manager,
-                                                 scene_manager->selectBrush(x, y, radius, mode, camera_index));
+                    return selection_result_json(*scene_manager, [&] {
+                        return scene_manager->selectBrush(x, y, radius, mode, camera_index);
+                    });
                 });
             });
 
@@ -3285,7 +4882,7 @@ namespace lfs::app {
                         {"x", json{{"type", "number"}, {"description", "X coordinate"}}},
                         {"y", json{{"type", "number"}, {"description", "Y coordinate"}}},
                         {"radius", json{{"type", "number"}, {"description", "Selection radius in pixels (default: 20)"}}},
-                        {"camera_index", json{{"type", "integer"}, {"description", "Camera index (default: 0)"}}},
+                        {"camera_index", json{{"type", "integer"}, {"minimum", -1}, {"description", "Camera index (default: 0)"}}},
                         {"mode", json{{"type", "string"}, {"enum", json::array({"replace", "add", "remove", "intersect"})}, {"description", "Selection mode (default: replace)"}}}},
                     .required = {"x", "y"}}},
             [viewer_impl](const json& args) -> json {
@@ -3299,8 +4896,9 @@ namespace lfs::app {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
-                    return selection_result_json(*scene_manager,
-                                                 scene_manager->selectBrush(x, y, radius, mode, camera_index));
+                    return selection_result_json(*scene_manager, [&] {
+                        return scene_manager->selectBrush(x, y, radius, mode, camera_index);
+                    });
                 });
             });
 
@@ -3317,6 +4915,8 @@ namespace lfs::app {
                 const int max_indices = args.value("max_indices", 100000);
 
                 return post_and_wait(viewer, [viewer, max_indices]() -> json {
+                    if (auto* const scene_manager = viewer->getSceneManager())
+                        scene_manager->completePendingSelectionCounts();
                     const auto selection = vis::cap::getSelectionSnapshot(viewer->getScene(), max_indices);
                     return json{
                         {"success", true},
@@ -3363,6 +4963,7 @@ namespace lfs::app {
                         return json{{"error", "Scene manager not initialized"}};
 
                     const auto& scene = scene_manager->getScene();
+                    SceneNodeCounts counts(scene);
                     json nodes = json::array();
                     for (const auto* const node : scene.getNodes()) {
                         if (!node)
@@ -3384,7 +4985,7 @@ namespace lfs::app {
                                 break;
                             }
                         }
-                        nodes.push_back(node_summary_json(scene, *node));
+                        nodes.push_back(node_summary_json(scene, *node, &counts));
                     }
 
                     return json{{"success", true}, {"count", nodes.size()}, {"nodes", nodes}};
@@ -3403,10 +5004,11 @@ namespace lfs::app {
                         return json{{"error", "Scene manager not initialized"}};
 
                     const auto& scene = scene_manager->getScene();
+                    SceneNodeCounts counts(scene);
                     json nodes = json::array();
                     for (const auto& name : scene_manager->getSelectedNodeNames()) {
                         if (const auto* const node = scene.getNode(name))
-                            nodes.push_back(node_summary_json(scene, *node));
+                            nodes.push_back(node_summary_json(scene, *node, &counts));
                     }
 
                     return json{{"success", true}, {"count", nodes.size()}, {"nodes", nodes}};
@@ -3421,24 +5023,30 @@ namespace lfs::app {
                     .type = "object",
                     .properties = json{
                         {"name", json{{"type", "string"}, {"description", "Node name to select"}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Durable node UUID; wins over name"}}},
                         {"mode", json{{"type", "string"}, {"enum", json::array({"replace", "add"})}, {"description", "Selection update mode (default: replace)"}}}},
-                    .required = {"name"}}},
+                    .required = {}}},
             [viewer_impl](const json& args) -> json {
-                const std::string name = args["name"].get<std::string>();
                 const std::string mode = args.value("mode", "replace");
 
-                return post_and_wait(viewer_impl, [viewer_impl, name, mode]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args, mode]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
 
+                    const auto resolved = resolve_node_reference(scene_manager->getScene(), args);
+                    if (!resolved)
+                        return json{{"error", resolved.error().message}};
+                    const std::string name = (*resolved)->name;
+
                     if (auto result = vis::cap::selectNode(*scene_manager, name, mode); !result)
                         return json{{"error", result.error()}};
 
+                    SceneNodeCounts counts(scene_manager->getScene());
                     json nodes = json::array();
                     for (const auto& selected_name : scene_manager->getSelectedNodeNames()) {
                         if (const auto* const node = scene_manager->getScene().getNode(selected_name))
-                            nodes.push_back(node_summary_json(scene_manager->getScene(), *node));
+                            nodes.push_back(node_summary_json(scene_manager->getScene(), *node, &counts));
                     }
 
                     return json{{"success", true}, {"count", nodes.size()}, {"nodes", nodes}};
@@ -3452,16 +5060,24 @@ namespace lfs::app {
                 .input_schema = {
                     .type = "object",
                     .properties = json{
-                        {"node", json{{"type", "string"}, {"description", "Optional node name; defaults to the current selected node(s)"}}}},
+                        {"node", json{{"type", "string"}, {"description", "Optional node name; defaults to the current selected node(s)"}}},
+                        {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}}},
                     .required = {}}},
             [viewer_impl](const json& args) -> json {
-                const auto requested_node = optional_string_arg(args, "node");
-
-                return post_and_wait(viewer_impl, [viewer_impl, requested_node]() -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
 
+                    std::optional<std::string> requested_node;
+                    if (args.contains("uuid")) {
+                        const auto resolved = resolve_node_reference(scene_manager->getScene(), args, "node", "uuid");
+                        if (!resolved)
+                            return json{{"error", resolved.error().message}};
+                        requested_node = (*resolved)->name;
+                    } else {
+                        requested_node = optional_string_arg(args, "node");
+                    }
                     auto targets = resolve_transform_targets(*scene_manager, requested_node);
                     if (!targets)
                         return json{{"error", targets.error()}};
@@ -3483,6 +5099,9 @@ namespace lfs::app {
                 .operator_id = vis::op::BuiltinOp::TransformSet,
                 .category = "transform",
                 .description = "Set absolute visualizer-world transform components for a node or the current shared node selection",
+                .property_overrides = json{{"rotation", bounded_rotation_schema("XYZ Euler rotation in radians")},
+                                           {"translation", number_array_schema(3, "XYZ translation")},
+                                           {"scale", positive_scale_schema("XYZ scale")}},
                 .prepare = prepare_transform_set_operator,
                 .on_success = transform_operator_result,
             });
@@ -3495,6 +5114,7 @@ namespace lfs::app {
                 .category = "transform",
                 .description = "Translate a node or the current shared node selection in visualizer-world coordinates",
                 .required = {"value"},
+                .property_overrides = json{{"value", number_array_schema(3, "XYZ translation")}},
                 .prepare = prepare_transform_operator,
                 .on_success = transform_operator_result,
             });
@@ -3507,6 +5127,7 @@ namespace lfs::app {
                 .category = "transform",
                 .description = "Rotate a node or the current shared node selection by visualizer-world XYZ Euler deltas in radians",
                 .required = {"value"},
+                .property_overrides = json{{"value", bounded_rotation_schema("XYZ Euler delta in radians")}},
                 .prepare = prepare_transform_operator,
                 .on_success = transform_operator_result,
             });
@@ -3519,8 +5140,228 @@ namespace lfs::app {
                 .category = "transform",
                 .description = "Scale a node or the current shared node selection by visualizer-world XYZ factors",
                 .required = {"value"},
+                .property_overrides = json{{"value", positive_scale_schema("XYZ scale factors")}},
                 .prepare = prepare_transform_operator,
                 .on_success = transform_operator_result,
+            });
+
+        for (const bool solve_scale : {false, true}) {
+            json properties{
+                {"family", {{"type", "string"}, {"description", "AprilTag family name (default: tag36h11)"}}},
+                {"min_views", {{"type", "integer"}, {"description", "Minimum number of camera views per tag (default: 2)"}}},
+                {"min_parallax_deg", {{"type", "number"}, {"description", "Minimum ray parallax angle in degrees (default: 1.5)"}}},
+                {"max_reprojection_error_px", {{"type", "number"}, {"description", "Maximum reprojection error in pixels (default: 3.0)"}}},
+                {"max_hamming", {{"type", "integer"}, {"description", "Maximum corrected bit errors (default: 1)"}}},
+                {"min_decision_margin", {{"type", "number"}, {"description", "Minimum detector decision margin (default: 25.0)"}}},
+                {"active_cameras_only", {{"type", "boolean"}, {"description", "Scan only training-enabled cameras (default: false)"}}},
+                {"max_image_width", {{"type", "integer"}, {"description", "Optional maximum decoded image width in pixels (default: 0)"}}},
+            };
+            if (solve_scale) {
+                properties.update(json{
+                    {"constraints", {{"type", "array"}, {"description", "Array of {tag_a, tag_b, distance} constraints in real-world units"}}},
+                    {"inlier_relative_threshold", {{"type", "number"}, {"description", "RANSAC relative error threshold (default: 0.02)"}}},
+                    {"inlier_absolute_threshold", {{"type", "number"}, {"description", "Optional RANSAC absolute error floor (default: 0.0)"}}},
+                    {"min_inliers", {{"type", "integer"}, {"description", "Minimum required inlier constraints (default: 1)"}}},
+                    {"min_inlier_ratio", {{"type", "number"}, {"description", "Minimum required inlier ratio (default: 0.5)"}}},
+                    {"manifest_path", {{"type", "string"}, {"description", "Optional output file path for calibration manifest JSON"}}},
+                    {"apply_to_scene", {{"type", "boolean"}, {"description", "Apply computed scale transform to scene nodes (default: true)"}}},
+                    {"targets", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Explicit partial targets; omitted targets scale the complete scene"}}},
+                });
+            }
+            registry.register_tool(
+                McpTool{
+                    .name = solve_scale ? "transform.scale_by_apriltags" : "transform.detect_apriltags",
+                    .description = solve_scale
+                                       ? "Start an AprilTag scene calibration job; read results with runtime.job_describe for apriltag.scan"
+                                       : "Start an AprilTag detection job; read results with runtime.job_describe for apriltag.scan",
+                    .input_schema = {
+                        .type = "object",
+                        .properties = std::move(properties),
+                        .required = solve_scale ? std::vector<std::string>{"constraints"} : std::vector<std::string>{}},
+                    .metadata = {
+                        .category = "transform",
+                        .kind = "mutation",
+                        .runtime = "gui",
+                        .thread_affinity = "gui_thread",
+                        .long_running = true,
+                        .user_visible = true,
+                    }},
+                [viewer_impl, solve_scale](const json& args) -> json {
+                    return post_and_wait(viewer_impl, [viewer_impl, solve_scale, args]() -> json {
+                        if (!viewer_impl->getSceneManager())
+                            return {{"error", "Scene manager not initialized"}};
+                        auto* gui = viewer_impl->getGuiManager();
+                        if (!gui)
+                            return {{"error", "GUI manager not initialized"}};
+                        std::vector<geometry::apriltag::TagDistanceConstraint> constraints;
+                        if (solve_scale) {
+                            if (!args.contains("constraints") || !args["constraints"].is_array())
+                                return {{"error", "'constraints' must be an array of {tag_a, tag_b, distance} objects"}};
+                            for (const auto& item : args["constraints"]) {
+                                if (!item.is_object() || !item.contains("tag_a") || !item.contains("tag_b"))
+                                    return {{"error", "Each constraint must contain 'tag_a', 'tag_b', and 'distance'"}};
+                                constraints.push_back({item["tag_a"].get<int>(), item["tag_b"].get<int>(),
+                                                       item.contains("distance") ? item["distance"].get<double>() : item.value("target_distance", 0.0)});
+                            }
+                        }
+                        std::vector<std::string> targets;
+                        if (solve_scale && args.contains("targets") && args["targets"].is_array()) {
+                            for (const auto& target : args["targets"]) {
+                                if (target.is_string())
+                                    targets.push_back(target.get<std::string>());
+                            }
+                        }
+                        try {
+                            const auto request = gui->asyncTasks().startAprilTagScan(vis::aprilTagSceneScaleOptions(args),
+                                                                                     std::move(constraints), std::move(targets), solve_scale, solve_scale && args.value("apply_to_scene", true));
+                            if (!request)
+                                return {{"error", request.error()}};
+                        } catch (const std::invalid_argument& e) {
+                            return {{"error", e.what()}};
+                        }
+                        return {{"success", true}, {"started", true}, {"job_id", "apriltag.scan"}, {"resource_uri", "lichtfeld://runtime/jobs/apriltag.scan"}};
+                    });
+                });
+        }
+
+        registry.register_tool(
+            McpTool{
+                .name = "crop_volume.get",
+                .description = "Inspect the pre-training ROI or Crop, or the ROI on the active training model, by owner and role",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json{
+                        {"owner", json{{"type", "string"}, {"description", "Point cloud or active training model node name"}}},
+                        {"owner_uuid", json{{"type", "string"}, {"description", "Point cloud or active training model UUID; takes precedence over owner"}}},
+                        {"role", json{{"type", "string"}, {"enum", json::array({"roi", "crop"})}}}},
+                    .required = {"role"}},
+                .metadata = {.category = "scene", .kind = "query", .runtime = "gui", .thread_affinity = "gui_thread"}},
+            [viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
+                    auto* manager = viewer_impl->getSceneManager();
+                    if (!manager)
+                        return json{{"error", "Scene manager not initialized"}};
+                    const auto id = resolve_role_volume(*manager, args, true);
+                    if (!id)
+                        return json{{"error", std::string(id.error().user_message())}};
+                    return role_volume_json(*manager, *id);
+                });
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "crop_volume.set",
+                .description = "Edit the pre-training ROI or Crop volume without changing the other role",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json{
+                        {"owner", json{{"type", "string"}, {"description", "Point cloud node name"}}},
+                        {"owner_uuid", json{{"type", "string"}, {"description", "Point cloud UUID; takes precedence over owner"}}},
+                        {"role", json{{"type", "string"}, {"enum", json::array({"roi", "crop"})}}},
+                        {"shape", json{{"type", "string"}, {"enum", json::array({"box", "ellipsoid", "polygon"})}}},
+                        {"min", number_array_schema(3, "Box local minimum bounds")},
+                        {"max", number_array_schema(3, "Box local maximum bounds")},
+                        {"radii", number_array_schema(3, "Ellipsoid local radii")},
+                        {"translation", number_array_schema(3, "Visualizer-world translation")},
+                        {"rotation", number_array_schema(3, "Visualizer-world XYZ rotation in radians")},
+                        {"scale", number_array_schema(3, "Visualizer-world scale")},
+                        {"vertices", json{{"type", "array"}, {"items", number_array_schema(2, "Polygon local XY vertex")}}},
+                        {"half_depth", json{{"type", "number"}, {"description", "Polygon half extrusion depth"}}},
+                        {"inverse", json{{"type", "boolean"}}},
+                        {"enabled", json{{"type", "boolean"}}}},
+                    .required = {"role"}},
+                .metadata = {.category = "scene", .kind = "command", .runtime = "gui", .thread_affinity = "gui_thread"}},
+            [viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
+                    auto* manager = viewer_impl->getSceneManager();
+                    if (!manager)
+                        return json{{"error", "Scene manager not initialized"}};
+                    const auto id = resolve_role_volume(*manager, args);
+                    if (!id)
+                        return json{{"error", std::string(id.error().user_message())}};
+                    const auto result = update_role_volume(*manager, viewer_impl->getRenderingManager(), *id, args);
+                    if (!result)
+                        return json{{"error", std::string(result.error().user_message())}};
+                    return role_volume_json(*manager, *result);
+                });
+            });
+
+        registry.register_tool(
+            McpTool{
+                .name = "crop_volume.action",
+                .description = "Fit, reset, delete or apply a pre-training ROI or Crop volume by role",
+                .input_schema = {
+                    .type = "object",
+                    .properties = json{
+                        {"owner", json{{"type", "string"}, {"description", "Point cloud node name"}}},
+                        {"owner_uuid", json{{"type", "string"}, {"description", "Point cloud UUID; takes precedence over owner"}}},
+                        {"role", json{{"type", "string"}, {"enum", json::array({"roi", "crop"})}}},
+                        {"action", json{{"type", "string"}, {"enum", json::array({"fit", "reset", "delete", "apply"})}}},
+                        {"use_percentile", json{{"type", "boolean"}, {"description", "Fit to trimmed bounds"}}}},
+                    .required = {"role", "action"}},
+                .metadata = {.category = "scene", .kind = "command", .runtime = "gui", .thread_affinity = "gui_thread", .destructive = true}},
+            [viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
+                    auto* manager = viewer_impl->getSceneManager();
+                    if (!manager)
+                        return json{{"error", "Scene manager not initialized"}};
+                    const auto id = resolve_role_volume(*manager, args);
+                    if (!id)
+                        return json{{"error", std::string(id.error().user_message())}};
+                    auto& scene = manager->getScene();
+                    const auto* node = scene.getNodeById(*id);
+                    const auto uuid = node->uuid;
+                    const auto action = args.at("action").get<std::string>();
+                    auto* rendering = viewer_impl->getRenderingManager();
+                    const auto* editor = vis::services().editorOrNull();
+                    if (scene.isNodeEffectivelyLocked(*id) || (editor && editor->isToolsDisabled()) ||
+                        vis::op::operators().hasModalOperator())
+                        return json{{"error", "Crop volume editing is unavailable"}};
+                    if (action == "delete") {
+                        const auto result = lfs::from_legacy_expected(manager->removeNodeWithResult(*id), crop_role_legacy_context());
+                        if (!result)
+                            return json{{"error", std::string(result.error().user_message())}};
+                        return json{{"success", true}, {"uuid", uuid.to_string()}};
+                    }
+                    if (action == "apply") {
+                        if (node->cropRole() != core::CropRole::Secondary)
+                            return json{{"error", "The training ROI cannot be applied as a crop"}};
+                        auto* gui = viewer_impl->getGuiManager();
+                        if (!gui)
+                            return json{{"error", "GUI manager not initialized"}};
+                        // The Crop tool edits this volume whichever tool was active; applying crops the points
+                        // and removes only the Crop.
+                        manager->selectNode(*id);
+                        if (!gui->gizmo().activateCropTool(vis::cropToolIdForRole(core::CropRole::Secondary)) ||
+                            gui->gizmo().cropToolVolumeNodeId() != *id)
+                            return json{{"error", "The requested crop could not be activated"}};
+                        gui->gizmo().applyActiveCropTool();
+                        if (scene.getNodeByUuid(uuid))
+                            return json{{"error", "Crop could not be applied"}};
+                        return json{{"success", true}, {"uuid", uuid.to_string()}};
+                    }
+                    if (action != "fit" && action != "reset")
+                        return json{{"error", "Unknown crop volume action"}};
+                    const bool trimmed = args.value("use_percentile", false);
+                    lfs::Status result;
+                    if (node->cropbox) {
+                        result = lfs::from_legacy_expected(action == "fit"
+                                                               ? vis::cap::fitCropBoxToParent(*manager, rendering, *id, trimmed)
+                                                               : vis::cap::resetCropBox(*manager, rendering, *id),
+                                                           crop_role_legacy_context());
+                    } else if (node->ellipsoid) {
+                        result = lfs::from_legacy_expected(action == "fit"
+                                                               ? vis::cap::fitEllipsoidToParent(*manager, rendering, *id, trimmed)
+                                                               : vis::cap::resetEllipsoid(*manager, rendering, *id),
+                                                           crop_role_legacy_context());
+                    } else {
+                        result = action == "fit" ? vis::cap::fitCropPolygonToParent(*manager, rendering, *id, trimmed)
+                                                 : vis::cap::resetCropPolygon(*manager, rendering, *id);
+                    }
+                    if (!result)
+                        return json{{"error", std::string(result.error().user_message())}};
+                    return role_volume_json(*manager, *id);
+                });
             });
 
         registry.register_tool(
@@ -3549,7 +5390,9 @@ namespace lfs::app {
                     if (!cropbox_id)
                         return json{{"error", cropbox_id.error()}};
 
-                    return crop_box_info_json(*scene_manager, rendering_manager, *cropbox_id);
+                    scene_manager->selectNode(*cropbox_id);
+
+                    return crop_box_info_json(*scene_manager, *cropbox_id);
                 });
             });
 
@@ -3567,7 +5410,6 @@ namespace lfs::app {
 
                 return post_and_wait(viewer_impl, [viewer_impl, requested_node]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
-                    auto* const rendering_manager = viewer_impl->getRenderingManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
 
@@ -3575,7 +5417,7 @@ namespace lfs::app {
                     if (!cropbox_id)
                         return json{{"error", cropbox_id.error()}};
 
-                    return crop_box_info_json(*scene_manager, rendering_manager, *cropbox_id);
+                    return crop_box_info_json(*scene_manager, *cropbox_id);
                 });
             });
 
@@ -3587,11 +5429,11 @@ namespace lfs::app {
                     .type = "object",
                     .properties = json{
                         {"node", json{{"type", "string"}, {"description", "Optional crop box node or parent node name; defaults to the current selected crop box"}}},
-                        {"min", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional local minimum bounds"}}},
-                        {"max", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional local maximum bounds"}}},
-                        {"translation", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional local XYZ translation"}}},
-                        {"rotation", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional local XYZ Euler rotation in radians"}}},
-                        {"scale", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional local XYZ scale"}}},
+                        {"min", number_array_schema(3, "Optional local minimum bounds")},
+                        {"max", number_array_schema(3, "Optional local maximum bounds")},
+                        {"translation", number_array_schema(3, "Optional local XYZ translation")},
+                        {"rotation", number_array_schema(3, "Optional local XYZ Euler rotation in radians")},
+                        {"scale", number_array_schema(3, "Optional local XYZ scale")},
                         {"inverse", json{{"type", "boolean"}, {"description", "Invert the crop volume"}}},
                         {"enabled", json{{"type", "boolean"}, {"description", "Enable crop filtering for this crop box"}}},
                         {"show", json{{"type", "boolean"}, {"description", "Show crop boxes in the viewport"}}},
@@ -3662,7 +5504,7 @@ namespace lfs::app {
                         return json{{"error", result.error()}};
                     }
 
-                    return crop_box_info_json(*scene_manager, rendering_manager, *cropbox_id);
+                    return crop_box_info_json(*scene_manager, *cropbox_id);
                 });
             });
 
@@ -3694,7 +5536,7 @@ namespace lfs::app {
                     if (!result)
                         return json{{"error", result.error()}};
 
-                    return crop_box_info_json(*scene_manager, rendering_manager, *cropbox_id);
+                    return crop_box_info_json(*scene_manager, *cropbox_id);
                 });
             });
 
@@ -3724,7 +5566,7 @@ namespace lfs::app {
                     if (!result)
                         return json{{"error", result.error()}};
 
-                    return crop_box_info_json(*scene_manager, rendering_manager, *cropbox_id);
+                    return crop_box_info_json(*scene_manager, *cropbox_id);
                 });
             });
 
@@ -3754,7 +5596,9 @@ namespace lfs::app {
                     if (!ellipsoid_id)
                         return json{{"error", ellipsoid_id.error()}};
 
-                    return ellipsoid_info_json(*scene_manager, rendering_manager, *ellipsoid_id);
+                    scene_manager->selectNode(*ellipsoid_id);
+
+                    return ellipsoid_info_json(*scene_manager, *ellipsoid_id);
                 });
             });
 
@@ -3772,7 +5616,6 @@ namespace lfs::app {
 
                 return post_and_wait(viewer_impl, [viewer_impl, requested_node]() -> json {
                     auto* const scene_manager = viewer_impl->getSceneManager();
-                    auto* const rendering_manager = viewer_impl->getRenderingManager();
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
 
@@ -3780,7 +5623,7 @@ namespace lfs::app {
                     if (!ellipsoid_id)
                         return json{{"error", ellipsoid_id.error()}};
 
-                    return ellipsoid_info_json(*scene_manager, rendering_manager, *ellipsoid_id);
+                    return ellipsoid_info_json(*scene_manager, *ellipsoid_id);
                 });
             });
 
@@ -3792,10 +5635,10 @@ namespace lfs::app {
                     .type = "object",
                     .properties = json{
                         {"node", json{{"type", "string"}, {"description", "Optional ellipsoid node or parent node name; defaults to the current selected ellipsoid"}}},
-                        {"radii", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional ellipsoid radii"}}},
-                        {"translation", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional local XYZ translation"}}},
-                        {"rotation", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional local XYZ Euler rotation in radians"}}},
-                        {"scale", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"description", "Optional local XYZ scale"}}},
+                        {"radii", number_array_schema(3, "Optional ellipsoid radii")},
+                        {"translation", number_array_schema(3, "Optional local XYZ translation")},
+                        {"rotation", number_array_schema(3, "Optional local XYZ Euler rotation in radians")},
+                        {"scale", number_array_schema(3, "Optional local XYZ scale")},
                         {"inverse", json{{"type", "boolean"}, {"description", "Invert the ellipsoid selection volume"}}},
                         {"enabled", json{{"type", "boolean"}, {"description", "Enable ellipsoid filtering for this helper"}}},
                         {"show", json{{"type", "boolean"}, {"description", "Show ellipsoids in the viewport"}}},
@@ -3861,7 +5704,7 @@ namespace lfs::app {
                         return json{{"error", result.error()}};
                     }
 
-                    return ellipsoid_info_json(*scene_manager, rendering_manager, *ellipsoid_id);
+                    return ellipsoid_info_json(*scene_manager, *ellipsoid_id);
                 });
             });
 
@@ -3892,7 +5735,7 @@ namespace lfs::app {
                     if (auto result = fit_ellipsoid_to_parent(*scene_manager, rendering_manager, *ellipsoid_id, use_percentile); !result)
                         return json{{"error", result.error()}};
 
-                    return ellipsoid_info_json(*scene_manager, rendering_manager, *ellipsoid_id);
+                    return ellipsoid_info_json(*scene_manager, *ellipsoid_id);
                 });
             });
 
@@ -3921,257 +5764,11 @@ namespace lfs::app {
                     if (auto result = reset_ellipsoid(*scene_manager, rendering_manager, *ellipsoid_id); !result)
                         return json{{"error", result.error()}};
 
-                    return ellipsoid_info_json(*scene_manager, rendering_manager, *ellipsoid_id);
+                    return ellipsoid_info_json(*scene_manager, *ellipsoid_id);
                 });
             });
 
-        // --- Editor tools ---
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.set_code",
-                .description = "Populate the visible Python editor with code in the integrated Python console",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"code", json{{"type", "string"}, {"description", "Python code to place into the visible editor"}}},
-                        {"show_console", json{{"type", "boolean"}, {"description", "Show the Python console window (default: true)"}}}},
-                    .required = {"code"}}},
-            [viewer_impl](const json& args) -> json {
-                const std::string code = args["code"].get<std::string>();
-                const bool show_console_window = args.value("show_console", true);
-
-                return post_and_wait(viewer_impl, [code, show_console_window]() -> json {
-                    if (show_console_window)
-                        show_python_console();
-
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    auto* const editor = console.getEditor();
-                    if (!editor)
-                        return json{{"error", "Python editor not initialized"}};
-
-                    console.setEditorText(code);
-                    console.focusEditor();
-                    console.setModified(true);
-
-                    return json{
-                        {"success", true},
-                        {"chars", static_cast<int64_t>(code.size())},
-                        {"running", console.isScriptRunning()},
-                    };
-                });
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.run",
-                .description = "Run code through the integrated Python console, optionally wait for completion, and return the latest captured output",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"code", json{{"type", "string"}, {"description", "Optional Python code to set and run; defaults to current editor contents"}}},
-                        {"show_console", json{{"type", "boolean"}, {"description", "Show the Python console window (default: true)"}}},
-                        {"wait_for_completion", json{{"type", "boolean"}, {"description", "Wait for the script to finish before returning when possible (default: true)"}}},
-                        {"wait_for_output", json{{"type", "boolean"}, {"description", "Wait until output appears or the script finishes before returning (default: true)"}}},
-                        {"timeout_ms", json{{"type", "integer"}, {"description", "Maximum time to wait for completion/output before returning a partial snapshot (default: 2000)"}}},
-                        {"output_max_chars", json{{"type", "integer"}, {"description", "Maximum output characters to include in the response (default: 20000)"}}},
-                        {"output_tail", json{{"type", "boolean"}, {"description", "Return the newest output when truncating (default: true)"}}}},
-                    .required = {}}},
-            [viewer_impl](const json& args) -> json {
-                const auto code = optional_string_arg(args, "code");
-                const bool show_console_window = args.value("show_console", true);
-                const bool wait_for_completion = args.value("wait_for_completion", true);
-                const bool wait_for_output = args.value("wait_for_output", true);
-                const int timeout_ms = args.value("timeout_ms", 2000);
-                const int output_max_chars = args.value("output_max_chars", 20000);
-                const bool output_tail = args.value("output_tail", true);
-
-                auto response = post_and_wait(viewer_impl, [code, show_console_window]() -> json {
-                    if (show_console_window)
-                        show_python_console();
-
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    auto* const editor = console.getEditor();
-                    if (!editor)
-                        return json{{"error", "Python editor not initialized"}};
-                    if (console.isScriptRunning())
-                        return json{{"error", "A script is already running"}};
-
-                    std::string code_to_run;
-                    if (code) {
-                        console.setEditorText(*code);
-                        console.focusEditor();
-                        console.setModified(true);
-                        code_to_run = *code;
-                    } else {
-                        code_to_run = console.getEditorTextStripped();
-                    }
-
-                    if (code_to_run.empty())
-                        return json{{"error", "Editor is empty"}};
-
-                    console.runScriptAsync(code_to_run);
-                    return json{
-                        {"success", true},
-                        {"chars", static_cast<int64_t>(code_to_run.size())},
-                        {"running", console.isScriptRunning()},
-                    };
-                });
-
-                if (response.contains("error"))
-                    return response;
-
-                auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                auto observed = editor_output_response_json(
-                    console,
-                    wait_for_completion,
-                    wait_for_output,
-                    timeout_ms,
-                    output_max_chars,
-                    output_tail);
-                for (auto& [key, value] : observed.items()) {
-                    response[key] = std::move(value);
-                }
-
-                response["wait_for_completion"] = wait_for_completion;
-                response["wait_for_output"] = wait_for_output;
-                response["timeout_ms"] = timeout_ms;
-                return response;
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.get_code",
-                .description = "Read the current contents of the visible integrated Python editor",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"max_chars", json{{"type", "integer"}, {"description", "Maximum characters to return; defaults to no limit"}}}},
-                    .required = {}}},
-            [viewer_impl](const json& args) -> json {
-                const int max_chars = args.value("max_chars", -1);
-
-                return post_and_wait(viewer_impl, [max_chars]() -> json {
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    auto* const editor = console.getEditor();
-                    if (!editor)
-                        return json{{"error", "Python editor not initialized"}};
-
-                    std::string code = console.getEditorText();
-                    auto result = text_payload_json(code, max_chars, false);
-                    result["success"] = true;
-                    result["total_chars"] = static_cast<int64_t>(code.size());
-                    result["modified"] = console.isModified();
-                    if (!console.getScriptPath().empty())
-                        result["path"] = console.getScriptPath().string();
-                    return result;
-                });
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.get_output",
-                .description = "Read captured output from the integrated Python console output terminal",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"max_chars", json{{"type", "integer"}, {"description", "Maximum characters to return (default: 20000)"}}},
-                        {"tail", json{{"type", "boolean"}, {"description", "Return the most recent output when truncated (default: true)"}}}},
-                    .required = {}}},
-            [viewer_impl](const json& args) -> json {
-                const int max_chars = args.value("max_chars", 20000);
-                const bool tail = args.value("tail", true);
-
-                return post_and_wait(viewer_impl, [max_chars, tail]() -> json {
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    auto* const output = console.getOutputTerminal();
-                    if (!output)
-                        return json{{"error", "Python output terminal not initialized"}};
-
-                    std::string text = console.getOutputText();
-                    auto result = editor_output_json(text, max_chars, tail);
-                    result["success"] = true;
-                    result["running"] = console.isScriptRunning();
-                    return result;
-                });
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.wait",
-                .description = "Wait for the currently running editor script to finish or emit output, then return the latest output snapshot",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"wait_for_completion", json{{"type", "boolean"}, {"description", "Wait for the script to finish before returning when possible (default: true)"}}},
-                        {"wait_for_output", json{{"type", "boolean"}, {"description", "Wait until output appears or the script finishes before returning (default: true)"}}},
-                        {"timeout_ms", json{{"type", "integer"}, {"description", "Maximum time to wait before returning a partial snapshot (default: 2000)"}}},
-                        {"output_max_chars", json{{"type", "integer"}, {"description", "Maximum output characters to include in the response (default: 20000)"}}},
-                        {"output_tail", json{{"type", "boolean"}, {"description", "Return the newest output when truncating (default: true)"}}}},
-                    .required = {}}},
-            [](const json& args) -> json {
-                const bool wait_for_completion = args.value("wait_for_completion", true);
-                const bool wait_for_output = args.value("wait_for_output", true);
-                const int timeout_ms = args.value("timeout_ms", 2000);
-                const int output_max_chars = args.value("output_max_chars", 20000);
-                const bool output_tail = args.value("output_tail", true);
-
-                auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                json response{
-                    {"success", true},
-                    {"wait_for_completion", wait_for_completion},
-                    {"wait_for_output", wait_for_output},
-                    {"timeout_ms", timeout_ms},
-                };
-
-                auto observed = editor_output_response_json(
-                    console,
-                    wait_for_completion,
-                    wait_for_output,
-                    timeout_ms,
-                    output_max_chars,
-                    output_tail);
-                for (auto& [key, value] : observed.items()) {
-                    response[key] = std::move(value);
-                }
-                return response;
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.is_running",
-                .description = "Check whether the integrated Python console is currently running a script",
-                .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
-            [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    return json{
-                        {"success", true},
-                        {"running", console.isScriptRunning()},
-                        {"modified", console.isModified()},
-                    };
-                });
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.interrupt",
-                .description = "Interrupt the currently running script in the integrated Python console",
-                .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
-            [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    const bool was_running = console.isScriptRunning();
-                    if (was_running)
-                        console.interruptScript();
-
-                    return json{
-                        {"success", true},
-                        {"was_running", was_running},
-                        {"running", console.isScriptRunning()},
-                    };
-                });
-            });
+        register_editor_tools(registry, viewer_impl);
 
         // --- Event, Tensor, and Sequencer tools ---
 
@@ -4350,15 +5947,29 @@ namespace lfs::app {
                             }
                             const auto rest_coefficients =
                                 static_cast<uint32_t>(node->model->max_sh_coeffs_rest());
-                            auto selected_sh = core::Tensor::empty(
-                                {resolved_indices.size(), static_cast<size_t>(rest_coefficients), size_t{3}},
-                                node->model->shN_raw().device());
-                            core::shN_swizzled_gather_to_linear(
-                                node->model->shN_raw().ptr<float>(),
-                                index_tensor.ptr<int>(),
-                                selected_sh.ptr<float>(),
-                                resolved_indices.size(),
-                                rest_coefficients);
+                            core::Tensor selected_sh;
+                            // q16 / IEEE-f16: dequant to [N,K,3] then index_select (no ptr<float> on codes).
+                            if (node->model->shN_raw().dtype() != core::DataType::Float32) {
+                                core::Tensor canon = node->model->shN_canonical();
+                                auto indices_for_select = index_tensor;
+                                if (indices_for_select.device() != canon.device())
+                                    indices_for_select = indices_for_select.to(canon.device());
+                                if (indices_for_select.dtype() != core::DataType::Int32 &&
+                                    indices_for_select.dtype() != core::DataType::Int64) {
+                                    indices_for_select = indices_for_select.to(core::DataType::Int32);
+                                }
+                                selected_sh = canon.index_select(0, indices_for_select).contiguous();
+                            } else {
+                                selected_sh = core::Tensor::empty(
+                                    {resolved_indices.size(), static_cast<size_t>(rest_coefficients), size_t{3}},
+                                    node->model->shN_raw().device());
+                                core::shN_swizzled_gather_to_linear(
+                                    node->model->shN_raw().ptr<float>(),
+                                    index_tensor.ptr<int>(),
+                                    selected_sh.ptr<float>(),
+                                    resolved_indices.size(),
+                                    rest_coefficients);
+                            }
                             field_payloads[field_name] = tensor_payload_json(selected_sh);
                             continue;
                         }
@@ -4459,7 +6070,7 @@ namespace lfs::app {
                 .is_visible = []() { return python::is_sequencer_visible(); },
                 .set_visible = [](const bool visible) { python::set_sequencer_visible(visible); },
                 .ui_state = []() { return python::get_sequencer_ui_state(); },
-                .add_keyframe = []() { core::events::cmd::SequencerAddKeyframe{}.emit(); },
+                .add_keyframe = [](const std::optional<float> time) { core::events::cmd::SequencerAddKeyframe{.time = time}.emit(); },
                 .update_selected_keyframe = []() { core::events::cmd::SequencerUpdateKeyframe{}.emit(); },
                 .select_keyframe = [](const size_t index) { core::events::cmd::SequencerSelectKeyframe{.keyframe_index = index}.emit(); },
                 .go_to_keyframe = [](const size_t index) { core::events::cmd::SequencerGoToKeyframe{.keyframe_index = index}.emit(); },
@@ -4474,14 +6085,28 @@ namespace lfs::app {
                 .load_path = [](const std::string& path) { return python::load_camera_path(path); },
                 .set_playback_speed = [](const float speed) { python::set_playback_speed(speed); },
                 .load_ply_sequence =
-                    [](const std::string& directory, const float fps) {
-                        core::events::cmd::SequencerLoadPlySequence{.directory = directory, .fps = fps}.emit();
+                    [viewer_impl](const std::string& directory, const float fps, const bool numbered_order, const bool append) -> lfs::Result<void> {
+                    auto* const gui_manager = viewer_impl ? viewer_impl->getGuiManager() : nullptr;
+                    if (!gui_manager)
+                        return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
+                            .code = lfs::ErrorCode::Unavailable,
+                            .domain = lfs::ErrorDomain::MCP,
+                            .user_message = "Sequencer unavailable",
+                            .detection = LFS_SOURCE_SITE_CURRENT()}));
+                    return gui_manager->sequencerUI().loadPlySequenceFromDirectory(core::utf8_to_path(directory), fps, numbered_order, append);
+                },
+                .set_ply_source_playback =
+                    [viewer_impl](const std::string& value, const std::optional<size_t> frame, const std::optional<bool> playing) {
+                        auto* const gui = viewer_impl ? viewer_impl->getGuiManager() : nullptr;
+                        const auto uuid = core::Uuid::from_string(value);
+                        return gui && uuid && !uuid->is_nil() &&
+                               gui->sequencerUI().applyPlySourceTransport(*uuid, {.frame = frame, .playing = playing}).has_value();
                     },
                 .scrub_to_time =
-                    [viewer_impl](const float time) {
+                    [viewer_impl](const float time, const bool update_camera) {
                         auto* const gui_manager = viewer_impl ? viewer_impl->getGuiManager() : nullptr;
-                        if (gui_manager)
-                            gui_manager->sequencer().seek(time);
+                        return gui_manager &&
+                               gui_manager->sequencerUI().scrubToTime(time, update_camera);
                     },
                 .ply_sequence_status =
                     [viewer_impl]() -> std::string {
@@ -4518,7 +6143,7 @@ namespace lfs::app {
                         return json{{"success", false}, {"error", result.error}};
 
                     if (auto* const rendering_manager = viewer->getRenderingManager())
-                        rendering_manager->markDirty(vis::DirtyFlag::ALL);
+                        rendering_manager->markDirty(vis::DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
 
                     try {
                         return json::parse(result.result_json);
@@ -4574,9 +6199,7 @@ namespace lfs::app {
                 bool include_render = args.value("include_render", true);
                 if (include_render) {
                     int camera_index = args.value("camera_index", 0);
-                    auto render_result = post_and_wait(viewer, [viewer, camera_index]() {
-                        return render_scene_to_base64(viewer->getScene(), camera_index);
-                    });
+                    auto render_result = render_dataset_camera_with_shaders(viewer, camera_index);
                     if (render_result)
                         base64_render = *render_result;
                 }
@@ -4623,9 +6246,7 @@ namespace lfs::app {
                 const int camera_index = args.value("camera_index", 0);
                 const std::string description = args["description"].get<std::string>();
 
-                auto render_result = post_and_wait(viewer_impl, [viewer_impl, camera_index]() {
-                    return render_scene_to_base64(viewer_impl->getScene(), camera_index);
-                });
+                auto render_result = render_dataset_camera_with_shaders(viewer_impl, camera_index);
                 if (!render_result)
                     return json{{"error", render_result.error()}};
 
@@ -4677,8 +6298,9 @@ namespace lfs::app {
                     if (!scene_manager)
                         return json{{"error", "Scene manager not initialized"}};
 
-                    auto result = selection_result_json(*scene_manager,
-                                                        scene_manager->selectRect(x0, y0, x1, y1, "replace", camera_index));
+                    auto result = selection_result_json(*scene_manager, [&] {
+                        return scene_manager->selectRect(x0, y0, x1, y1, "replace", camera_index);
+                    });
                     if (!result.value("success", false))
                         return result;
                     result["bounding_box"] = bbox;
@@ -4686,8 +6308,6 @@ namespace lfs::app {
                     return result;
                 });
             });
-
-        LOG_INFO("Registered GUI-native MCP scene tools");
     }
 
     void register_gui_scene_resources(vis::Visualizer* viewer) {
@@ -4697,6 +6317,10 @@ namespace lfs::app {
 
         register_generic_gui_operator_resources(registry, viewer);
         register_generic_gui_runtime_resources(registry, viewer);
+        register_shader_resources(registry, viewer, [viewer] {
+            auto* impl = dynamic_cast<vis::VisualizerImpl*>(viewer);
+            return impl ? impl->getShaderService() : nullptr;
+        });
         register_generic_gui_ui_resources(registry, viewer);
 
         registry.register_resource(
@@ -4761,7 +6385,7 @@ namespace lfs::app {
                         {"output_total_chars", static_cast<int64_t>(console.getOutputText().size())},
                     };
                     if (!console.getScriptPath().empty())
-                        payload["path"] = console.getScriptPath().string();
+                        payload["path"] = core::path_to_utf8(console.getScriptPath());
 
                     return single_json_resource(uri, std::move(payload));
                 });
@@ -4774,9 +6398,7 @@ namespace lfs::app {
                 .description = "Base64-encoded PNG capture of the live viewport region only; excludes panels, toolbars, and other window UI",
                 .mime_type = "image/png"},
             [viewer](const std::string& uri) -> std::expected<std::vector<McpResourceContent>, std::string> {
-                auto result = post_and_wait(viewer, [viewer]() {
-                    return capture_live_viewport_to_base64(viewer);
-                });
+                auto result = capture_after_gui_render(viewer, [viewer]() { return capture_live_viewport_to_base64(viewer); }, true);
                 if (!result)
                     return std::unexpected(result.error());
 
@@ -4790,9 +6412,7 @@ namespace lfs::app {
                 .description = "Base64-encoded PNG capture of the full composited app window, including the live viewport, panels, toolbars, and GUI overlays",
                 .mime_type = "image/png"},
             [viewer](const std::string& uri) -> std::expected<std::vector<McpResourceContent>, std::string> {
-                auto result = capture_after_gui_render(viewer, [viewer]() {
-                    return capture_full_window_to_base64(viewer);
-                });
+                auto result = capture_after_gui_render(viewer, [viewer]() { return capture_full_window_to_base64(viewer); }, true);
                 if (!result)
                     return std::unexpected(result.error());
 
@@ -4804,13 +6424,9 @@ namespace lfs::app {
             [viewer](const std::string& uri) -> std::expected<std::vector<McpResourceContent>, std::string> {
                 std::expected<std::string, std::string> result = std::unexpected("Unknown resource URI: " + uri);
                 if (uri == "lichtfeld://render/current") {
-                    result = post_and_wait(viewer, [viewer]() {
-                        return capture_live_viewport_to_base64(viewer);
-                    });
+                    result = capture_after_gui_render(viewer, [viewer]() { return capture_live_viewport_to_base64(viewer); }, true);
                 } else if (uri == "lichtfeld://render/window") {
-                    result = capture_after_gui_render(viewer, [viewer]() {
-                        return capture_full_window_to_base64(viewer);
-                    });
+                    result = capture_after_gui_render(viewer, [viewer]() { return capture_full_window_to_base64(viewer); }, true);
                 }
                 if (!result)
                     return std::unexpected(result.error());
@@ -4830,9 +6446,7 @@ namespace lfs::app {
                     return std::unexpected("Invalid camera resource URI: " + uri);
                 }
 
-                auto result = post_and_wait(viewer, [viewer, camera_index]() {
-                    return render_scene_to_base64(viewer->getScene(), camera_index);
-                });
+                auto result = render_dataset_camera_with_shaders(viewer, camera_index);
                 if (!result)
                     return std::unexpected(result.error());
 
@@ -4848,6 +6462,8 @@ namespace lfs::app {
             [viewer](const std::string& uri) -> std::expected<std::vector<McpResourceContent>, std::string> {
                 return post_and_wait(viewer, [viewer, uri]() -> std::expected<std::vector<McpResourceContent>, std::string> {
                     json payload;
+                    if (auto* const scene_manager = viewer->getSceneManager())
+                        scene_manager->completePendingSelectionCounts();
                     auto& scene = viewer->getScene();
                     payload["count"] = scene.getTotalGaussianCount();
 
@@ -4871,6 +6487,8 @@ namespace lfs::app {
                 .mime_type = "application/json"},
             [viewer](const std::string& uri) -> std::expected<std::vector<McpResourceContent>, std::string> {
                 return post_and_wait(viewer, [viewer, uri]() -> std::expected<std::vector<McpResourceContent>, std::string> {
+                    if (auto* const scene_manager = viewer->getSceneManager())
+                        scene_manager->completePendingSelectionCounts();
                     auto payload = selection_state_json(viewer->getScene());
                     payload["success"] = true;
                     return single_json_resource(uri, std::move(payload));
@@ -4916,11 +6534,12 @@ namespace lfs::app {
                         return std::unexpected("Scene manager not initialized");
 
                     const auto& scene = scene_manager->getScene();
+                    SceneNodeCounts counts(scene);
                     json nodes = json::array();
                     for (const auto* const node : scene.getNodes()) {
                         if (!node)
                             continue;
-                        nodes.push_back(node_summary_json(scene, *node));
+                        nodes.push_back(node_summary_json(scene, *node, &counts));
                     }
 
                     return single_json_resource(uri, json{{"count", nodes.size()}, {"nodes", std::move(nodes)}});
@@ -4940,10 +6559,11 @@ namespace lfs::app {
                         return std::unexpected("Scene manager not initialized");
 
                     const auto& scene = scene_manager->getScene();
+                    SceneNodeCounts counts(scene);
                     json nodes = json::array();
                     for (const auto& name : scene_manager->getSelectedNodeNames()) {
                         if (const auto* const node = scene.getNode(name))
-                            nodes.push_back(node_summary_json(scene, *node));
+                            nodes.push_back(node_summary_json(scene, *node, &counts));
                     }
 
                     return single_json_resource(uri, json{{"count", nodes.size()}, {"nodes", std::move(nodes)}});

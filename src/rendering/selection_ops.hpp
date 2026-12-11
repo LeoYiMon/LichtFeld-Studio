@@ -150,6 +150,14 @@ namespace lfs::rendering {
     [[nodiscard]] std::array<size_t, 256> count_selection_groups(
         const Tensor& selection_mask,
         Tensor& counts_scratch);
+    // Queue the group histogram and, optionally, a pinned-host copy. Neither
+    // function waits for the CUDA stream; callers that need the values can
+    // poll/synchronize their own event later.
+    void count_selection_groups_async(const Tensor& selection_mask,
+                                      Tensor& counts_scratch);
+    void enqueue_selection_group_count_read(const Tensor& counts_scratch,
+                                            int* pinned_host_counts,
+                                            cudaEvent_t ready_event);
     [[nodiscard]] SelectionGroupCountResult read_selection_group_count_result(
         const Tensor& counts_scratch);
     [[nodiscard]] SelectionGroupDeltaResult read_selection_group_delta_result(
@@ -164,6 +172,15 @@ namespace lfs::rendering {
         const Tensor& transform_indices,
         const std::vector<bool>& valid_nodes);
 
+    // Extruded polygon crop: inside means |local z| <= half_depth and the
+    // even-odd rule over the outline, the same test as soft_crop_by_polygon.
+    struct SelectionCropPolygon {
+        const Tensor* transform = nullptr; // world -> polygon local, laid out like the crop box transform
+        const Tensor* vertices = nullptr;  // [N, 2] float32 outline, 3 to 64 vertices
+        float half_depth = 0.0f;
+        bool inverse = false;
+    };
+
     void filter_selection_by_crop(
         Tensor& selection,
         const Tensor& means,
@@ -175,7 +192,9 @@ namespace lfs::rendering {
         const Tensor* ellipsoid_radii,
         bool ellipsoid_inverse,
         const Tensor* model_transforms = nullptr,
-        const Tensor* transform_indices = nullptr);
+        const Tensor* transform_indices = nullptr,
+        int parent_node_index = -1,
+        const SelectionCropPolygon* crop_polygon = nullptr);
 
     namespace config {
         void setSelectionGroupColor(int group_id, float3 color);

@@ -4,14 +4,22 @@
 
 #include "point_cloud_vulkan_renderer.hpp"
 
+#include "core/crop_polygon.hpp"
+#include "core/cuda/point_cloud_prep.hpp"
 #include "core/logger.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "diagnostics/vram_profiler.hpp"
+#include "python/python_runtime.hpp"
+#include "rendering/cuda_vulkan_interop.hpp"
 #include "rendering/vulkan_wait.hpp"
+#include "vulkan_external_tensor.hpp"
 #include "window/vulkan_result.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <glm/gtc/type_ptr.hpp>
@@ -23,6 +31,8 @@
 
 #include "viewport/point_cloud.frag.spv.h"
 #include "viewport/point_cloud.vert.spv.h"
+#include "viewport/point_cloud_cull.comp.spv.h"
+#include "viewport/point_cloud_fast.frag.spv.h"
 
 namespace lfs::vis {
 
@@ -39,7 +49,17 @@ namespace lfs::vis {
         constexpr std::uint32_t kBindingPreviewSelectionMask = 4;
         constexpr std::uint32_t kBindingSelectionColors = 5;
         constexpr std::uint32_t kBindingDeletedMask = 6;
-        constexpr std::uint32_t kDescriptorBindingCount = 7;
+        constexpr std::uint32_t kBindingCropPolygon = 7;
+        constexpr std::uint32_t kBindingPointOrder = 8;
+        constexpr std::uint32_t kDescriptorBindingCount = 9;
+
+        constexpr std::uint32_t kCullBindingChunks = 0;
+        constexpr std::uint32_t kCullBindingTransforms = 1;
+        constexpr std::uint32_t kCullBindingVisibility = 2;
+        constexpr std::uint32_t kCullBindingFastDraws = 3;
+        constexpr std::uint32_t kCullBindingDiskDraws = 4;
+        constexpr std::uint32_t kCullBindingDrawCounts = 5;
+        constexpr std::uint32_t kCullBindingCount = 6;
 
         // Phase 7C-P2: point-cloud is the ResetPreWaitReplacement row only.
         constexpr lfs::rendering::SubmissionFencePolicy kPointCloudFencePolicy =
@@ -81,6 +101,11 @@ namespace lfs::vis {
             kFlagDepthViewGrayscale = 1 << 8,
             kFlagHasDeletedMask = 1 << 9,
             kFlagCropEllipsoid = 1 << 10,
+            kFlagEquirectangular = 1 << 11,
+            kFlagCropPolygon = 1 << 12,
+            kFlagHasPointOrder = 1 << 13,
+            kFlagDisableLod = 1 << 14,
+            kFlagCompactIndirect = 1 << 15,
         };
         struct PushConstants {
             float view_proj[16];        // 64
@@ -94,14 +119,69 @@ namespace lfs::vis {
         static_assert(sizeof(PushConstants) == 256,
                       "Push constants must fit Vulkan's portable upper bound");
 
+        [[nodiscard]] std::uint64_t nextManagedBufferGeneration() noexcept {
+            static std::atomic<std::uint64_t> counter{1};
+            return counter.fetch_add(1, std::memory_order_relaxed);
+        }
+
         struct ManagedBuffer {
             VkBuffer buffer = VK_NULL_HANDLE;
             VmaAllocation allocation = VK_NULL_HANDLE;
             VkDeviceSize size = 0;
             VkBufferUsageFlags usage = 0;
+            std::uint64_t generation = 0;
             std::string vram_scope;
             std::string vram_label;
+
+            ManagedBuffer() = default;
+            ManagedBuffer(const ManagedBuffer&) = delete;
+            ManagedBuffer& operator=(const ManagedBuffer&) = delete;
+            ManagedBuffer(ManagedBuffer&& other) noexcept { *this = std::move(other); }
+            ManagedBuffer& operator=(ManagedBuffer&& other) noexcept {
+                if (this != &other) {
+                    buffer = std::exchange(other.buffer, VK_NULL_HANDLE);
+                    allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+                    size = std::exchange(other.size, 0);
+                    usage = std::exchange(other.usage, 0);
+                    generation = std::exchange(other.generation, 0);
+                    vram_scope = std::move(other.vram_scope);
+                    vram_label = std::move(other.vram_label);
+                }
+                return *this;
+            }
         };
+
+        // A per-point input. `shared` is memory CUDA writes and Vulkan reads, so a
+        // refresh is a device copy instead of a host round trip; `staged` is the
+        // host-staged fallback. At most one of them is live.
+        struct PointBuffer {
+            lfs::core::Tensor shared;
+            ManagedBuffer staged;
+        };
+
+        struct DescriptorBinding {
+            VkDescriptorBufferInfo info{};
+            std::uint64_t generation = 0;
+        };
+
+        [[nodiscard]] DescriptorBinding managedBinding(const ManagedBuffer& buf,
+                                                       const VkDeviceSize range = VK_WHOLE_SIZE) {
+            return {{buf.buffer, 0, range}, buf.generation};
+        }
+
+        [[nodiscard]] DescriptorBinding bindingWithGen(const PointBuffer& input) {
+            if (input.shared.is_valid()) {
+                const auto storage = std::static_pointer_cast<VulkanExternalTensorStorage>(
+                    input.shared.external_storage_owner());
+                return {{storage->vkBuffer(), storage->vkOffset(), storage->bytes()},
+                        storage->vkBufferGeneration()};
+            }
+            return {{input.staged.buffer, 0, input.staged.size}, input.staged.generation};
+        }
+
+        [[nodiscard]] VkDescriptorBufferInfo binding(const PointBuffer& input) {
+            return bindingWithGen(input).info;
+        }
 
         void destroyBuffer(VmaAllocator allocator, ManagedBuffer& buf) {
             if (!buf.vram_scope.empty() && !buf.vram_label.empty()) {
@@ -148,10 +228,12 @@ namespace lfs::vis {
             }
             out.size = bi.size;
             out.usage = bi.usage;
+            out.generation = nextManagedBufferGeneration();
             out.vram_scope = std::string(vram_scope);
             out.vram_label = vram_label.empty()
                                  ? std::format("buffer.{}B", static_cast<std::size_t>(bi.size))
                                  : std::string(vram_label);
+            vmaSetAllocationName(allocator, out.allocation, out.vram_label.c_str());
             lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
                 out.vram_scope,
                 out.vram_label,
@@ -166,6 +248,12 @@ namespace lfs::vis {
             VmaAllocationInfo allocation_info{};
             std::string vram_scope;
             std::string vram_label;
+
+            ScopedStagingBuffer() = default;
+            ScopedStagingBuffer(const ScopedStagingBuffer&) = delete;
+            ScopedStagingBuffer& operator=(const ScopedStagingBuffer&) = delete;
+            ScopedStagingBuffer(ScopedStagingBuffer&&) = delete;
+            ScopedStagingBuffer& operator=(ScopedStagingBuffer&&) = delete;
 
             ~ScopedStagingBuffer() {
                 if (allocator != VK_NULL_HANDLE && buffer != VK_NULL_HANDLE) {
@@ -275,20 +363,32 @@ namespace lfs::vis {
         void writePushConstants(PushConstants& pc, const PointCloudVulkanRenderer::RenderRequest& req,
                                 int max_point_size, int n_transforms, int n_visibility,
                                 bool has_transform_indices, bool has_selection,
-                                bool has_preview_selection, bool has_deleted_mask) {
+                                bool has_preview_selection, bool has_deleted_mask, bool has_polygon,
+                                bool has_point_order = false) {
             std::memcpy(pc.view_proj, glm::value_ptr(req.view_projection), sizeof(pc.view_proj));
+            if (req.equirectangular) {
+                // Panorama XY comes from angles in view space. Project radial
+                // distance with the existing depth projection so readback keeps
+                // the same depth encoding for both cold and cached samples.
+                const glm::mat4 projection = req.view_projection * glm::inverse(req.view);
+                std::memcpy(pc.view_proj, glm::value_ptr(projection), sizeof(pc.view_proj));
+            }
             std::memcpy(pc.view, glm::value_ptr(req.view), sizeof(pc.view));
 
-            const bool has_crop = req.crop.has_value() || req.crop_ellipsoid.has_value();
+            // The polygon's vertices live in its storage buffer; crop_min carries (half depth, count).
+            const bool crop_is_polygon = !req.crop && !req.crop_ellipsoid && has_polygon;
+            const bool has_crop = req.crop.has_value() || req.crop_ellipsoid.has_value() || crop_is_polygon;
             const bool crop_is_ellipsoid = req.crop_ellipsoid.has_value();
-            const glm::mat4 crop_to_local = crop_is_ellipsoid
-                                                ? req.crop_ellipsoid->to_local
-                                                : (req.crop ? req.crop->to_local : glm::mat4(1.0f));
+            const glm::mat4 crop_to_local = crop_is_ellipsoid ? req.crop_ellipsoid->to_local
+                                            : crop_is_polygon ? req.crop_polygon->to_local
+                                                              : (req.crop ? req.crop->to_local : glm::mat4(1.0f));
             std::memcpy(pc.crop_to_local, glm::value_ptr(crop_to_local), sizeof(pc.crop_to_local));
 
-            const glm::vec3 crop_min = crop_is_ellipsoid
-                                           ? req.crop_ellipsoid->radii
-                                           : (req.crop ? req.crop->min : glm::vec3(0.0f));
+            const glm::vec3 crop_min =
+                crop_is_ellipsoid ? req.crop_ellipsoid->radii
+                : crop_is_polygon ? glm::vec3(req.crop_polygon->half_depth,
+                                              static_cast<float>(req.crop_polygon->vertices.size()), 0.0f)
+                                  : (req.crop ? req.crop->min : glm::vec3(0.0f));
             const glm::vec3 crop_max = req.crop ? req.crop->max : glm::vec3(0.0f);
             pc.crop_min[0] = crop_min.x;
             pc.crop_min[1] = crop_min.y;
@@ -311,17 +411,26 @@ namespace lfs::vis {
             int flags = 0;
             if (has_crop) {
                 flags |= kFlagHasCrop;
-                const bool inverse = crop_is_ellipsoid ? req.crop_ellipsoid->inverse : req.crop->inverse;
-                const bool desaturate = crop_is_ellipsoid ? req.crop_ellipsoid->desaturate : req.crop->desaturate;
+                const bool inverse = crop_is_ellipsoid ? req.crop_ellipsoid->inverse
+                                     : crop_is_polygon ? req.crop_polygon->inverse
+                                                       : req.crop->inverse;
+                const bool desaturate = crop_is_ellipsoid ? req.crop_ellipsoid->desaturate
+                                        : crop_is_polygon ? req.crop_polygon->desaturate
+                                                          : req.crop->desaturate;
                 if (inverse)
                     flags |= kFlagCropInverse;
                 if (desaturate)
                     flags |= kFlagCropDesaturate;
                 if (crop_is_ellipsoid)
                     flags |= kFlagCropEllipsoid;
+                if (crop_is_polygon)
+                    flags |= kFlagCropPolygon;
             }
             if (req.orthographic) {
                 flags |= kFlagOrthographic;
+            }
+            if (req.equirectangular) {
+                flags |= kFlagEquirectangular;
             }
             if (has_transform_indices) {
                 flags |= kFlagHasIndices;
@@ -341,40 +450,27 @@ namespace lfs::vis {
             if (req.depth_visualization_mode == lfs::rendering::DepthVisualizationMode::Grayscale) {
                 flags |= kFlagDepthViewGrayscale;
             }
+            if (has_point_order) {
+                flags |= kFlagHasPointOrder;
+            }
+            if (req.disable_lod) {
+                flags |= kFlagDisableLod;
+            }
             pc.counts[0] = n_transforms;
             pc.counts[1] = n_visibility;
             pc.counts[2] = flags;
             pc.counts[3] = max_point_size;
         }
 
-        // Copy a [N, 3] float Tensor (CPU or CUDA) to a contiguous host buffer.
-        bool tensorToHost(const lfs::core::Tensor& t, std::vector<float>& out) {
-            if (!t.is_valid() || t.ndim() != 2 || t.size(1) != 3) {
-                return false;
-            }
-            const auto host = t.to(lfs::core::Device::CPU).contiguous();
-            const std::size_t n = static_cast<std::size_t>(host.size(0)) * 3;
-            out.resize(n);
-            std::memcpy(out.data(), host.ptr<float>(), n * sizeof(float));
-            return true;
+        // A drawable polygon crop: 3 to 64 outline vertices.
+        [[nodiscard]] bool hasCropPolygon(const PointCloudVulkanRenderer::RenderRequest& req) {
+            return req.crop_polygon && req.crop_polygon->vertices.size() >= lfs::core::crop_polygon::kMinVertices &&
+                   req.crop_polygon->vertices.size() <= lfs::core::crop_polygon::kMaxVertices;
         }
 
         [[nodiscard]] bool hasPointMask(const lfs::core::Tensor* const mask,
                                         const std::size_t n_points) {
             return mask != nullptr && mask->is_valid() && mask->numel() == n_points;
-        }
-
-        [[nodiscard]] std::vector<std::uint32_t> maskTensorToUint32Host(
-            const lfs::core::Tensor& mask) {
-            const auto host = mask.to(lfs::core::DataType::UInt8)
-                                  .to(lfs::core::Device::CPU)
-                                  .contiguous();
-            const auto* const src = host.ptr<std::uint8_t>();
-            std::vector<std::uint32_t> out(static_cast<std::size_t>(host.numel()));
-            for (std::size_t i = 0; i < out.size(); ++i) {
-                out[i] = static_cast<std::uint32_t>(src[i]);
-            }
-            return out;
         }
 
     } // namespace
@@ -388,23 +484,48 @@ namespace lfs::vis {
         VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
         VkDescriptorSetLayout descriptor_set_layout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipeline pipeline_fast = VK_NULL_HANDLE;
 
-        // Descriptor pool / set (transforms + indices + visibility + overlays)
+        // Compute chunk-cull pipeline
+        VkDescriptorSetLayout cull_descriptor_set_layout = VK_NULL_HANDLE;
+        VkPipelineLayout cull_pipeline_layout = VK_NULL_HANDLE;
+        VkPipeline cull_pipeline = VK_NULL_HANDLE;
+
+        // Descriptor pool / sets
         VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
         VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+        VkDescriptorSet cull_descriptor_set = VK_NULL_HANDLE;
+        std::array<DescriptorBinding, kDescriptorBindingCount> last_graphics_buffers{};
+        std::array<DescriptorBinding, kCullBindingCount> last_cull_buffers{};
+        bool graphics_descriptors_valid = false;
+        bool cull_descriptors_valid = false;
 
         // Cached input buffers — point clouds rarely change, so we re-upload only
         // when the cache key (tensor pointer / size) changes.
         struct InputCache {
-            ManagedBuffer positions;
-            ManagedBuffer colors;
+            PointBuffer positions;
+            PointBuffer colors;
             ManagedBuffer transforms;
-            ManagedBuffer transform_indices;
+            PointBuffer transform_indices;
             ManagedBuffer visibility;
-            ManagedBuffer deleted_mask;
-            ManagedBuffer selection_mask;
-            ManagedBuffer preview_selection_mask;
+            PointBuffer deleted_mask;
+            PointBuffer selection_mask;
+            PointBuffer preview_selection_mask;
             ManagedBuffer selection_colors;
+            ManagedBuffer crop_polygon;
+
+            // Spatial chunk acceleration buffers (active for large clouds).
+            PointBuffer chunk_meta;
+            PointBuffer point_order;
+            ManagedBuffer indirect_fast;
+            ManagedBuffer indirect_disk;
+            ManagedBuffer indirect_counts;
+            std::size_t cached_chunk_count = 0;
+            bool cached_spatial_chunked = false;
+            bool cached_has_point_order = false;
+            bool cached_spatial_has_indices = false;
+            bool streaming_linear_mode = false;
+            std::chrono::steady_clock::time_point last_streaming_update{};
 
             const void* cached_positions_ptr = nullptr;
             std::size_t cached_positions_count = 0;
@@ -416,6 +537,7 @@ namespace lfs::vis {
             std::size_t cached_n_transforms = 0;
             std::size_t cached_n_visibility = 0;
             const void* cached_transform_indices_ptr = nullptr;
+            lfs::core::DataType cached_transform_indices_dtype = lfs::core::DataType::Int32;
             std::size_t cached_transform_indices_count = 0;
             std::vector<glm::mat4> cached_transforms;
             std::vector<std::uint32_t> cached_visibility;
@@ -434,6 +556,7 @@ namespace lfs::vis {
             std::uint64_t cached_preview_selection_revision = 0;
             std::array<glm::vec4, lfs::rendering::kSelectionColorTableCount> cached_selection_colors{};
             bool cached_selection_colors_valid = false;
+            std::vector<glm::vec2> cached_crop_polygon;
         };
         InputCache cache;
 
@@ -443,6 +566,11 @@ namespace lfs::vis {
 
         // One-time staging buffers, kept around so we don't reallocate per upload.
         std::vector<ManagedBuffer> pending_stagings;
+
+        // Non-blocking stream for device copies so uploads never serialize
+        // with training on the legacy default stream.
+        lfs::rendering::CudaVulkanUploadStream upload_stream;
+        bool device_copy_failed = false;
 
         // Output slots: each owns its own color + depth attachment.
         struct OutputSlotResources {
@@ -457,11 +585,201 @@ namespace lfs::vis {
             std::string depth_vram_label;
 
             glm::ivec2 size{0, 0};
+            glm::mat4 clip_to_view{1.0f};
+            std::uint64_t depth_identity = 0;
             VkImageLayout color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
             VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            // Content identity (bumped after successful submit). Not a tracker key.
             std::uint64_t generation = 0;
+            // Resource identity for VulkanImageBarrierTracker (#1478).
+            std::uint64_t image_generation = 0;
         };
         std::array<OutputSlotResources, kSlotCount> slots{};
+
+        // One reusable snapshot for interaction. GPU completion is polled;
+        // completed snapshots remain valid across cursor/overlay-only redraws.
+        struct DepthSnapshot {
+            enum class State { Empty,
+                               Pending,
+                               Ready };
+            State state = State::Empty;
+            VkCommandPool pool = VK_NULL_HANDLE;
+            VkCommandBuffer command = VK_NULL_HANDLE;
+            VkFence fence = VK_NULL_HANDLE;
+            ManagedBuffer staging;
+            void* mapped = nullptr;
+            bool redraw = false;
+            OutputSlot target = OutputSlot::Main;
+            std::uint64_t identity = 0;
+            std::uint64_t resource = 0;
+            glm::ivec2 size{0};
+            glm::mat4 clip_to_view{1.0f};
+
+            bool matches(OutputSlot requested_target, const OutputSlotResources& slot) const {
+                return state == State::Ready && target == requested_target &&
+                       identity == slot.depth_identity && resource == slot.image_generation && size == slot.size;
+            }
+
+            float sample(glm::ivec2 pixel, glm::ivec2 source) const {
+                const glm::ivec2 p{pixel.x * size.x / source.x, pixel.y * size.y / source.y};
+                const float ndc = static_cast<const float*>(mapped)[p.y * size.x + p.x];
+                if (!std::isfinite(ndc) || ndc >= 1.0f)
+                    return -1.0f;
+                const float nx = 2.0f * (p.x + 0.5f) / size.x - 1.0f;
+                const float ny = 2.0f * (p.y + 0.5f) / size.y - 1.0f;
+                const glm::vec4 view = clip_to_view * glm::vec4(nx, ny, ndc, 1);
+                const float depth = -view.z / view.w;
+                return std::isfinite(depth) && depth > 0 ? depth : -1.0f;
+            }
+        } depth_snapshot;
+
+        float requestDepthRetry() {
+            depth_snapshot.redraw = true;
+            // Retry at display cadence instead of waking the idle loop every millisecond.
+            lfs::python::request_redraw_after(1.0 / 60.0);
+            return PointCloudVulkanRenderer::kDepthSamplePending;
+        }
+
+        [[nodiscard]] static lfs::Error depthSampleError(std::string detail) {
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Internal,
+                .domain = lfs::ErrorDomain::Vulkan,
+                .user_message = "Point-cloud depth sampling failed.",
+                .detail = std::move(detail),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+
+        lfs::Result<float> sampleDepthAsync(VulkanContext& context_arg, const PointCloudVulkanRenderer::DepthSampleRequest& request) {
+            std::lock_guard lock(command_mutex);
+            const auto slot_index = static_cast<std::size_t>(request.output_slot);
+            if (!initialized || &context_arg != context || slot_index >= slots.size() ||
+                slots[slot_index].depth_image == VK_NULL_HANDLE)
+                return depthSampleError("No point-cloud output for asynchronous depth sampling");
+            const auto& slot = slots[slot_index];
+            const auto source = request.source_size;
+            const auto pixel = request.pixel;
+            if (source.x <= 0 || source.y <= 0 || pixel.x < 0 || pixel.y < 0 ||
+                pixel.x >= source.x || pixel.y >= source.y)
+                return depthSampleError("Point-cloud depth pixel is outside the viewport");
+            if (depth_snapshot.state == DepthSnapshot::State::Pending) {
+                const auto status = vkGetFenceStatus(device, depth_snapshot.fence);
+                if (status == VK_NOT_READY) {
+                    return requestDepthRetry();
+                }
+                if (status != VK_SUCCESS)
+                    return depthSampleError(vkError("vkGetFenceStatus(point-cloud depth)", status));
+                depth_snapshot.state = DepthSnapshot::State::Empty;
+                const auto result = vmaInvalidateAllocation(allocator, depth_snapshot.staging.allocation, 0, VK_WHOLE_SIZE);
+                if (result != VK_SUCCESS)
+                    return depthSampleError(vkError("vmaInvalidateAllocation(point-cloud depth)", result));
+                depth_snapshot.state = DepthSnapshot::State::Ready;
+                for (auto& retired : retired_depth_outputs)
+                    destroySlot(retired);
+                retired_depth_outputs.clear();
+            }
+            if (depth_snapshot.matches(request.output_slot, slot))
+                return depth_snapshot.sample(pixel, source);
+            depth_snapshot.state = DepthSnapshot::State::Empty;
+            if (auto result = ensureDepthSnapshotResources(slot.size); !result)
+                return result.error();
+            if (auto result = submitDepthSnapshot(slot); !result)
+                return result.error();
+            depth_snapshot.state = DepthSnapshot::State::Pending;
+            depth_snapshot.target = request.output_slot;
+            depth_snapshot.identity = slot.depth_identity;
+            depth_snapshot.resource = slot.image_generation;
+            depth_snapshot.size = slot.size;
+            depth_snapshot.clip_to_view = slot.clip_to_view;
+            return requestDepthRetry();
+        }
+
+        lfs::Status ensureDepthSnapshotResources(glm::ivec2 size) {
+            if (depth_snapshot.pool == VK_NULL_HANDLE || depth_snapshot.command == VK_NULL_HANDLE || depth_snapshot.fence == VK_NULL_HANDLE) {
+                if (depth_snapshot.fence != VK_NULL_HANDLE)
+                    vkDestroyFence(device, depth_snapshot.fence, nullptr);
+                if (depth_snapshot.pool != VK_NULL_HANDLE)
+                    vkDestroyCommandPool(device, depth_snapshot.pool, nullptr);
+                depth_snapshot.pool = VK_NULL_HANDLE;
+                depth_snapshot.command = VK_NULL_HANDLE;
+                depth_snapshot.fence = VK_NULL_HANDLE;
+                VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+                pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+                pool.queueFamilyIndex = context->graphicsQueueFamily();
+                auto result = vkCreateCommandPool(device, &pool, nullptr, &depth_snapshot.pool);
+                if (result != VK_SUCCESS)
+                    return lfs::Status::failure(depthSampleError(vkError("vkCreateCommandPool(point-cloud depth)", result)));
+                VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                allocate.commandPool = depth_snapshot.pool;
+                allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                allocate.commandBufferCount = 1;
+                result = vkAllocateCommandBuffers(device, &allocate, &depth_snapshot.command);
+                if (result != VK_SUCCESS)
+                    return lfs::Status::failure(depthSampleError(vkError("vkAllocateCommandBuffers(point-cloud depth)", result)));
+                VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                result = vkCreateFence(device, &fence_info, nullptr, &depth_snapshot.fence);
+                if (result != VK_SUCCESS)
+                    return lfs::Status::failure(depthSampleError(vkError("vkCreateFence(point-cloud depth)", result)));
+            }
+            const VkDeviceSize bytes = VkDeviceSize(size.x) * size.y * sizeof(float);
+            if (depth_snapshot.staging.size != bytes) {
+                destroyBuffer(allocator, depth_snapshot.staging);
+                VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                buffer.size = bytes;
+                buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                VmaAllocationCreateInfo allocation{};
+                allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+                allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+                VmaAllocationInfo info{};
+                const auto result = vmaCreateBuffer(allocator, &buffer, &allocation,
+                                                    &depth_snapshot.staging.buffer, &depth_snapshot.staging.allocation, &info);
+                if (result != VK_SUCCESS)
+                    return lfs::Status::failure(depthSampleError(vkError("vmaCreateBuffer(point-cloud depth)", result)));
+                depth_snapshot.staging.size = bytes;
+                depth_snapshot.staging.vram_scope = "vulkan.point_cloud.depth_snapshot";
+                depth_snapshot.staging.vram_label = "interaction";
+                lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
+                    depth_snapshot.staging.vram_scope, depth_snapshot.staging.vram_label, info.size);
+                depth_snapshot.mapped = info.pMappedData;
+            }
+            return {};
+        }
+
+        lfs::Status submitDepthSnapshot(const OutputSlotResources& slot) {
+            auto result = vkResetCommandBuffer(depth_snapshot.command, 0);
+            if (result != VK_SUCCESS)
+                return lfs::Status::failure(depthSampleError(vkError("vkResetCommandBuffer(point-cloud depth)", result)));
+            VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            result = vkBeginCommandBuffer(depth_snapshot.command, &begin);
+            if (result != VK_SUCCESS)
+                return lfs::Status::failure(depthSampleError(vkError("vkBeginCommandBuffer(point-cloud depth)", result)));
+            context->imageBarriers().transitionImage(depth_snapshot.command, slot.depth_image, slot.image_generation,
+                                                     VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            copy.imageSubresource.layerCount = 1;
+            copy.imageExtent = {uint32_t(slot.size.x), uint32_t(slot.size.y), 1};
+            vkCmdCopyImageToBuffer(depth_snapshot.command, slot.depth_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   depth_snapshot.staging.buffer, 1, &copy);
+            context->imageBarriers().transitionImage(depth_snapshot.command, slot.depth_image, slot.image_generation,
+                                                     VK_IMAGE_ASPECT_DEPTH_BIT, slot.depth_layout);
+            result = vkEndCommandBuffer(depth_snapshot.command);
+            if (result != VK_SUCCESS)
+                return lfs::Status::failure(depthSampleError(vkError("vkEndCommandBuffer(point-cloud depth)", result)));
+            result = vkResetFences(device, 1, &depth_snapshot.fence);
+            if (result != VK_SUCCESS)
+                return lfs::Status::failure(depthSampleError(vkError("vkResetFences(point-cloud depth)", result)));
+            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &depth_snapshot.command;
+            result = lfs::rendering::vk_queue_submit_synced(context->graphicsQueue(), 1, &submit, depth_snapshot.fence);
+            if (result != VK_SUCCESS)
+                return lfs::Status::failure(depthSampleError(vkError("vkQueueSubmit(point-cloud depth)", result)));
+            return {};
+        }
+
+        std::vector<OutputSlotResources> retired_depth_outputs;
 
         // Transient command pool / fence reused across frames.
         VkCommandPool command_pool = VK_NULL_HANDLE;
@@ -576,35 +894,44 @@ namespace lfs::vis {
             return true;
         }
 
-        // Allocate a fresh device-local buffer and stage `bytes` from `src` into
-        // it. The transient host staging buffer is parked in pending_stagings
-        // and released after the next fence-wait.
+        // Reuse an existing device-local buffer when it already fits `bytes`
+        // with compatible usage; otherwise allocate a fresh buffer and stage
+        // `bytes` from `src`. Safe because doRender() waits on `fence` before
+        // recording uploads. Transient staging buffers are released after the
+        // next fence-wait.
         std::expected<void, std::string> uploadInto(VkCommandBuffer cb,
                                                     VkBufferUsageFlags usage,
                                                     const void* src,
                                                     VkDeviceSize bytes,
                                                     ManagedBuffer& dst,
                                                     const char* what) {
-            if (!createDeviceBuffer(allocator,
-                                    bytes,
-                                    usage,
-                                    dst,
-                                    "vulkan.point_cloud.buffer",
-                                    what)) {
-                return std::unexpected<std::string>(std::format(
-                    "Point-cloud input buffer allocation failed (label='{}', requested_size={}, usage={:#x}, allocator={:#x}) ({}:{})",
-                    what,
-                    bytes,
-                    static_cast<std::uint32_t>(usage),
-                    reinterpret_cast<std::uintptr_t>(allocator),
-                    __FILE__,
-                    __LINE__));
+            const VkBufferUsageFlags required_usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            const bool can_reuse =
+                dst.buffer != VK_NULL_HANDLE &&
+                dst.size >= bytes &&
+                (dst.usage & required_usage) == required_usage;
+            if (!can_reuse) {
+                if (!createDeviceBuffer(allocator,
+                                        bytes,
+                                        usage,
+                                        dst,
+                                        "vulkan.point_cloud.buffer",
+                                        what)) {
+                    return std::unexpected<std::string>(std::format(
+                        "Point-cloud input buffer allocation failed (label='{}', requested_size={}, usage={:#x}, allocator={:#x}) ({}:{})",
+                        what,
+                        bytes,
+                        static_cast<std::uint32_t>(usage),
+                        reinterpret_cast<std::uintptr_t>(allocator),
+                        __FILE__,
+                        __LINE__));
+                }
+                context->setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER,
+                                             dst.buffer,
+                                             "point_cloud.input.{}[{}]",
+                                             what,
+                                             dst.size);
             }
-            context->setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER,
-                                         dst.buffer,
-                                         "point_cloud.input.{}[{}]",
-                                         what,
-                                         dst.size);
             ManagedBuffer staging{};
             if (!stageBufferUpload(allocator, cb, src, bytes, dst, staging)) {
                 destroyBuffer(allocator, staging);
@@ -678,11 +1005,21 @@ namespace lfs::vis {
             using namespace viewport_shaders;
             VkShaderModule vert = createShaderModule(device, kPointCloudVertSpv, "Point-cloud");
             VkShaderModule frag = createShaderModule(device, kPointCloudFragSpv, "Point-cloud");
-            if (vert == VK_NULL_HANDLE || frag == VK_NULL_HANDLE) {
+            VkShaderModule frag_fast = createShaderModule(device, kPointCloudFastFragSpv, "Point-cloud fast");
+            VkShaderModule cull_comp = createShaderModule(device, kPointCloudCullCompSpv, "Point-cloud cull");
+            const auto destroy_modules = [&]() {
                 if (vert)
                     vkDestroyShaderModule(device, vert, nullptr);
                 if (frag)
                     vkDestroyShaderModule(device, frag, nullptr);
+                if (frag_fast)
+                    vkDestroyShaderModule(device, frag_fast, nullptr);
+                if (cull_comp)
+                    vkDestroyShaderModule(device, cull_comp, nullptr);
+            };
+            if (vert == VK_NULL_HANDLE || frag == VK_NULL_HANDLE ||
+                frag_fast == VK_NULL_HANDLE || cull_comp == VK_NULL_HANDLE) {
+                destroy_modules();
                 return std::unexpected<std::string>("vkCreateShaderModule(point_cloud) failed");
             }
 
@@ -699,8 +1036,7 @@ namespace lfs::vis {
             dl.pBindings = bindings.data();
             VkResult r = vkCreateDescriptorSetLayout(device, &dl, nullptr, &descriptor_set_layout);
             if (r != VK_SUCCESS) {
-                vkDestroyShaderModule(device, vert, nullptr);
-                vkDestroyShaderModule(device, frag, nullptr);
+                destroy_modules();
                 return std::unexpected<std::string>(vkError(
                     "vkCreateDescriptorSetLayout(device, &dl, nullptr, &descriptor_set_layout)",
                     r,
@@ -725,8 +1061,7 @@ namespace lfs::vis {
             pli.pPushConstantRanges = &push;
             r = vkCreatePipelineLayout(device, &pli, nullptr, &pipeline_layout);
             if (r != VK_SUCCESS) {
-                vkDestroyShaderModule(device, vert, nullptr);
-                vkDestroyShaderModule(device, frag, nullptr);
+                destroy_modules();
                 return std::unexpected<std::string>(vkError(
                     "vkCreatePipelineLayout(device, &pli, nullptr, &pipeline_layout)",
                     r,
@@ -755,7 +1090,7 @@ namespace lfs::vis {
             input_bindings[0].stride = sizeof(float) * 3;
             input_bindings[0].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
             input_bindings[1].binding = 1;
-            input_bindings[1].stride = sizeof(float) * 3;
+            input_bindings[1].stride = sizeof(std::uint32_t);
             input_bindings[1].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
             std::array<VkVertexInputAttributeDescription, 2> attrs{};
@@ -765,7 +1100,7 @@ namespace lfs::vis {
             attrs[0].offset = 0;
             attrs[1].location = 1;
             attrs[1].binding = 1;
-            attrs[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+            attrs[1].format = VK_FORMAT_R8G8B8A8_UNORM;
             attrs[1].offset = 0;
 
             VkPipelineVertexInputStateCreateInfo vi{};
@@ -838,9 +1173,8 @@ namespace lfs::vis {
 
             r = vkCreateGraphicsPipelines(device, context->pipelineCache(), 1, &pi,
                                           nullptr, &pipeline);
-            vkDestroyShaderModule(device, vert, nullptr);
-            vkDestroyShaderModule(device, frag, nullptr);
             if (r != VK_SUCCESS) {
+                destroy_modules();
                 return std::unexpected<std::string>(vkError(
                     "vkCreateGraphicsPipelines(device, context->pipelineCache(), 1, &pi, nullptr, &pipeline)",
                     r,
@@ -854,16 +1188,78 @@ namespace lfs::vis {
             context->setDebugObjectName(VK_OBJECT_TYPE_PIPELINE,
                                         pipeline,
                                         "point_cloud.pipeline");
+
+            // Early-Z fast pipeline (no discard) for small <= 2.25 px point chunks.
+            stages[1].module = frag_fast;
+            r = vkCreateGraphicsPipelines(device, context->pipelineCache(), 1, &pi,
+                                          nullptr, &pipeline_fast);
+            if (r != VK_SUCCESS) {
+                destroy_modules();
+                return std::unexpected<std::string>(vkError(
+                    "vkCreateGraphicsPipelines(point_cloud_fast)",
+                    r,
+                    "Point-cloud fast graphics-pipeline creation failed"));
+            }
+            context->setDebugObjectName(VK_OBJECT_TYPE_PIPELINE,
+                                        pipeline_fast,
+                                        "point_cloud.pipeline.fast");
+
+            // Compute chunk-cull pipeline.
+            std::array<VkDescriptorSetLayoutBinding, kCullBindingCount> cull_bindings{};
+            for (std::uint32_t i = 0; i < cull_bindings.size(); ++i) {
+                cull_bindings[i].binding = i;
+                cull_bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                cull_bindings[i].descriptorCount = 1;
+                cull_bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            }
+            VkDescriptorSetLayoutCreateInfo cdl{};
+            cdl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            cdl.bindingCount = static_cast<std::uint32_t>(cull_bindings.size());
+            cdl.pBindings = cull_bindings.data();
+            r = vkCreateDescriptorSetLayout(device, &cdl, nullptr, &cull_descriptor_set_layout);
+            if (r != VK_SUCCESS) {
+                destroy_modules();
+                return std::unexpected<std::string>(vkError("vkCreateDescriptorSetLayout(point_cloud_cull)", r));
+            }
+            VkPushConstantRange cull_push{};
+            cull_push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            cull_push.size = sizeof(PushConstants);
+            VkPipelineLayoutCreateInfo cpli{};
+            cpli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            cpli.setLayoutCount = 1;
+            cpli.pSetLayouts = &cull_descriptor_set_layout;
+            cpli.pushConstantRangeCount = 1;
+            cpli.pPushConstantRanges = &cull_push;
+            r = vkCreatePipelineLayout(device, &cpli, nullptr, &cull_pipeline_layout);
+            if (r != VK_SUCCESS) {
+                destroy_modules();
+                return std::unexpected<std::string>(vkError("vkCreatePipelineLayout(point_cloud_cull)", r));
+            }
+            VkComputePipelineCreateInfo cpi{};
+            cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cpi.stage.module = cull_comp;
+            cpi.stage.pName = "main";
+            cpi.layout = cull_pipeline_layout;
+            r = vkCreateComputePipelines(device, context->pipelineCache(), 1, &cpi, nullptr, &cull_pipeline);
+            destroy_modules();
+            if (r != VK_SUCCESS) {
+                return std::unexpected<std::string>(vkError("vkCreateComputePipelines(point_cloud_cull)", r));
+            }
+            context->setDebugObjectName(VK_OBJECT_TYPE_PIPELINE,
+                                        cull_pipeline,
+                                        "point_cloud.cull.pipeline");
             return {};
         }
 
         std::expected<void, std::string> createDescriptorPool() {
             VkDescriptorPoolSize ps{};
             ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            ps.descriptorCount = kDescriptorBindingCount;
+            ps.descriptorCount = kDescriptorBindingCount + kCullBindingCount;
             VkDescriptorPoolCreateInfo pi{};
             pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            pi.maxSets = 1;
+            pi.maxSets = 2;
             pi.poolSizeCount = 1;
             pi.pPoolSizes = &ps;
             VkResult r = vkCreateDescriptorPool(device, &pi, nullptr, &descriptor_pool);
@@ -899,6 +1295,14 @@ namespace lfs::vis {
             context->setDebugObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET,
                                         descriptor_set,
                                         "point_cloud.descriptor");
+            ai.pSetLayouts = &cull_descriptor_set_layout;
+            r = vkAllocateDescriptorSets(device, &ai, &cull_descriptor_set);
+            if (r != VK_SUCCESS) {
+                return std::unexpected<std::string>(vkError("vkAllocateDescriptorSets(point_cloud_cull)", r));
+            }
+            context->setDebugObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET,
+                                        cull_descriptor_set,
+                                        "point_cloud.cull.descriptor");
             return {};
         }
 
@@ -1016,6 +1420,7 @@ namespace lfs::vis {
                                          "point_cloud.output[{}].color",
                                          slot_index);
             slot.color_vram_label = std::format("color.slot{}:{}x{}", slot_index, size.x, size.y);
+            vmaSetAllocationName(allocator, slot.color_alloc, "Point-cloud color target");
             lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
                 "vulkan.point_cloud.output_image",
                 slot.color_vram_label,
@@ -1051,7 +1456,8 @@ namespace lfs::vis {
             VkImageCreateInfo depth_info = color_info;
             depth_info.format = kDepthFormat;
             depth_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                               VK_IMAGE_USAGE_SAMPLED_BIT;
+                               VK_IMAGE_USAGE_SAMPLED_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             VmaAllocationInfo depth_allocation_info{};
             r = vmaCreateImage(allocator, &depth_info, &ai, &slot.depth_image,
                                &slot.depth_alloc, &depth_allocation_info);
@@ -1074,6 +1480,7 @@ namespace lfs::vis {
                                          "point_cloud.output[{}].depth",
                                          slot_index);
             slot.depth_vram_label = std::format("depth.slot{}:{}x{}", slot_index, size.x, size.y);
+            vmaSetAllocationName(allocator, slot.depth_alloc, "Point-cloud depth target");
             lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
                 "vulkan.point_cloud.output_image",
                 slot.depth_vram_label,
@@ -1105,21 +1512,29 @@ namespace lfs::vis {
                                          "point_cloud.output[{}].depth.view",
                                          slot_index);
 
+            ++slot.image_generation;
             context->imageBarriers().registerImage(slot.color_image,
+                                                   slot.image_generation,
                                                    VK_IMAGE_ASPECT_COLOR_BIT,
                                                    VK_IMAGE_LAYOUT_UNDEFINED);
             context->imageBarriers().registerImage(slot.depth_image,
+                                                   slot.image_generation,
                                                    VK_IMAGE_ASPECT_DEPTH_BIT,
                                                    VK_IMAGE_LAYOUT_UNDEFINED);
 
             slot.size = size;
             slot.color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
             slot.depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-            ++slot.generation;
             return {};
         }
 
         void destroySlot(OutputSlotResources& slot) {
+            if (depth_snapshot.state == DepthSnapshot::State::Pending &&
+                vkGetFenceStatus(device, depth_snapshot.fence) != VK_SUCCESS) {
+                retired_depth_outputs.push_back(slot);
+                slot = {};
+                return;
+            }
             if (slot.color_image != VK_NULL_HANDLE) {
                 if (!slot.color_vram_label.empty()) {
                     lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
@@ -1127,7 +1542,7 @@ namespace lfs::vis {
                         slot.color_vram_label,
                         0);
                 }
-                context->imageBarriers().forgetImage(slot.color_image);
+                context->imageBarriers().forgetImage(slot.color_image, slot.image_generation);
                 if (slot.color_view != VK_NULL_HANDLE) {
                     vkDestroyImageView(device, slot.color_view, nullptr);
                 }
@@ -1140,7 +1555,7 @@ namespace lfs::vis {
                         slot.depth_vram_label,
                         0);
                 }
-                context->imageBarriers().forgetImage(slot.depth_image);
+                context->imageBarriers().forgetImage(slot.depth_image, slot.image_generation);
                 if (slot.depth_view != VK_NULL_HANDLE) {
                     vkDestroyImageView(device, slot.depth_view, nullptr);
                 }
@@ -1152,6 +1567,18 @@ namespace lfs::vis {
         void destroy() {
             if (device == VK_NULL_HANDLE) {
                 return;
+            }
+            // Viewport scene descriptors sample these output views. Retire that
+            // compositor work before vkDestroyImageView (VUID-01026).
+            if (context != nullptr) {
+                if (!context->waitForSubmittedFrames()) {
+                    LOG_WARN("Point-cloud renderer teardown could not wait for submitted frames: {}",
+                             context->lastError());
+                    if (!context->deviceWaitIdle()) {
+                        LOG_WARN("Point-cloud renderer teardown could not idle device: {}",
+                                 context->lastError());
+                    }
+                }
             }
             // C3: bounded teardown drain. Non-Ready retains fence + command pool
             // (AMB-4 / AMB-C5 — quarantine never authorizes free of in-flight work).
@@ -1187,27 +1614,69 @@ namespace lfs::vis {
                 command_pool = VK_NULL_HANDLE;
                 command_buffer = VK_NULL_HANDLE;
             }
+            if (depth_snapshot.state == DepthSnapshot::State::Pending) {
+                const auto outcome = lfs::rendering::wait_fence_bounded(
+                    device, depth_snapshot.fence, {}, {}, makeWaitContext("point_cloud.destroy.depth"));
+                if (!outcome || *outcome != lfs::rendering::WaitOutcome::Ready) {
+                    LOG_ERROR("Point-cloud depth snapshot did not retire during teardown; retaining resources");
+                    return;
+                }
+            }
+            if (depth_snapshot.fence != VK_NULL_HANDLE)
+                vkDestroyFence(device, depth_snapshot.fence, nullptr);
+            if (depth_snapshot.pool != VK_NULL_HANDLE)
+                vkDestroyCommandPool(device, depth_snapshot.pool, nullptr);
+            depth_snapshot.fence = VK_NULL_HANDLE;
+            depth_snapshot.pool = VK_NULL_HANDLE;
+            depth_snapshot.command = VK_NULL_HANDLE;
+            destroyBuffer(allocator, depth_snapshot.staging);
+            depth_snapshot = {};
+            for (auto& retired : retired_depth_outputs)
+                destroySlot(retired);
+            retired_depth_outputs.clear();
             for (auto& s : slots) {
                 destroySlot(s);
             }
-            destroyBuffer(allocator, cache.positions);
-            destroyBuffer(allocator, cache.colors);
+            for (PointBuffer* const input : {&cache.positions, &cache.colors, &cache.transform_indices,
+                                             &cache.deleted_mask, &cache.selection_mask,
+                                             &cache.preview_selection_mask, &cache.chunk_meta,
+                                             &cache.point_order}) {
+                input->shared = {};
+                destroyBuffer(allocator, input->staged);
+            }
+            upload_stream.reset();
+            device_copy_failed = false;
             destroyBuffer(allocator, cache.transforms);
-            destroyBuffer(allocator, cache.transform_indices);
             destroyBuffer(allocator, cache.visibility);
-            destroyBuffer(allocator, cache.deleted_mask);
-            destroyBuffer(allocator, cache.selection_mask);
-            destroyBuffer(allocator, cache.preview_selection_mask);
             destroyBuffer(allocator, cache.selection_colors);
+            destroyBuffer(allocator, cache.crop_polygon);
+            destroyBuffer(allocator, cache.indirect_fast);
+            destroyBuffer(allocator, cache.indirect_disk);
+            destroyBuffer(allocator, cache.indirect_counts);
+            cache.cached_chunk_count = 0;
+            cache.cached_spatial_chunked = false;
+            cache.cached_has_point_order = false;
+            cache.cached_spatial_has_indices = false;
+            cache.streaming_linear_mode = false;
+            cache.last_streaming_update = {};
             destroyBuffer(allocator, placeholder);
             for (auto& s : pending_stagings) {
                 destroyBuffer(allocator, s);
             }
             pending_stagings.clear();
+            last_graphics_buffers.fill({});
+            last_cull_buffers.fill({});
+            graphics_descriptors_valid = false;
+            cull_descriptors_valid = false;
             if (descriptor_pool != VK_NULL_HANDLE) {
                 vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
                 descriptor_pool = VK_NULL_HANDLE;
                 descriptor_set = VK_NULL_HANDLE;
+                cull_descriptor_set = VK_NULL_HANDLE;
+            }
+            if (pipeline_fast != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device, pipeline_fast, nullptr);
+                pipeline_fast = VK_NULL_HANDLE;
             }
             if (pipeline != VK_NULL_HANDLE) {
                 vkDestroyPipeline(device, pipeline, nullptr);
@@ -1221,10 +1690,483 @@ namespace lfs::vis {
                 vkDestroyDescriptorSetLayout(device, descriptor_set_layout, nullptr);
                 descriptor_set_layout = VK_NULL_HANDLE;
             }
+            if (cull_pipeline != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device, cull_pipeline, nullptr);
+                cull_pipeline = VK_NULL_HANDLE;
+            }
+            if (cull_pipeline_layout != VK_NULL_HANDLE) {
+                vkDestroyPipelineLayout(device, cull_pipeline_layout, nullptr);
+                cull_pipeline_layout = VK_NULL_HANDLE;
+            }
+            if (cull_descriptor_set_layout != VK_NULL_HANDLE) {
+                vkDestroyDescriptorSetLayout(device, cull_descriptor_set_layout, nullptr);
+                cull_descriptor_set_layout = VK_NULL_HANDLE;
+            }
             initialized = false;
             context = nullptr;
             device = VK_NULL_HANDLE;
             allocator = VK_NULL_HANDLE;
+        }
+
+        // Uploads `src` as `dtype`: a device copy into `dst.shared` when possible, else
+        // host staging into `dst.staged`. No copy is in flight when this returns, and a
+        // failed synchronise fails the frame. When `incremental` is true and `dirty_ranges`
+        // is non-empty, only the dirty row slices are copied into `dst.shared` if it already
+        // has enough capacity.
+        [[nodiscard]] lfs::Result<void> uploadPoints(
+            VkCommandBuffer cb,
+            const lfs::core::Tensor& src,
+            const lfs::core::DataType dtype,
+            const VkBufferUsageFlags usage,
+            PointBuffer& dst,
+            const char* const what,
+            const std::vector<std::pair<std::size_t, std::size_t>>* const dirty_ranges = nullptr,
+            const bool incremental = false,
+            const bool scale_u8_colors = false) {
+            const auto failure = [what](std::string detail) {
+                return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::Internal,
+                    .domain = lfs::ErrorDomain::Vulkan,
+                    .user_message = "Point-cloud upload failed.",
+                    .detail = std::format("{}: {}", what, detail),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+            const auto convert_slice = [dtype, scale_u8_colors](const lfs::core::Tensor& t) {
+                if (t.dtype() == dtype) {
+                    return t;
+                }
+                if (scale_u8_colors && t.dtype() == lfs::core::DataType::UInt8 &&
+                    dtype == lfs::core::DataType::Float32) {
+                    return t.to(lfs::core::DataType::Float32) / 255.0f;
+                }
+                return t.to(dtype);
+            };
+            const std::size_t n_rows = src.size(0);
+            const bool use_dirty = incremental && dirty_ranges && !dirty_ranges->empty();
+            if (use_dirty) {
+                for (const auto& [begin, count] : *dirty_ranges) {
+                    if (count == 0 || begin > n_rows || count > n_rows - begin) {
+                        return failure("Invalid point-cloud dirty range");
+                    }
+                }
+            }
+            bool copied = false;
+            if (!device_copy_failed && context->externalMemoryInteropEnabled()) {
+                try {
+                    if (!upload_stream.valid() && !upload_stream.init()) {
+                        throw std::runtime_error(upload_stream.lastError());
+                    }
+                    const bool shape_compatible =
+                        dst.shared.is_valid() &&
+                        dst.shared.dtype() == dtype &&
+                        dst.shared.ndim() == src.ndim() &&
+                        (src.ndim() < 2 || dst.shared.size(1) == src.size(1));
+                    const bool can_patch_in_place =
+                        use_dirty && shape_compatible && dst.shared.size(0) >= n_rows;
+                    if (can_patch_in_place) {
+                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        for (const auto& [begin, count] : *dirty_ranges) {
+                            const auto src_slice = convert_slice(src.slice(0, begin, begin + count));
+                            dst.shared.slice(0, begin, begin + count).copy_from(src_slice);
+                        }
+                        copied = true;
+                    } else {
+                        const bool growable = dirty_ranges != nullptr;
+                        const bool exact_fit = shape_compatible && dst.shared.size(0) == n_rows;
+                        const bool capacity_fit = growable && shape_compatible && dst.shared.size(0) >= n_rows;
+                        if (!exact_fit && !capacity_fit) {
+                            const std::size_t alloc_rows =
+                                growable
+                                    ? std::max<std::size_t>(
+                                          n_rows,
+                                          dst.shared.is_valid() ? dst.shared.size(0) * 2 : n_rows)
+                                    : n_rows;
+                            const lfs::core::TensorShape alloc_shape =
+                                src.ndim() == 2
+                                    ? lfs::core::TensorShape{alloc_rows, src.size(1)}
+                                    : lfs::core::TensorShape{alloc_rows};
+                            dst.shared = {};
+                            auto tensor = makeVulkanExternalTensor(*context, alloc_shape, dtype, alloc_rows,
+                                                                   std::format("point_cloud.{}", what).c_str(), usage);
+                            if (!tensor) {
+                                throw std::runtime_error(tensor.error());
+                            }
+                            tensor->set_stream(upload_stream.stream());
+                            dst.shared = std::move(*tensor);
+                        }
+                        // The trainer read epoch is installed on the current (render) stream.
+                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        const auto full_src = convert_slice(src);
+                        if (dst.shared.size(0) == n_rows) {
+                            dst.shared.copy_from(full_src);
+                        } else if (n_rows > 0) {
+                            dst.shared.slice(0, 0, n_rows).copy_from(full_src);
+                        }
+                        copied = true;
+                    }
+                } catch (const std::exception& e) {
+                    LOG_WARN("Point-cloud {} device copy failed, using host staging: {}", what, e.what());
+                    device_copy_failed = true;
+                }
+                if (upload_stream.valid() && !upload_stream.synchronize()) {
+                    return failure(std::format("upload stream synchronize failed: {}", upload_stream.lastError()));
+                }
+            }
+            if (copied) {
+                destroyBuffer(allocator, dst.staged);
+                return {};
+            }
+            dst.shared = {};
+            const auto host = convert_slice(src).to(lfs::core::Device::CPU).contiguous();
+            if (auto r = uploadInto(cb, usage, host.data_ptr(), host.bytes(), dst.staged, what); !r) {
+                return failure(std::move(r.error()));
+            }
+            return {};
+        }
+
+        // Packs [N, 3] UInt8 or Float32 colors into 4-byte-per-point R8G8B8A8_UNORM.
+        [[nodiscard]] lfs::Result<void> uploadColorsRgba8(
+            VkCommandBuffer cb,
+            const lfs::core::Tensor& src,
+            PointBuffer& dst,
+            const std::vector<std::pair<std::size_t, std::size_t>>* const dirty_ranges = nullptr,
+            const bool incremental = false) {
+            const auto failure = [](std::string detail) {
+                return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::Internal,
+                    .domain = lfs::ErrorDomain::Vulkan,
+                    .user_message = "Point-cloud color upload failed.",
+                    .detail = std::format("colors: {}", detail),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+            const std::size_t n_rows = src.size(0);
+            const bool use_dirty = incremental && dirty_ranges && !dirty_ranges->empty();
+            if (use_dirty) {
+                for (const auto& [begin, count] : *dirty_ranges) {
+                    if (count == 0 || begin > n_rows || count > n_rows - begin) {
+                        return failure("Invalid point-cloud color dirty range");
+                    }
+                }
+            }
+            constexpr VkBufferUsageFlags kUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            bool copied = false;
+            if (!device_copy_failed && context->externalMemoryInteropEnabled()) {
+                try {
+                    if (!upload_stream.valid() && !upload_stream.init()) {
+                        throw std::runtime_error(upload_stream.lastError());
+                    }
+                    const bool shape_compatible =
+                        dst.shared.is_valid() &&
+                        dst.shared.dtype() == lfs::core::DataType::Int32 &&
+                        dst.shared.ndim() == 1;
+                    const bool can_patch =
+                        use_dirty && shape_compatible && dst.shared.size(0) >= n_rows;
+                    if (can_patch) {
+                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        auto* const dst_ptr = reinterpret_cast<std::uint32_t*>(dst.shared.ptr<std::int32_t>());
+                        for (const auto& [begin, count] : *dirty_ranges) {
+                            lfs::core::cuda::pack_point_cloud_colors_rgba8_cuda(
+                                src, dst_ptr + begin, begin, count, upload_stream.stream());
+                        }
+                        copied = true;
+                    } else {
+                        const bool growable = dirty_ranges != nullptr;
+                        const bool exact_fit = shape_compatible && dst.shared.size(0) == n_rows;
+                        const bool capacity_fit = growable && shape_compatible && dst.shared.size(0) >= n_rows;
+                        if (!exact_fit && !capacity_fit) {
+                            const std::size_t alloc_rows =
+                                growable
+                                    ? std::max<std::size_t>(
+                                          n_rows,
+                                          dst.shared.is_valid() ? dst.shared.size(0) * 2 : n_rows)
+                                    : n_rows;
+                            dst.shared = {};
+                            auto tensor = makeVulkanExternalTensor(
+                                *context,
+                                lfs::core::TensorShape{std::max<std::size_t>(alloc_rows, 1)},
+                                lfs::core::DataType::Int32,
+                                std::max<std::size_t>(alloc_rows, 1),
+                                "point_cloud.colors_rgba8",
+                                kUsage);
+                            if (!tensor) {
+                                throw std::runtime_error(tensor.error());
+                            }
+                            tensor->set_stream(upload_stream.stream());
+                            dst.shared = std::move(*tensor);
+                        }
+                        lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                        auto* const dst_ptr = reinterpret_cast<std::uint32_t*>(dst.shared.ptr<std::int32_t>());
+                        lfs::core::cuda::pack_point_cloud_colors_rgba8_cuda(
+                            src, dst_ptr, 0, n_rows, upload_stream.stream());
+                        copied = true;
+                    }
+                } catch (const std::exception& e) {
+                    LOG_WARN("Point-cloud colors RGBA8 device pack failed, using host staging: {}", e.what());
+                    device_copy_failed = true;
+                }
+                if (upload_stream.valid() && !upload_stream.synchronize()) {
+                    return failure(std::format("upload stream synchronize failed: {}", upload_stream.lastError()));
+                }
+            }
+            if (copied) {
+                destroyBuffer(allocator, dst.staged);
+                return {};
+            }
+            dst.shared = {};
+            const lfs::core::Tensor cpu_src =
+                src.device() == lfs::core::Device::CPU ? src : src.to(lfs::core::Device::CPU);
+            std::vector<std::uint32_t> packed(std::max<std::size_t>(n_rows, 1), 0xFF000000u);
+            lfs::core::cuda::pack_point_cloud_colors_rgba8_host(cpu_src, packed.data(), 0, n_rows);
+            if (auto r = uploadInto(cb, kUsage, packed.data(), packed.size() * sizeof(std::uint32_t),
+                                    dst.staged, "colors");
+                !r) {
+                return failure(std::move(r.error()));
+            }
+            return {};
+        }
+
+        // Uploads a per-point mask as packed UInt8 (1 byte/point, padded to 4-byte uint32 alignment).
+        [[nodiscard]] lfs::Result<void> uploadMaskBytes(
+            VkCommandBuffer cb,
+            const lfs::core::Tensor& src,
+            PointBuffer& dst,
+            const char* const what) {
+            const auto failure = [what](std::string detail) {
+                return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::Internal,
+                    .domain = lfs::ErrorDomain::Vulkan,
+                    .user_message = "Point-cloud mask upload failed.",
+                    .detail = std::format("{}: {}", what, detail),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+            const lfs::core::Tensor flat = src.flatten();
+            const std::size_t n_points = flat.numel();
+            const std::size_t padded_bytes = ((n_points + 3u) & ~std::size_t{3u});
+            const std::size_t alloc_bytes = std::max<std::size_t>(padded_bytes, 4u);
+            const auto as_u8 = [&]() -> lfs::core::Tensor {
+                if (flat.dtype() == lfs::core::DataType::UInt8) {
+                    return flat;
+                }
+                return flat.to(lfs::core::DataType::UInt8);
+            };
+
+            bool copied = false;
+            if (!device_copy_failed && context->externalMemoryInteropEnabled()) {
+                try {
+                    if (!upload_stream.valid() && !upload_stream.init()) {
+                        throw std::runtime_error(upload_stream.lastError());
+                    }
+                    const bool exact_fit =
+                        dst.shared.is_valid() &&
+                        dst.shared.dtype() == lfs::core::DataType::UInt8 &&
+                        dst.shared.ndim() == 1 &&
+                        dst.shared.size(0) == alloc_bytes;
+                    if (!exact_fit) {
+                        dst.shared = {};
+                        auto tensor = makeVulkanExternalTensor(
+                            *context,
+                            lfs::core::TensorShape{alloc_bytes},
+                            lfs::core::DataType::UInt8,
+                            alloc_bytes,
+                            std::format("point_cloud.{}", what).c_str(),
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                        if (!tensor) {
+                            throw std::runtime_error(tensor.error());
+                        }
+                        tensor->set_stream(upload_stream.stream());
+                        dst.shared = std::move(*tensor);
+                    }
+                    lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                    const lfs::core::Tensor u8_src = as_u8();
+                    if (n_points > 0) {
+                        dst.shared.slice(0, 0, n_points).copy_from(u8_src);
+                    }
+                    if (alloc_bytes > n_points) {
+                        const cudaError_t err = cudaMemsetAsync(
+                            dst.shared.ptr<std::uint8_t>() + n_points,
+                            0,
+                            alloc_bytes - n_points,
+                            upload_stream.stream());
+                        if (err != cudaSuccess) {
+                            throw std::runtime_error(cudaGetErrorString(err));
+                        }
+                    }
+                    copied = true;
+                } catch (const std::exception& e) {
+                    LOG_WARN("Point-cloud {} device copy failed, using host staging: {}", what, e.what());
+                    device_copy_failed = true;
+                }
+                if (upload_stream.valid() && !upload_stream.synchronize()) {
+                    return failure(std::format("upload stream synchronize failed: {}", upload_stream.lastError()));
+                }
+            }
+            if (copied) {
+                destroyBuffer(allocator, dst.staged);
+                return {};
+            }
+            dst.shared = {};
+            const lfs::core::Tensor host_u8 =
+                (flat.device() == lfs::core::Device::CPU ? as_u8() : as_u8().to(lfs::core::Device::CPU))
+                    .contiguous();
+            std::vector<std::uint8_t> padded(alloc_bytes, 0);
+            if (n_points > 0) {
+                std::memcpy(padded.data(), host_u8.ptr<std::uint8_t>(), n_points);
+            }
+            if (auto r = uploadInto(cb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, padded.data(),
+                                    padded.size(), dst.staged, what);
+                !r) {
+                return failure(std::move(r.error()));
+            }
+            return {};
+        }
+
+        void ensureIndirectBuffers(const std::size_t chunk_count) {
+            const VkDeviceSize cmd_bytes =
+                std::max<VkDeviceSize>(chunk_count * sizeof(VkDrawIndirectCommand), kPlaceholderSize);
+            constexpr VkBufferUsageFlags kCmdUsage =
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+            if (cache.indirect_fast.buffer == VK_NULL_HANDLE || cache.indirect_fast.size < cmd_bytes) {
+                if (!createDeviceBuffer(allocator, cmd_bytes, kCmdUsage, cache.indirect_fast,
+                                        "vulkan.point_cloud.buffer", "indirect_fast")) {
+                    throw std::runtime_error("Failed to allocate fast indirect draw buffer");
+                }
+            }
+            if (cache.indirect_disk.buffer == VK_NULL_HANDLE || cache.indirect_disk.size < cmd_bytes) {
+                if (!createDeviceBuffer(allocator, cmd_bytes, kCmdUsage, cache.indirect_disk,
+                                        "vulkan.point_cloud.buffer", "indirect_disk")) {
+                    throw std::runtime_error("Failed to allocate disk indirect draw buffer");
+                }
+            }
+            if (cache.indirect_counts.buffer == VK_NULL_HANDLE) {
+                if (!createDeviceBuffer(allocator, kPlaceholderSize, kCmdUsage, cache.indirect_counts,
+                                        "vulkan.point_cloud.buffer", "indirect_counts")) {
+                    throw std::runtime_error("Failed to allocate indirect draw-count buffer");
+                }
+            }
+        }
+
+        // Attempts GPU Morton spatial chunking for large point clouds.
+        // Returns true on success, false to fall back cleanly to linear upload.
+        bool tryUploadSpatialChunks(
+            const RenderRequest& req,
+            const std::size_t n_points,
+            const bool has_indices,
+            const bool need_point_order) {
+            if (device_copy_failed || !context->externalMemoryInteropEnabled() ||
+                !context->multiDrawIndirectEnabled() ||
+                n_points < lfs::core::cuda::kPointCloudChunkThreshold ||
+                n_points > std::numeric_limits<std::uint32_t>::max()) {
+                return false;
+            }
+            const std::size_t chunk_count =
+                (n_points + lfs::core::cuda::kPointCloudChunkSize - 1) /
+                lfs::core::cuda::kPointCloudChunkSize;
+            const auto reset_spatial_cache_for_linear_fallback = [&]() {
+                cache.chunk_meta.shared = {};
+                cache.point_order.shared = {};
+                cache.cached_chunk_count = 0;
+                cache.cached_spatial_chunked = false;
+                cache.cached_has_point_order = false;
+                cache.cached_spatial_has_indices = false;
+                // Spatial buffers may have been reallocated or partially written in
+                // Morton order before failing; force a clean full linear re-upload.
+                cache.cached_positions_ptr = nullptr;
+                cache.cached_positions_count = 0;
+                cache.cached_colors_ptr = nullptr;
+                cache.cached_colors_count = 0;
+                cache.cached_transform_indices_ptr = nullptr;
+                cache.cached_transform_indices_count = 0;
+                graphics_descriptors_valid = false;
+                cull_descriptors_valid = false;
+            };
+
+            try {
+                if (!upload_stream.valid() && !upload_stream.init()) {
+                    throw std::runtime_error(upload_stream.lastError());
+                }
+
+                const auto ensure_ext = [&](PointBuffer& dst, const lfs::core::TensorShape& shape,
+                                            const lfs::core::DataType dtype,
+                                            const VkBufferUsageFlags usage,
+                                            const char* const label) {
+                    const bool same =
+                        dst.shared.is_valid() && dst.shared.dtype() == dtype &&
+                        dst.shared.shape() == shape;
+                    if (!same) {
+                        dst.shared = {};
+                        auto tensor = makeVulkanExternalTensor(
+                            *context, shape, dtype, shape[0], label, usage);
+                        if (!tensor) {
+                            throw std::runtime_error(tensor.error());
+                        }
+                        tensor->set_stream(upload_stream.stream());
+                        dst.shared = std::move(*tensor);
+                    }
+                    destroyBuffer(allocator, dst.staged);
+                };
+
+                ensure_ext(cache.positions, lfs::core::TensorShape{n_points, std::size_t{3}},
+                           lfs::core::DataType::Float32, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                           "point_cloud.spatial.positions");
+                ensure_ext(cache.colors, lfs::core::TensorShape{n_points},
+                           lfs::core::DataType::Int32, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                           "point_cloud.spatial.colors_rgba8");
+                ensure_ext(cache.chunk_meta, lfs::core::TensorShape{chunk_count * 8},
+                           lfs::core::DataType::Int32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                           "point_cloud.spatial.chunks");
+                if (has_indices) {
+                    ensure_ext(cache.transform_indices, lfs::core::TensorShape{n_points},
+                               lfs::core::DataType::Int32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               "point_cloud.spatial.transform_indices");
+                } else {
+                    cache.transform_indices.shared = {};
+                }
+                if (need_point_order) {
+                    ensure_ext(cache.point_order, lfs::core::TensorShape{n_points},
+                               lfs::core::DataType::Int32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               "point_cloud.spatial.point_order");
+                } else {
+                    cache.point_order.shared = {};
+                    destroyBuffer(allocator, cache.point_order.staged);
+                }
+
+                ensureIndirectBuffers(chunk_count);
+
+                lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
+                const bool built = lfs::core::cuda::build_spatial_point_chunks(
+                    *req.positions,
+                    *req.colors,
+                    has_indices ? req.transform_indices : nullptr,
+                    cache.positions.shared.ptr<float>(),
+                    reinterpret_cast<std::uint32_t*>(cache.colors.shared.ptr<std::int32_t>()),
+                    has_indices ? cache.transform_indices.shared.ptr<std::int32_t>() : nullptr,
+                    need_point_order
+                        ? reinterpret_cast<std::uint32_t*>(cache.point_order.shared.ptr<std::int32_t>())
+                        : nullptr,
+                    reinterpret_cast<lfs::core::cuda::PointCloudChunkMeta*>(
+                        cache.chunk_meta.shared.ptr<std::int32_t>()),
+                    n_points,
+                    upload_stream.stream());
+                if (!upload_stream.synchronize()) {
+                    throw std::runtime_error(upload_stream.lastError());
+                }
+                if (!built) {
+                    reset_spatial_cache_for_linear_fallback();
+                    return false;
+                }
+                cache.cached_chunk_count = chunk_count;
+                cache.cached_spatial_chunked = true;
+                cache.cached_has_point_order = need_point_order;
+                cache.cached_spatial_has_indices = has_indices;
+                return true;
+            } catch (const std::exception& e) {
+                LOG_WARN("Point-cloud spatial chunk build failed, falling back to linear upload: {}", e.what());
+                reset_spatial_cache_for_linear_fallback();
+                return false;
+            }
         }
 
         std::expected<void, std::string> uploadIfChanged(VkCommandBuffer cb,
@@ -1246,57 +2188,6 @@ namespace lfs::vis {
             if (req.deleted_mask && req.deleted_mask->is_valid() &&
                 req.deleted_mask->numel() != n_points) {
                 return std::unexpected<std::string>("deleted mask must match positions");
-            }
-
-            // positions
-            const void* pos_key = req.positions->ptr<float>();
-            if (pos_key != cache.cached_positions_ptr || cache.cached_positions_count != n_points ||
-                cache.cached_positions_revision != req.positions_revision ||
-                cache.positions.buffer == VK_NULL_HANDLE) {
-                std::vector<float> host;
-                if (!tensorToHost(*req.positions, host)) {
-                    return std::unexpected<std::string>("Failed to read positions to CPU");
-                }
-                if (auto r = uploadInto(cb, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                        host.data(), host.size() * sizeof(float),
-                                        cache.positions, "positions");
-                    !r) {
-                    return r;
-                }
-                cache.cached_positions_ptr = pos_key;
-                cache.cached_positions_count = n_points;
-                cache.cached_positions_revision = req.positions_revision;
-            }
-
-            // colors (handle uint8 / float alike via Tensor::to). Key on the *source*
-            // tensor like positions above — keying on the converted temporary's pointer
-            // compares a fresh per-frame allocation each time, which both dangles and
-            // defeats the cache (forcing a full re-upload every frame for uint8 colors).
-            const void* col_key = req.colors->data_ptr();
-            const lfs::core::DataType col_dtype = req.colors->dtype();
-            if (col_key != cache.cached_colors_ptr || cache.cached_colors_count != n_points ||
-                cache.cached_colors_revision != req.colors_revision ||
-                cache.cached_colors_dtype != col_dtype || cache.colors.buffer == VK_NULL_HANDLE) {
-                const lfs::core::Tensor colors_f32 =
-                    col_dtype == lfs::core::DataType::Float32
-                        ? *req.colors
-                        : (col_dtype == lfs::core::DataType::UInt8
-                               ? req.colors->to(lfs::core::DataType::Float32) / 255.0f
-                               : req.colors->to(lfs::core::DataType::Float32));
-                std::vector<float> host;
-                if (!tensorToHost(colors_f32, host)) {
-                    return std::unexpected<std::string>("Failed to read colors to CPU");
-                }
-                if (auto r = uploadInto(cb, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                        host.data(), host.size() * sizeof(float),
-                                        cache.colors, "colors");
-                    !r) {
-                    return r;
-                }
-                cache.cached_colors_ptr = col_key;
-                cache.cached_colors_count = n_points;
-                cache.cached_colors_dtype = col_dtype;
-                cache.cached_colors_revision = req.colors_revision;
             }
 
             // model_transforms (CPU vector of mat4)
@@ -1327,47 +2218,181 @@ namespace lfs::vis {
                 cache.cached_n_transforms = transforms.size();
             }
 
-            // transform_indices (Tensor)
             const std::size_t expected_indices_count =
                 (cache.cached_n_transforms > 0 && req.transform_indices &&
                  req.transform_indices->is_valid() &&
                  req.transform_indices->numel() == n_points)
                     ? n_points
                     : 0;
-            if (expected_indices_count > 0) {
-                const lfs::core::Tensor indices_i32 =
-                    (req.transform_indices->dtype() == lfs::core::DataType::Int32)
-                        ? *req.transform_indices
-                        : req.transform_indices->to(lfs::core::DataType::Int32);
-                const void* idx_key = indices_i32.ptr<int>();
-                if (idx_key != cache.cached_transform_indices_ptr ||
-                    cache.cached_transform_indices_count != n_points ||
-                    cache.transform_indices.buffer == VK_NULL_HANDLE) {
-                    const auto host = indices_i32.to(lfs::core::Device::CPU).contiguous();
-                    if (auto r = uploadInto(cb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                            host.ptr<int>(), n_points * sizeof(std::int32_t),
-                                            cache.transform_indices, "transform indices");
-                        !r) {
-                        return r;
-                    }
-                    cache.cached_transform_indices_ptr = idx_key;
-                    cache.cached_transform_indices_count = n_points;
+            const bool has_indices = expected_indices_count > 0;
+            const void* idx_key = has_indices ? req.transform_indices->data_ptr() : nullptr;
+            const lfs::core::DataType idx_dtype =
+                has_indices ? req.transform_indices->dtype() : lfs::core::DataType::Int32;
+            const bool idx_same_identity =
+                has_indices &&
+                binding(cache.transform_indices).buffer != VK_NULL_HANDLE &&
+                idx_key == cache.cached_transform_indices_ptr &&
+                idx_dtype == cache.cached_transform_indices_dtype;
+            const bool indices_changed =
+                has_indices
+                    ? (!idx_same_identity || cache.cached_transform_indices_count != n_points)
+                    : (cache.cached_transform_indices_count != 0);
+
+            const void* pos_key = req.positions->ptr<float>();
+            const void* col_key = req.colors->data_ptr();
+            const lfs::core::DataType col_dtype = req.colors->dtype();
+            const bool pos_same_identity =
+                pos_key == cache.cached_positions_ptr && binding(cache.positions).buffer != VK_NULL_HANDLE;
+            const bool col_same_identity =
+                col_key == cache.cached_colors_ptr &&
+                cache.cached_colors_dtype == col_dtype &&
+                binding(cache.colors).buffer != VK_NULL_HANDLE;
+            const bool pos_changed =
+                !pos_same_identity || cache.cached_positions_count != n_points ||
+                cache.cached_positions_revision != req.positions_revision;
+            const bool col_changed =
+                !col_same_identity || cache.cached_colors_count != n_points ||
+                cache.cached_colors_revision != req.colors_revision;
+
+            std::size_t dirty_total = 0;
+            if (req.dirty_ranges) {
+                for (const auto& [begin, count] : *req.dirty_ranges) {
+                    dirty_total += count;
                 }
-            } else {
-                if (cache.transform_indices.buffer == VK_NULL_HANDLE) {
-                    if (!createDeviceBuffer(allocator, kPlaceholderSize,
-                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                            cache.transform_indices,
-                                            "vulkan.point_cloud.buffer",
-                                            "transform_indices.placeholder")) {
-                        return std::unexpected<std::string>("Failed to allocate indices placeholder");
-                    }
+            }
+            const bool is_partial_dirty =
+                !req.force_full_upload && req.dirty_ranges && !req.dirty_ranges->empty() &&
+                dirty_total < n_points;
+            const bool incremental =
+                !cache.cached_spatial_chunked &&
+                pos_same_identity && col_same_identity &&
+                cache.cached_positions_count == cache.cached_colors_count &&
+                cache.cached_positions_count <= n_points &&
+                cache.cached_positions_revision > 0 &&
+                cache.cached_colors_revision > 0 &&
+                req.positions_revision == cache.cached_positions_revision + 1 &&
+                req.colors_revision == cache.cached_colors_revision + 1 &&
+                !req.force_full_upload && req.dirty_ranges && !req.dirty_ranges->empty();
+
+            const auto now = std::chrono::steady_clock::now();
+            constexpr auto kStreamingSpatialSettleDelay = std::chrono::milliseconds(1000);
+            if (is_partial_dirty) {
+                cache.streaming_linear_mode = true;
+                cache.last_streaming_update = now;
+            } else if (req.dirty_ranges == nullptr) {
+                cache.streaming_linear_mode = false;
+            } else if (cache.streaming_linear_mode) {
+                if (pos_changed || col_changed || indices_changed) {
+                    cache.last_streaming_update = now;
+                } else if (now - cache.last_streaming_update >= kStreamingSpatialSettleDelay) {
+                    cache.streaming_linear_mode = false;
                 }
-                cache.cached_transform_indices_ptr = nullptr;
-                cache.cached_transform_indices_count = 0;
             }
 
-            // visibility_mask (vector<bool> → uint32 SSBO)
+            const bool need_point_order =
+                hasPointMask(req.selection_mask, n_points) ||
+                hasPointMask(req.deleted_mask, n_points) ||
+                hasPointMask(req.preview_selection_mask, n_points);
+            const bool can_spatial_chunk =
+                !device_copy_failed && context->externalMemoryInteropEnabled() &&
+                context->multiDrawIndirectEnabled() &&
+                !is_partial_dirty && !incremental && !cache.streaming_linear_mode &&
+                n_points >= lfs::core::cuda::kPointCloudChunkThreshold;
+            const bool spatial_needs_rebuild =
+                can_spatial_chunk &&
+                (pos_changed || col_changed || indices_changed ||
+                 !cache.cached_spatial_chunked ||
+                 (need_point_order && !cache.cached_has_point_order) ||
+                 (has_indices != cache.cached_spatial_has_indices));
+
+            const bool was_spatial_chunked = cache.cached_spatial_chunked;
+            bool uploaded_spatially = false;
+            if (spatial_needs_rebuild) {
+                uploaded_spatially = tryUploadSpatialChunks(req, n_points, has_indices, need_point_order);
+                if (uploaded_spatially) {
+                    cache.cached_positions_ptr = pos_key;
+                    cache.cached_positions_count = n_points;
+                    cache.cached_positions_revision = req.positions_revision;
+                    cache.cached_colors_ptr = col_key;
+                    cache.cached_colors_count = n_points;
+                    cache.cached_colors_dtype = col_dtype;
+                    cache.cached_colors_revision = req.colors_revision;
+                    cache.cached_transform_indices_ptr = idx_key;
+                    cache.cached_transform_indices_dtype = idx_dtype;
+                    cache.cached_transform_indices_count = expected_indices_count;
+                }
+            }
+
+            const bool spatial_fallback = spatial_needs_rebuild && !uploaded_spatially;
+            const bool leave_spatial =
+                !uploaded_spatially && was_spatial_chunked &&
+                (spatial_fallback || pos_changed || col_changed || indices_changed || is_partial_dirty ||
+                 n_points < lfs::core::cuda::kPointCloudChunkThreshold);
+            if (leave_spatial) {
+                cache.chunk_meta.shared = {};
+                cache.point_order.shared = {};
+                cache.cached_chunk_count = 0;
+                cache.cached_spatial_chunked = false;
+                cache.cached_has_point_order = false;
+                cache.cached_spatial_has_indices = false;
+                graphics_descriptors_valid = false;
+                cull_descriptors_valid = false;
+            }
+
+            if (!uploaded_spatially && !cache.cached_spatial_chunked) {
+                const bool need_pos_upload = pos_changed || leave_spatial || spatial_fallback;
+                const bool need_col_upload = col_changed || leave_spatial || spatial_fallback;
+                const bool need_idx_upload = has_indices && (indices_changed || leave_spatial || spatial_fallback);
+                const bool linear_incremental = incremental && !leave_spatial && !spatial_fallback;
+
+                if (need_pos_upload) {
+                    if (auto r = uploadPoints(cb, *req.positions, lfs::core::DataType::Float32,
+                                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, cache.positions, "positions",
+                                              req.dirty_ranges, linear_incremental);
+                        !r) {
+                        return std::unexpected(std::string(r.error().detail()));
+                    }
+                    cache.cached_positions_ptr = pos_key;
+                    cache.cached_positions_count = n_points;
+                    cache.cached_positions_revision = req.positions_revision;
+                }
+
+                // Pack [N, 3] UInt8 or Float32 colors into 4-byte R8G8B8A8_UNORM.
+                if (need_col_upload) {
+                    if (auto r = uploadColorsRgba8(cb, *req.colors, cache.colors,
+                                                   req.dirty_ranges, linear_incremental);
+                        !r) {
+                        return std::unexpected(std::string(r.error().detail()));
+                    }
+                    cache.cached_colors_ptr = col_key;
+                    cache.cached_colors_count = n_points;
+                    cache.cached_colors_dtype = col_dtype;
+                    cache.cached_colors_revision = req.colors_revision;
+                }
+
+                if (need_idx_upload) {
+                    const bool idx_incremental =
+                        linear_incremental && idx_same_identity &&
+                        cache.cached_transform_indices_count <= n_points;
+                    if (auto r = uploadPoints(cb, req.transform_indices->flatten(),
+                                              lfs::core::DataType::Int32,
+                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                              cache.transform_indices, "transform indices",
+                                              req.dirty_ranges, idx_incremental);
+                        !r) {
+                        return std::unexpected(std::string(r.error().detail()));
+                    }
+                    cache.cached_transform_indices_ptr = idx_key;
+                    cache.cached_transform_indices_dtype = idx_dtype;
+                    cache.cached_transform_indices_count = n_points;
+                } else if (!has_indices) {
+                    cache.cached_transform_indices_ptr = nullptr;
+                    cache.cached_transform_indices_dtype = lfs::core::DataType::Int32;
+                    cache.cached_transform_indices_count = 0;
+                }
+            }
+
+            // visibility_mask (vector<bool> -> uint32 SSBO)
             std::vector<std::uint32_t> vis_host;
             if (req.node_visibility_mask && !req.node_visibility_mask->empty()) {
                 vis_host.reserve(req.node_visibility_mask->size());
@@ -1400,7 +2425,7 @@ namespace lfs::vis {
 
             const auto upload_mask_if_changed =
                 [&](const lfs::core::Tensor* const mask,
-                    ManagedBuffer& buffer,
+                    PointBuffer& buffer,
                     const char* const what,
                     const void*& cached_ptr,
                     std::size_t& cached_id,
@@ -1420,22 +2445,14 @@ namespace lfs::vis {
                 const void* const mask_ptr = mask;
                 const std::size_t mask_id = mask->debug_id();
                 const bool changed =
-                    buffer.buffer == VK_NULL_HANDLE ||
+                    binding(buffer).buffer == VK_NULL_HANDLE ||
                     cached_ptr != mask_ptr ||
                     cached_id != mask_id ||
                     cached_count != n_points ||
                     (cached_revision && *cached_revision != revision);
                 if (changed) {
-                    auto host = maskTensorToUint32Host(*mask);
-                    if (host.size() != n_points) {
-                        return std::unexpected<std::string>(
-                            std::format("{} mask size mismatch", what));
-                    }
-                    if (auto r = uploadInto(cb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                            host.data(), host.size() * sizeof(std::uint32_t),
-                                            buffer, what);
-                        !r) {
-                        return std::unexpected(r.error());
+                    if (auto r = uploadMaskBytes(cb, *mask, buffer, what); !r) {
+                        return std::unexpected(std::string(r.error().detail()));
                     }
                     cached_ptr = mask_ptr;
                     cached_id = mask_id;
@@ -1505,62 +2522,129 @@ namespace lfs::vis {
                 }
             }
 
+            // A few hundred bytes, uploaded only when the outline changes.
+            if (hasCropPolygon(req) &&
+                (cache.crop_polygon.buffer == VK_NULL_HANDLE ||
+                 !std::ranges::equal(cache.cached_crop_polygon, req.crop_polygon->vertices))) {
+                static_assert(sizeof(glm::vec2) == sizeof(float) * 2);
+                if (auto r = uploadInto(cb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, req.crop_polygon->vertices.data(),
+                                        req.crop_polygon->vertices.size_bytes(), cache.crop_polygon, "crop polygon");
+                    !r) {
+                    return r;
+                }
+                cache.cached_crop_polygon.assign(req.crop_polygon->vertices.begin(), req.crop_polygon->vertices.end());
+            }
+
             return {};
         }
 
-        void updateDescriptorSet() {
-            VkBuffer transforms_buf = (cache.cached_n_transforms > 0)
-                                          ? cache.transforms.buffer
-                                          : placeholder.buffer;
-            VkBuffer indices_buf = (cache.cached_transform_indices_count > 0)
-                                       ? cache.transform_indices.buffer
-                                       : placeholder.buffer;
-            VkBuffer visibility_buf = (cache.cached_n_visibility > 0)
-                                          ? cache.visibility.buffer
-                                          : placeholder.buffer;
-            VkBuffer deleted_buf = (cache.cached_deleted_mask_count > 0)
-                                       ? cache.deleted_mask.buffer
-                                       : placeholder.buffer;
-            VkBuffer selection_buf = (cache.cached_selection_mask_count > 0)
-                                         ? cache.selection_mask.buffer
-                                         : placeholder.buffer;
-            VkBuffer preview_selection_buf = (cache.cached_preview_selection_mask_count > 0)
-                                                 ? cache.preview_selection_mask.buffer
-                                                 : placeholder.buffer;
+        void updateDescriptorSet(const bool has_polygon) {
+            const DescriptorBinding unused = managedBinding(placeholder);
+            const DescriptorBinding transforms_binding =
+                (cache.cached_n_transforms > 0 && cache.transforms.buffer != VK_NULL_HANDLE)
+                    ? managedBinding(cache.transforms)
+                    : unused;
+            const DescriptorBinding raw_indices = bindingWithGen(cache.transform_indices);
+            const DescriptorBinding indices_binding =
+                (cache.cached_transform_indices_count > 0 && raw_indices.info.buffer != VK_NULL_HANDLE)
+                    ? raw_indices
+                    : unused;
+            const DescriptorBinding visibility_binding =
+                (cache.cached_n_visibility > 0 && cache.visibility.buffer != VK_NULL_HANDLE)
+                    ? managedBinding(cache.visibility)
+                    : unused;
             const bool has_selection_colors =
                 cache.cached_selection_colors_valid &&
                 cache.selection_colors.buffer != VK_NULL_HANDLE;
-            VkBuffer selection_colors_buf = has_selection_colors
-                                                ? cache.selection_colors.buffer
-                                                : placeholder.buffer;
+            const DescriptorBinding selection_colors_binding =
+                has_selection_colors ? managedBinding(cache.selection_colors) : unused;
+            const DescriptorBinding crop_polygon_binding =
+                (has_polygon && cache.crop_polygon.buffer != VK_NULL_HANDLE)
+                    ? managedBinding(cache.crop_polygon)
+                    : unused;
+            const DescriptorBinding raw_point_order = bindingWithGen(cache.point_order);
+            const DescriptorBinding point_order_binding =
+                (cache.cached_spatial_chunked && cache.cached_has_point_order &&
+                 raw_point_order.info.buffer != VK_NULL_HANDLE)
+                    ? raw_point_order
+                    : unused;
 
-            std::array<VkDescriptorBufferInfo, kDescriptorBindingCount> infos{};
-            infos[kBindingModelTransforms].buffer = transforms_buf;
-            infos[kBindingModelTransforms].range = VK_WHOLE_SIZE;
-            infos[kBindingTransformIndices].buffer = indices_buf;
-            infos[kBindingTransformIndices].range = VK_WHOLE_SIZE;
-            infos[kBindingVisibility].buffer = visibility_buf;
-            infos[kBindingVisibility].range = VK_WHOLE_SIZE;
-            infos[kBindingSelectionMask].buffer = selection_buf;
-            infos[kBindingSelectionMask].range = VK_WHOLE_SIZE;
-            infos[kBindingPreviewSelectionMask].buffer = preview_selection_buf;
-            infos[kBindingPreviewSelectionMask].range = VK_WHOLE_SIZE;
-            infos[kBindingSelectionColors].buffer = selection_colors_buf;
-            infos[kBindingSelectionColors].range = VK_WHOLE_SIZE;
-            infos[kBindingDeletedMask].buffer = deleted_buf;
-            infos[kBindingDeletedMask].range = VK_WHOLE_SIZE;
+            std::array<DescriptorBinding, kDescriptorBindingCount> bindings{};
+            bindings[kBindingModelTransforms] = transforms_binding;
+            bindings[kBindingTransformIndices] = indices_binding;
+            bindings[kBindingVisibility] = visibility_binding;
+            bindings[kBindingSelectionMask] =
+                cache.cached_selection_mask_count > 0 ? bindingWithGen(cache.selection_mask) : unused;
+            bindings[kBindingPreviewSelectionMask] =
+                cache.cached_preview_selection_mask_count > 0
+                    ? bindingWithGen(cache.preview_selection_mask)
+                    : unused;
+            bindings[kBindingSelectionColors] = selection_colors_binding;
+            bindings[kBindingDeletedMask] =
+                cache.cached_deleted_mask_count > 0 ? bindingWithGen(cache.deleted_mask) : unused;
+            bindings[kBindingCropPolygon] = crop_polygon_binding;
+            bindings[kBindingPointOrder] = point_order_binding;
 
-            std::array<VkWriteDescriptorSet, kDescriptorBindingCount> writes{};
-            for (std::uint32_t i = 0; i < writes.size(); ++i) {
-                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[i].dstSet = descriptor_set;
-                writes[i].dstBinding = i;
-                writes[i].descriptorCount = 1;
-                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                writes[i].pBufferInfo = &infos[i];
+            const auto same_binding = [](const DescriptorBinding& a, const DescriptorBinding& b) {
+                return a.generation != 0 &&
+                       a.generation == b.generation &&
+                       a.info.buffer == b.info.buffer &&
+                       a.info.offset == b.info.offset &&
+                       a.info.range == b.info.range;
+            };
+            bool graphics_dirty = !graphics_descriptors_valid;
+            for (std::size_t i = 0; !graphics_dirty && i < bindings.size(); ++i) {
+                if (!same_binding(bindings[i], last_graphics_buffers[i])) {
+                    graphics_dirty = true;
+                }
             }
-            vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()),
-                                   writes.data(), 0, nullptr);
+            if (graphics_dirty) {
+                std::array<VkWriteDescriptorSet, kDescriptorBindingCount> writes{};
+                for (std::uint32_t i = 0; i < writes.size(); ++i) {
+                    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[i].dstSet = descriptor_set;
+                    writes[i].dstBinding = i;
+                    writes[i].descriptorCount = 1;
+                    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    writes[i].pBufferInfo = &bindings[i].info;
+                }
+                vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()),
+                                       writes.data(), 0, nullptr);
+                last_graphics_buffers = bindings;
+                graphics_descriptors_valid = true;
+            }
+
+            if (cache.cached_spatial_chunked && cache.cached_chunk_count > 0) {
+                std::array<DescriptorBinding, kCullBindingCount> cull_bindings{};
+                cull_bindings[kCullBindingChunks] = bindingWithGen(cache.chunk_meta);
+                cull_bindings[kCullBindingTransforms] = transforms_binding;
+                cull_bindings[kCullBindingVisibility] = visibility_binding;
+                cull_bindings[kCullBindingFastDraws] = managedBinding(cache.indirect_fast);
+                cull_bindings[kCullBindingDiskDraws] = managedBinding(cache.indirect_disk);
+                cull_bindings[kCullBindingDrawCounts] = managedBinding(cache.indirect_counts);
+
+                bool cull_dirty = !cull_descriptors_valid;
+                for (std::size_t i = 0; !cull_dirty && i < cull_bindings.size(); ++i) {
+                    if (!same_binding(cull_bindings[i], last_cull_buffers[i])) {
+                        cull_dirty = true;
+                    }
+                }
+                if (cull_dirty) {
+                    std::array<VkWriteDescriptorSet, kCullBindingCount> cull_writes{};
+                    for (std::uint32_t i = 0; i < cull_writes.size(); ++i) {
+                        cull_writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        cull_writes[i].dstSet = cull_descriptor_set;
+                        cull_writes[i].dstBinding = i;
+                        cull_writes[i].descriptorCount = 1;
+                        cull_writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        cull_writes[i].pBufferInfo = &cull_bindings[i].info;
+                    }
+                    vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(cull_writes.size()),
+                                           cull_writes.data(), 0, nullptr);
+                    last_cull_buffers = cull_bindings;
+                    cull_descriptors_valid = true;
+                }
+            }
         }
 
         std::expected<RenderResult, std::string> doRender(const RenderRequest& req,
@@ -1604,6 +2688,44 @@ namespace lfs::vis {
                 }
             }
 
+            // Retire completed depth-snapshot transfers and ensure any pending
+            // snapshot reading this slot finishes before we clear/overwrite it.
+            if (depth_snapshot.state == DepthSnapshot::State::Pending) {
+                VkResult depth_status = vkGetFenceStatus(device, depth_snapshot.fence);
+                if (depth_status == VK_NOT_READY && depth_snapshot.target == output_slot) {
+                    auto depth_wait_ctx = makeWaitContext("point_cloud.render.depth_snapshot_prewait");
+                    auto depth_outcome = lfs::rendering::wait_fence_bounded(
+                        device,
+                        depth_snapshot.fence,
+                        std::stop_token{},
+                        lfs::rendering::VulkanWaitPolicy{},
+                        depth_wait_ctx);
+                    if (!depth_outcome.has_value() ||
+                        *depth_outcome != lfs::rendering::WaitOutcome::Ready) {
+                        return std::unexpected<std::string>(
+                            formatFenceWaitUnexpected("depth snapshot prewait", depth_outcome));
+                    }
+                    depth_status = VK_SUCCESS;
+                }
+                if (depth_status == VK_SUCCESS) {
+                    depth_snapshot.state = DepthSnapshot::State::Empty;
+                    if (depth_snapshot.staging.allocation != VK_NULL_HANDLE) {
+                        const VkResult inv = vmaInvalidateAllocation(
+                            allocator, depth_snapshot.staging.allocation, 0, VK_WHOLE_SIZE);
+                        if (inv == VK_SUCCESS) {
+                            depth_snapshot.state = DepthSnapshot::State::Ready;
+                        }
+                    }
+                    for (auto& retired : retired_depth_outputs) {
+                        destroySlot(retired);
+                    }
+                    retired_depth_outputs.clear();
+                } else if (depth_status != VK_NOT_READY) {
+                    return std::unexpected<std::string>(
+                        vkError("vkGetFenceStatus(point-cloud depth)", depth_status));
+                }
+            }
+
             auto& slot = slots[slot_idx];
             const bool will_recreate = slot.color_image == VK_NULL_HANDLE ||
                                        slot.depth_image == VK_NULL_HANDLE ||
@@ -1637,6 +2759,7 @@ namespace lfs::vis {
                 return std::unexpected<std::string>(vkError("vkBeginCommandBuffer", r));
             }
 
+            const std::size_t stagings_before = pending_stagings.size();
             if (auto u = uploadIfChanged(command_buffer, req); !u) {
                 const VkResult end_result = vkEndCommandBuffer(command_buffer);
                 if (end_result != VK_SUCCESS) {
@@ -1652,40 +2775,46 @@ namespace lfs::vis {
                 }
                 return std::unexpected<std::string>(u.error());
             }
+            const bool used_transfer_cb = pending_stagings.size() > stagings_before;
 
-            // Make the just-uploaded data visible to the vertex stage.
-            VkMemoryBarrier2 xfer_to_vert{};
-            xfer_to_vert.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-            xfer_to_vert.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-            xfer_to_vert.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            xfer_to_vert.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-                                        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-            xfer_to_vert.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
-                                         VK_ACCESS_2_SHADER_READ_BIT;
-            VkDependencyInfo xfer_dependency{};
-            xfer_dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-            xfer_dependency.memoryBarrierCount = 1;
-            xfer_dependency.pMemoryBarriers = &xfer_to_vert;
-            vkCmdPipelineBarrier2(command_buffer, &xfer_dependency);
+            // Make host-staged transfer copies visible to compute cull and vertex stages.
+            if (used_transfer_cb) {
+                VkMemoryBarrier2 xfer_to_shader{};
+                xfer_to_shader.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                xfer_to_shader.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                xfer_to_shader.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                xfer_to_shader.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                              VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                                              VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+                xfer_to_shader.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                                               VK_ACCESS_2_SHADER_READ_BIT;
+                VkDependencyInfo xfer_dependency{};
+                xfer_dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                xfer_dependency.memoryBarrierCount = 1;
+                xfer_dependency.pMemoryBarriers = &xfer_to_shader;
+                vkCmdPipelineBarrier2(command_buffer, &xfer_dependency);
+            }
 
-            updateDescriptorSet();
+            updateDescriptorSet(hasCropPolygon(req));
 
-            VkDeviceSize zero_offsets[2] = {0, 0};
-            VkBuffer vbufs[2] = {cache.positions.buffer, cache.colors.buffer};
+            const VkDescriptorBufferInfo positions = binding(cache.positions);
+            const VkDescriptorBufferInfo colors = binding(cache.colors);
+            VkDeviceSize vbuf_offsets[2] = {positions.offset, colors.offset};
+            VkBuffer vbufs[2] = {positions.buffer, colors.buffer};
             if (vbufs[0] == VK_NULL_HANDLE || vbufs[1] == VK_NULL_HANDLE ||
                 cache.cached_positions_count > std::numeric_limits<std::uint32_t>::max() ||
-                cache.positions.size < cache.cached_positions_count * sizeof(float) * 3u ||
-                cache.colors.size < cache.cached_positions_count * sizeof(float) * 3u) {
+                positions.range < cache.cached_positions_count * sizeof(float) * 3u ||
+                colors.range < cache.cached_positions_count * sizeof(std::uint32_t)) {
                 const std::string error = std::format(
                     "Point-cloud draw requires non-null vertex buffers, a 32-bit vertex count, and allocations large enough for all vertices (positions_buffer={:#x}, positions_size={}, colors_buffer={:#x}, colors_size={}, vertex_count={}, maximum_vertex_count={}, required_positions_bytes={}, required_colors_bytes={}) ({}:{})",
                     vkHandleValue(vbufs[0]),
-                    cache.positions.size,
+                    positions.range,
                     vkHandleValue(vbufs[1]),
-                    cache.colors.size,
+                    colors.range,
                     cache.cached_positions_count,
                     std::numeric_limits<std::uint32_t>::max(),
                     cache.cached_positions_count * sizeof(float) * 3u,
-                    cache.cached_positions_count * sizeof(float) * 3u,
+                    cache.cached_positions_count * sizeof(std::uint32_t),
                     __FILE__,
                     __LINE__);
                 const VkResult cleanup_result = vkEndCommandBuffer(command_buffer);
@@ -1699,11 +2828,100 @@ namespace lfs::vis {
                 return std::unexpected<std::string>(error);
             }
 
+            // 64 is the lower bound of Vulkan's guaranteed pointSizeRange; the
+            // shader clamps gl_PointSize to this so very-near points don't
+            // exceed device limits.
+            constexpr int kMaxPointSize = 64;
+            PushConstants push{};
+            writePushConstants(push, req,
+                               kMaxPointSize,
+                               static_cast<int>(cache.cached_n_transforms),
+                               static_cast<int>(cache.cached_n_visibility),
+                               cache.cached_transform_indices_count > 0,
+                               cache.cached_selection_mask_count > 0,
+                               cache.cached_preview_selection_mask_count > 0,
+                               cache.cached_deleted_mask_count > 0,
+                               hasCropPolygon(req),
+                               cache.cached_spatial_chunked && cache.cached_has_point_order);
+            // Hash the depth-affecting state, not the frame counter: UI-only
+            // redraws can reuse the completed snapshot while the mouse moves.
+            std::uint64_t identity = 1469598103934665603ull;
+            const auto hash = [&](const void* data, std::size_t size) {
+                const auto* bytes = static_cast<const unsigned char*>(data);
+                for (std::size_t i = 0; i < size; ++i)
+                    identity = (identity ^ bytes[i]) * 1099511628211ull;
+            };
+            hash(&push, sizeof(push));
+            hash(&req.positions, sizeof(req.positions));
+            hash(&req.positions_revision, sizeof(req.positions_revision));
+            hash(&req.deleted_mask_revision, sizeof(req.deleted_mask_revision));
+            hash(&req.selection_revision, sizeof(req.selection_revision));
+            hash(&req.preview_selection_revision, sizeof(req.preview_selection_revision));
+            if (hasCropPolygon(req))
+                hash(req.crop_polygon->vertices.data(), req.crop_polygon->vertices.size_bytes());
+            if (req.model_transforms)
+                hash(req.model_transforms->data(), req.model_transforms->size() * sizeof(glm::mat4));
+            if (req.node_visibility_mask)
+                for (const bool visible : *req.node_visibility_mask)
+                    hash(&visible, sizeof(visible));
+            slot.depth_identity = identity;
+
+            const bool use_spatial_cull =
+                cache.cached_spatial_chunked && cache.cached_chunk_count > 0 &&
+                cull_pipeline != VK_NULL_HANDLE;
+            const bool use_compact_indirect =
+                use_spatial_cull && context->drawIndirectCountEnabled();
+            if (use_spatial_cull) {
+                const auto chunk_count = static_cast<std::uint32_t>(cache.cached_chunk_count);
+                if (use_compact_indirect) {
+                    vkCmdFillBuffer(command_buffer, cache.indirect_counts.buffer, 0,
+                                    sizeof(std::uint32_t) * 2u, 0u);
+                    VkMemoryBarrier2 fill_to_cull{};
+                    fill_to_cull.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                    fill_to_cull.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                    fill_to_cull.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    fill_to_cull.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    fill_to_cull.dstAccessMask =
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+                    VkDependencyInfo fill_dep{};
+                    fill_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    fill_dep.memoryBarrierCount = 1;
+                    fill_dep.pMemoryBarriers = &fill_to_cull;
+                    vkCmdPipelineBarrier2(command_buffer, &fill_dep);
+                }
+
+                PushConstants cull_push = push;
+                cull_push.counts[3] = static_cast<int>(chunk_count);
+                if (use_compact_indirect) {
+                    cull_push.counts[2] |= kFlagCompactIndirect;
+                }
+                vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, cull_pipeline);
+                vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                        cull_pipeline_layout, 0, 1, &cull_descriptor_set, 0, nullptr);
+                vkCmdPushConstants(command_buffer, cull_pipeline_layout,
+                                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cull_push), &cull_push);
+                vkCmdDispatch(command_buffer, (chunk_count + 63u) / 64u, 1u, 1u);
+
+                VkMemoryBarrier2 cull_to_indirect{};
+                cull_to_indirect.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                cull_to_indirect.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                cull_to_indirect.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+                cull_to_indirect.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+                cull_to_indirect.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+                VkDependencyInfo cull_dep{};
+                cull_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                cull_dep.memoryBarrierCount = 1;
+                cull_dep.pMemoryBarriers = &cull_to_indirect;
+                vkCmdPipelineBarrier2(command_buffer, &cull_dep);
+            }
+
             // Transition output images for rendering.
             context->imageBarriers().transitionImage(command_buffer, slot.color_image,
+                                                     slot.image_generation,
                                                      VK_IMAGE_ASPECT_COLOR_BIT,
                                                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             context->imageBarriers().transitionImage(command_buffer, slot.depth_image,
+                                                     slot.image_generation,
                                                      VK_IMAGE_ASPECT_DEPTH_BIT,
                                                      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
 
@@ -1754,40 +2972,49 @@ namespace lfs::vis {
             vkCmdSetViewport(command_buffer, 0, 1, &vp);
             vkCmdSetScissor(command_buffer, 0, 1, &area);
 
-            vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     pipeline_layout, 0, 1, &descriptor_set, 0, nullptr);
-
-            vkCmdBindVertexBuffers(command_buffer, 0, 2, vbufs, zero_offsets);
-
-            // 64 is the lower bound of Vulkan's guaranteed pointSizeRange; the
-            // shader clamps gl_PointSize to this so very-near points don't
-            // exceed device limits.
-            constexpr int kMaxPointSize = 64;
-            PushConstants push{};
-            writePushConstants(push, req,
-                               kMaxPointSize,
-                               static_cast<int>(cache.cached_n_transforms),
-                               static_cast<int>(cache.cached_n_visibility),
-                               cache.cached_transform_indices_count > 0,
-                               cache.cached_selection_mask_count > 0,
-                               cache.cached_preview_selection_mask_count > 0,
-                               cache.cached_deleted_mask_count > 0);
+            vkCmdBindVertexBuffers(command_buffer, 0, 2, vbufs, vbuf_offsets);
             vkCmdPushConstants(command_buffer, pipeline_layout,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(push), &push);
 
-            const std::uint32_t vertex_count =
-                static_cast<std::uint32_t>(cache.cached_positions_count);
-            vkCmdDraw(command_buffer, vertex_count, 1, 0, 0);
+            if (use_spatial_cull) {
+                const auto chunk_count = static_cast<std::uint32_t>(cache.cached_chunk_count);
+                vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_fast);
+                if (use_compact_indirect) {
+                    vkCmdDrawIndirectCount(command_buffer, cache.indirect_fast.buffer, 0,
+                                           cache.indirect_counts.buffer, 0,
+                                           chunk_count, sizeof(VkDrawIndirectCommand));
+                } else {
+                    vkCmdDrawIndirect(command_buffer, cache.indirect_fast.buffer, 0,
+                                      chunk_count, sizeof(VkDrawIndirectCommand));
+                }
+                vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                if (use_compact_indirect) {
+                    vkCmdDrawIndirectCount(command_buffer, cache.indirect_disk.buffer, 0,
+                                           cache.indirect_counts.buffer, sizeof(std::uint32_t),
+                                           chunk_count, sizeof(VkDrawIndirectCommand));
+                } else {
+                    vkCmdDrawIndirect(command_buffer, cache.indirect_disk.buffer, 0,
+                                      chunk_count, sizeof(VkDrawIndirectCommand));
+                }
+            } else {
+                vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                const std::uint32_t vertex_count =
+                    static_cast<std::uint32_t>(cache.cached_positions_count);
+                vkCmdDraw(command_buffer, vertex_count, 1, 0, 0);
+            }
 
             vkCmdEndRendering(command_buffer);
 
             // Transition both outputs to SHADER_READ_ONLY for downstream sampling.
             context->imageBarriers().transitionImage(command_buffer, slot.color_image,
+                                                     slot.image_generation,
                                                      VK_IMAGE_ASPECT_COLOR_BIT,
                                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             context->imageBarriers().transitionImage(command_buffer, slot.depth_image,
+                                                     slot.image_generation,
                                                      VK_IMAGE_ASPECT_DEPTH_BIT,
                                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
@@ -1795,9 +3022,11 @@ namespace lfs::vis {
             const VkImageLayout previous_depth_layout = slot.depth_layout;
             const auto restore_tracked_layouts = [&]() {
                 context->imageBarriers().registerImage(slot.color_image,
+                                                       slot.image_generation,
                                                        VK_IMAGE_ASPECT_COLOR_BIT,
                                                        previous_color_layout);
                 context->imageBarriers().registerImage(slot.depth_image,
+                                                       slot.image_generation,
                                                        VK_IMAGE_ASPECT_DEPTH_BIT,
                                                        previous_depth_layout);
             };
@@ -1877,7 +3106,7 @@ namespace lfs::vis {
                                                 VK_ERROR_INITIALIZATION_FAILED);
                 return std::unexpected<std::string>(error);
             }
-            r = vkQueueSubmit(submit_queue, 1, &si, fence);
+            r = lfs::rendering::vk_queue_submit_synced(submit_queue, 1, &si, fence);
             if (r != VK_SUCCESS) {
                 restore_tracked_layouts();
                 rejectSubmissionAndMaybeReplace("vkQueueSubmit", r);
@@ -1902,6 +3131,7 @@ namespace lfs::vis {
             slot.color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             slot.depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             ++slot.generation;
+            slot.clip_to_view = req.view * glm::inverse(req.view_projection);
 
             RenderResult result{};
             result.image = slot.color_image;
@@ -1919,7 +3149,9 @@ namespace lfs::vis {
 
         std::expected<std::shared_ptr<lfs::core::Tensor>, std::string> readOutputImage(
             VulkanContext& ctx,
-            OutputSlot output_slot) {
+            OutputSlot output_slot,
+            const PointCloudVulkanRenderer::DepthSampleRequest* depth_request = nullptr,
+            bool uint8_rgba = false) {
             std::lock_guard<std::mutex> command_lock(command_mutex);
             if (!initialized || context == nullptr) {
                 return std::unexpected<std::string>("Point-cloud output readback requested before renderer initialization");
@@ -1941,6 +3173,19 @@ namespace lfs::vis {
             if (slot.color_image == VK_NULL_HANDLE || slot.size.x <= 0 || slot.size.y <= 0) {
                 return std::unexpected<std::string>("Point-cloud output readback requested for an empty output slot");
             }
+
+            glm::ivec2 depth_pixel{0, 0};
+            if (depth_request) {
+                const auto source = depth_request->source_size;
+                const auto pixel = depth_request->pixel;
+                if (source.x <= 0 || source.y <= 0 || pixel.x < 0 || pixel.y < 0 ||
+                    pixel.x >= source.x || pixel.y >= source.y) {
+                    return std::unexpected("Point-cloud depth pixel is outside the viewport");
+                }
+                depth_pixel = {pixel.x * slot.size.x / source.x, pixel.y * slot.size.y / source.y};
+            }
+            const auto image = depth_request ? slot.depth_image : slot.color_image;
+            const auto aspect = depth_request ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 
             if (!ctx.waitForSubmittedFrames()) {
                 return std::unexpected<std::string>(ctx.lastError());
@@ -1966,8 +3211,8 @@ namespace lfs::vis {
             pending_stagings.clear();
 
             const VkDeviceSize byte_count =
-                static_cast<VkDeviceSize>(slot.size.x) *
-                static_cast<VkDeviceSize>(slot.size.y) *
+                static_cast<VkDeviceSize>(depth_request ? 1 : slot.size.x) *
+                static_cast<VkDeviceSize>(depth_request ? 1 : slot.size.y) *
                 static_cast<VkDeviceSize>(4);
             if (byte_count == 0) {
                 return std::unexpected<std::string>("Point-cloud output readback has zero bytes");
@@ -2034,33 +3279,36 @@ namespace lfs::vis {
             }
 
             const VkImageLayout restore_layout =
-                slot.color_layout != VK_IMAGE_LAYOUT_UNDEFINED
-                    ? slot.color_layout
+                (depth_request ? slot.depth_layout : slot.color_layout) != VK_IMAGE_LAYOUT_UNDEFINED
+                    ? (depth_request ? slot.depth_layout : slot.color_layout)
                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             ctx.imageBarriers().transitionImage(command_buffer,
-                                                slot.color_image,
-                                                VK_IMAGE_ASPECT_COLOR_BIT,
+                                                image,
+                                                slot.image_generation,
+                                                aspect,
                                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
             VkBufferImageCopy copy_region{};
-            copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            copy_region.imageSubresource.aspectMask = aspect;
+            copy_region.imageOffset = {depth_pixel.x, depth_pixel.y, 0};
             copy_region.imageSubresource.layerCount = 1;
             copy_region.imageExtent = {
-                static_cast<std::uint32_t>(slot.size.x),
-                static_cast<std::uint32_t>(slot.size.y),
+                static_cast<std::uint32_t>(depth_request ? 1 : slot.size.x),
+                static_cast<std::uint32_t>(depth_request ? 1 : slot.size.y),
                 1};
             vkCmdCopyImageToBuffer(command_buffer,
-                                   slot.color_image,
+                                   image,
                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    staging.buffer,
                                    1,
                                    &copy_region);
 
             ctx.imageBarriers().transitionImage(command_buffer,
-                                                slot.color_image,
-                                                VK_IMAGE_ASPECT_COLOR_BIT,
+                                                image,
+                                                slot.image_generation,
+                                                aspect,
                                                 restore_layout);
-            slot.color_layout = restore_layout;
+            (depth_request ? slot.depth_layout : slot.color_layout) = restore_layout;
 
             r = vkEndCommandBuffer(command_buffer);
             if (r != VK_SUCCESS) {
@@ -2131,10 +3379,10 @@ namespace lfs::vis {
                                                 VK_ERROR_INITIALIZATION_FAILED);
                 return std::unexpected<std::string>(error);
             }
-            r = vkQueueSubmit(submit_queue, 1, &submit_info, fence);
+            r = lfs::rendering::vk_queue_submit_synced(submit_queue, 1, &submit_info, fence);
             if (r != VK_SUCCESS) {
-                rejectSubmissionAndMaybeReplace("vkQueueSubmit(point-cloud readback)", r);
-                return std::unexpected<std::string>(vkError("vkQueueSubmit(point-cloud readback)", r));
+                rejectSubmissionAndMaybeReplace("lfs::rendering::vk_queue_submit_synced(point-cloud readback)", r);
+                return std::unexpected<std::string>(vkError("lfs::rendering::vk_queue_submit_synced(point-cloud readback)", r));
             }
             {
                 using lfs::rendering::apply_submission_transition;
@@ -2171,11 +3419,39 @@ namespace lfs::vis {
                 return std::unexpected<std::string>(vkError("vmaInvalidateAllocation(point-cloud readback)", r));
             }
 
+            if (depth_request) {
+                const float ndc = *static_cast<const float*>(staging.allocation_info.pMappedData);
+                float depth = -1.0f;
+                if (std::isfinite(ndc) && ndc < 1.0f) {
+                    // Vulkan stores clip Z/W directly. Use the submitted projection,
+                    // including orthographic mode, rather than current UI settings.
+                    const float nx = 2.0f * (depth_pixel.x + 0.5f) / slot.size.x - 1.0f;
+                    const float ny = 2.0f * (depth_pixel.y + 0.5f) / slot.size.y - 1.0f;
+                    const glm::vec4 view = slot.clip_to_view * glm::vec4(nx, ny, ndc, 1);
+                    depth = -view.z / view.w;
+                    if (!std::isfinite(depth) || depth <= 0.0f)
+                        depth = -1.0f;
+                }
+                return std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::from_vector(
+                    std::vector<float>{depth}, {std::size_t{1}}, lfs::core::Device::CPU));
+            }
+
             const auto* const rgba = static_cast<const std::uint8_t*>(staging.allocation_info.pMappedData);
             const int width = slot.size.x;
             const int height = slot.size.y;
             const std::size_t pixel_count =
                 static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+            if (uint8_rgba) {
+                auto tensor = lfs::core::Tensor::empty(
+                    {static_cast<std::size_t>(height), static_cast<std::size_t>(width), std::size_t{4}},
+                    lfs::core::Device::CPU,
+                    lfs::core::DataType::UInt8);
+                if (!tensor.is_valid() || !tensor.is_contiguous()) {
+                    return std::unexpected<std::string>("Point-cloud output readback failed to allocate the image");
+                }
+                std::memcpy(tensor.ptr<std::uint8_t>(), rgba, pixel_count * 4u);
+                return std::make_shared<lfs::core::Tensor>(std::move(tensor));
+            }
             std::vector<float> hwc(pixel_count * 3u);
             for (std::size_t i = 0; i < pixel_count; ++i) {
                 const std::size_t src = i * 4u;
@@ -2208,8 +3484,24 @@ namespace lfs::vis {
     }
 
     std::expected<std::shared_ptr<lfs::core::Tensor>, std::string>
-    PointCloudVulkanRenderer::readOutputImage(VulkanContext& context, OutputSlot output_slot) {
-        return impl_->readOutputImage(context, output_slot);
+    PointCloudVulkanRenderer::readOutputImage(
+        VulkanContext& context, OutputSlot output_slot, bool uint8_rgba) {
+        return impl_->readOutputImage(context, output_slot, nullptr, uint8_rgba);
+    }
+
+    lfs::Result<float> PointCloudVulkanRenderer::sampleDepthAtPixel(
+        VulkanContext& context, const DepthSampleRequest& request) {
+        if (request.nonblocking)
+            return impl_->sampleDepthAsync(context, request);
+        auto result = impl_->readOutputImage(context, request.output_slot, &request);
+        if (!result)
+            return Impl::depthSampleError(std::move(result.error()));
+        return (*result)->ptr<float>()[0];
+    }
+
+    bool PointCloudVulkanRenderer::takeRefinementRequest() {
+        std::lock_guard lock(impl_->command_mutex);
+        return std::exchange(impl_->depth_snapshot.redraw, false);
     }
 
     void PointCloudVulkanRenderer::reset() {

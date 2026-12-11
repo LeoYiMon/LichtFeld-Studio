@@ -58,7 +58,8 @@ namespace lfs::python {
         size_t count_nonzero() const;
 
         // Static factory: create from NumPy
-        static PyTensor from_numpy(nb::ndarray<> arr, bool copy = true);
+        static PyTensor from_numpy(nb::ndarray<nb::numpy, nb::device::cpu> arr,
+                                   bool copy = true);
 
         // Slicing (Phase 3)
         PyTensor getitem(const nb::object& key) const;
@@ -223,10 +224,8 @@ namespace lfs::python {
         static PyTensor full(const std::vector<int64_t>& shape, float value,
                              const std::string& device = "cuda",
                              const std::string& dtype = "float32");
-        static PyTensor arange(float end);
-        static PyTensor arange(float start, float end, float step = 1.0f,
-                               const std::string& device = "cuda",
-                               const std::string& dtype = "float32");
+        static PyTensor arange(nb::handle start, nb::handle end, nb::handle step,
+                               const std::string& device, const std::string& dtype);
         static PyTensor linspace(float start, float end, int64_t steps,
                                  const std::string& device = "cuda",
                                  const std::string& dtype = "float32");
@@ -287,6 +286,7 @@ namespace lfs::python {
             int64_t step;
         };
         SliceInfo parse_slice(const nb::slice& sl, size_t dim_size) const;
+        core::Tensor index_view(const nb::object& key) const;
     };
 
     // Register PyTensor with nanobind

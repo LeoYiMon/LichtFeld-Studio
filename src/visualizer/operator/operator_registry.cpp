@@ -5,6 +5,7 @@
 #include "operator_registry.hpp"
 #include "control/command_api.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 #include "python/python_runtime.hpp"
 #include "scene/scene_manager.hpp"
@@ -36,7 +37,9 @@ namespace lfs::vis::op {
 
         [[nodiscard]] std::string historyLabel(const OperatorDescriptor& descriptor, const std::string& fallback_id) {
             if (!descriptor.label.empty()) {
-                return descriptor.label;
+                auto& localization = event::LocalizationManager::getInstance();
+                return localization.hasKey(descriptor.label) ? localization.get(descriptor.label)
+                                                             : descriptor.label;
             }
             return fallback_id;
         }
@@ -125,14 +128,14 @@ namespace lfs::vis::op {
 
         const std::string id = to_string(op);
 
-        if (active_modal_builtin_.has_value() && *active_modal_builtin_ == op) {
+        if (active_modal_builtin_.load() == op) {
             if (active_modal_) {
                 if (auto ctx = makeContext()) {
                     active_modal_->cancel(*ctx);
                 }
                 active_modal_.reset();
             }
-            active_modal_builtin_.reset();
+            setActiveModalBuiltin(BuiltinOp::_Count);
         }
 
         builtins_[idx] = RegisteredOperator{};
@@ -157,7 +160,7 @@ namespace lfs::vis::op {
     void OperatorRegistry::unregisterAllPython() {
         std::lock_guard lock(mutex_);
 
-        if (active_modal_ && !active_modal_builtin_.has_value()) {
+        if (active_modal_ && active_modal_builtin_.load() == BuiltinOp::_Count) {
             if (auto ctx = makeContext()) {
                 active_modal_->cancel(*ctx);
             }
@@ -223,6 +226,12 @@ namespace lfs::vis::op {
     }
 
     bool OperatorRegistry::pollImpl(const RegisteredOperator& reg, const OperatorProperties* props) const {
+        // A running instance can poll against session state rather than the idle cache.
+        if (!props && active_modal_id_.empty() && active_modal_ &&
+            reg.descriptor.builtin_id == active_modal_builtin_.load()) {
+            auto ctx = makeContext();
+            return ctx && active_modal_->poll(*ctx);
+        }
         if (props != nullptr) {
             if (reg.poll_fn) {
                 return reg.poll_fn();
@@ -239,8 +248,7 @@ namespace lfs::vis::op {
             return false;
         }
 
-        const auto& ctx = python::context();
-        const uint64_t gen = ctx.scene_generation;
+        const uint64_t gen = python::get_scene_generation();
         const bool has_sel = scene_manager_ && scene_manager_->hasSelectedNode();
         const auto* cc = lfs::event::command_center();
         const bool training = cc ? cc->snapshot().is_running : false;
@@ -430,7 +438,7 @@ namespace lfs::vis::op {
 
     OperatorReturnValue OperatorRegistry::invoke(BuiltinOp op, OperatorProperties* props) {
         std::unique_lock lock(mutex_);
-        assert(!(active_modal_ && !active_modal_id_.empty() && !active_modal_builtin_.has_value()) &&
+        assert(!(active_modal_ && !active_modal_id_.empty() && active_modal_builtin_.load() == BuiltinOp::_Count) &&
                "Both modal types active simultaneously");
 
         const auto idx = static_cast<size_t>(op);
@@ -444,7 +452,7 @@ namespace lfs::vis::op {
         auto result = invokeImpl(lock, builtins_[idx], to_string(op), props);
 
         if (result.status == OperatorResult::RUNNING_MODAL && active_modal_) {
-            active_modal_builtin_ = op;
+            setActiveModalBuiltin(op);
             active_modal_id_.clear();
         }
 
@@ -453,7 +461,7 @@ namespace lfs::vis::op {
 
     OperatorReturnValue OperatorRegistry::invoke(const std::string& class_id, OperatorProperties* props) {
         std::unique_lock lock(mutex_);
-        assert(!(active_modal_ && !active_modal_id_.empty() && !active_modal_builtin_.has_value()) &&
+        assert(!(active_modal_ && !active_modal_id_.empty() && active_modal_builtin_.load() == BuiltinOp::_Count) &&
                "Both modal types active simultaneously");
 
         auto builtin = builtin_op_from_string(class_id);
@@ -471,6 +479,12 @@ namespace lfs::vis::op {
         return invokeImpl(lock, it->second, class_id, props);
     }
 
+    void OperatorRegistry::setActiveModalBuiltin(BuiltinOp op) {
+        active_modal_builtin_.store(op, std::memory_order_release);
+        poll_cache_.erase(to_string(BuiltinOp::Undo));
+        poll_cache_.erase(to_string(BuiltinOp::Redo));
+    }
+
     bool OperatorRegistry::hasModalOperator() const {
         std::lock_guard lock(mutex_);
         return active_modal_ != nullptr || !active_modal_id_.empty();
@@ -485,13 +499,18 @@ namespace lfs::vis::op {
         return ModalState::IDLE;
     }
 
+    std::shared_ptr<const Operator> OperatorRegistry::activeCppModal(const BuiltinOp op) const {
+        std::scoped_lock lock(mutex_);
+        return active_modal_builtin_.load(std::memory_order_acquire) == op ? active_modal_ : nullptr;
+    }
+
     std::string OperatorRegistry::activeModalId() const {
         std::lock_guard lock(mutex_);
         if (!active_modal_id_.empty()) {
             return active_modal_id_;
         }
-        if (active_modal_builtin_.has_value()) {
-            const auto idx = static_cast<size_t>(*active_modal_builtin_);
+        if (active_modal_builtin_.load() != BuiltinOp::_Count) {
+            const auto idx = static_cast<size_t>(active_modal_builtin_.load());
             if (idx < builtins_.size() && builtins_[idx].is_registered) {
                 return builtins_[idx].descriptor.id();
             }
@@ -573,9 +592,9 @@ namespace lfs::vis::op {
             modal_props_ = props;
         } else if (result == OperatorResult::CANCELLED) {
             op->cancel(*ctx);
-            active_modal_builtin_.reset();
+            setActiveModalBuiltin(BuiltinOp::_Count);
         } else {
-            active_modal_builtin_.reset();
+            setActiveModalBuiltin(BuiltinOp::_Count);
         }
 
         const bool finalize_history = (result == OperatorResult::FINISHED || result == OperatorResult::CANCELLED) &&
@@ -614,7 +633,7 @@ namespace lfs::vis::op {
             active_modal_->cancel(*ctx);
         }
         active_modal_.reset();
-        active_modal_builtin_.reset();
+        setActiveModalBuiltin(BuiltinOp::_Count);
         const bool finalize_history = active_modal_has_undo_transaction_;
         lock.unlock();
         if (finalize_history) {
@@ -640,7 +659,7 @@ namespace lfs::vis::op {
             active_modal_.reset();
         }
 
-        active_modal_builtin_.reset();
+        setActiveModalBuiltin(BuiltinOp::_Count);
         const bool finalize_history = active_modal_has_undo_transaction_;
 
         for (auto& reg : builtins_) {

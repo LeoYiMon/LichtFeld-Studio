@@ -77,6 +77,9 @@ namespace lfs::core {
         /** Returns whether an active allocation can be read directly by CUDA kernels. */
         bool is_cuda_host_allocation(const void* ptr) const;
 
+        /** Actual capacity of an active allocation, or zero for an unknown pointer. */
+        [[nodiscard]] size_t allocation_charged_bytes(const void* ptr) const;
+
         /**
          * @brief Severs references to `stream` before it is destroyed: waits for
          * its pending work, then drops it from all recorded uses.
@@ -131,6 +134,7 @@ namespace lfs::core {
             size_t malloc_fallback_frees{0};
             size_t evicted_blocks{0};
             size_t evicted_bytes{0};
+            size_t use_events_recorded{0}; ///< cudaEventRecord fences issued at deallocate
         };
 
         Stats get_stats() const;
@@ -152,6 +156,8 @@ namespace lfs::core {
         size_t cache_limit_bytes() const;
 
     private:
+        friend class PinnedMemoryAllocatorTest;
+
         PinnedMemoryAllocator();
         ~PinnedMemoryAllocator();
 
@@ -162,8 +168,8 @@ namespace lfs::core {
         /**
          * @brief Round size up to allocation bucket size
          *
-         * Uses power-of-2 rounding for sizes > 4KB to reduce fragmentation.
-         * Small sizes (< 4KB) use exact matching.
+         * Exact below 4 KiB, 512-byte buckets below 1 MiB, power-of-two buckets
+         * through 128 MiB, and 64 MiB granularity above that.
          */
         static size_t round_size(size_t bytes);
 

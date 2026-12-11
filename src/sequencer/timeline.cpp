@@ -3,6 +3,7 @@
 
 #include "timeline.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "interpolation.hpp"
 #include "io/atomic_output.hpp"
@@ -40,6 +41,11 @@ namespace lfs::sequencer {
 
         [[nodiscard]] bool validTime(const float time) {
             return std::isfinite(time) && std::abs(time) <= MAX_SEQUENCER_TIME_SECONDS;
+        }
+
+        [[nodiscard]] bool validRevealEffect(RevealEffect effect) {
+            const auto value = static_cast<int>(effect);
+            return value >= 1 && value <= 12;
         }
 
         [[nodiscard]] glm::quat normalizedRotation(const glm::quat& rotation) {
@@ -90,6 +96,76 @@ namespace lfs::sequencer {
                               lfs::rendering::MAX_FOCAL_LENGTH_MM);
         }
     } // namespace
+
+    float RevealClip::progress(const float time) const {
+        return std::clamp((time - start) / (end - start), 0.0f, 1.0f);
+    }
+
+    Status RevealClip::validate() const {
+        if (!validTime(start) || !validTime(end) || start < 0.0f || end <= start || !std::isfinite(softness) ||
+            softness <= 0.0f || softness > 1.0f || !validRevealEffect(effect) ||
+            (effect == RevealEffect::Custom) != shader_id.has_value() || (shader_id && shader_id->is_nil()))
+            return Status::failure(make_error(ErrorInit{.code = ErrorCode::InvalidArgument,
+                                                        .domain = ErrorDomain::App,
+                                                        .user_message = "Invalid reveal clip.",
+                                                        .detection = LFS_SOURCE_SITE_CURRENT()}));
+        return {};
+    }
+
+    nlohmann::json RevealClip::toJson() const {
+        nlohmann::json result{{"start", start},
+                              {"end", end},
+                              {"softness", softness},
+                              {"effect", static_cast<int>(effect)}};
+        if (shader_id)
+            result["shader_id"] = shader_id->to_string();
+        return result;
+    }
+
+    Result<RevealClip> RevealClip::fromJson(const nlohmann::json& value, const bool allow_extensions) {
+        RevealClip clip;
+        const auto invalid = []() {
+            return make_error(ErrorInit{.code = ErrorCode::InvalidArgument,
+                                        .domain = ErrorDomain::App,
+                                        .user_message = "Invalid reveal clip fields.",
+                                        .detection = LFS_SOURCE_SITE_CURRENT()});
+        };
+        if (!value.is_object())
+            return invalid();
+        for (const auto& [key, item] : value.items())
+            if (!allow_extensions && key != "start" && key != "end" && key != "softness" && key != "effect" &&
+                key != "shader_id")
+                return invalid();
+        for (const auto* key : {"start", "end", "softness"})
+            if (!value.contains(key) || !value[key].is_number())
+                return invalid();
+        clip.start = value["start"].get<float>();
+        clip.end = value["end"].get<float>();
+        clip.softness = value["softness"].get<float>();
+        if (value.contains("effect")) {
+            if (!value["effect"].is_number_integer() || value["effect"] < 1 || value["effect"] > 12)
+                return invalid();
+            clip.effect = static_cast<RevealEffect>(value["effect"].get<int>());
+        }
+        if (value.contains("shader_id")) {
+            if (!value["shader_id"].is_string())
+                return invalid();
+            clip.shader_id = core::Uuid::from_string(value["shader_id"].get<std::string>());
+            if (!clip.shader_id)
+                return invalid();
+        }
+        if (auto valid = clip.validate(); !valid)
+            return valid.error();
+        return clip;
+    }
+
+    void Timeline::setRevealClip(std::optional<RevealClip> clip) {
+        if (clip && !clip->validate())
+            throw std::invalid_argument("Invalid reveal clip");
+        reveal_clip_ = clip;
+        if (clip)
+            clip_duration_ = std::max(clip_duration_, clip->end);
+    }
 
     KeyframeId Timeline::addKeyframe(const Keyframe& keyframe) {
         Keyframe inserted = keyframe;
@@ -210,6 +286,7 @@ namespace lfs::sequencer {
     void Timeline::clear() {
         keyframes_.clear();
         clip_.reset();
+        reveal_clip_.reset();
         next_keyframe_id_ = 1;
         clip_duration_ = DEFAULT_CLIP_DURATION_SECONDS;
     }
@@ -243,7 +320,8 @@ namespace lfs::sequencer {
     void Timeline::setClipDuration(const float duration) {
         if (!std::isfinite(duration) || duration < 0.0f || duration > MAX_SEQUENCER_TIME_SECONDS)
             throw std::invalid_argument("Timeline duration is outside the supported range");
-        clip_duration_ = std::max({MIN_CLIP_DURATION_SECONDS, duration, realEndTime()});
+        clip_duration_ = std::max({MIN_CLIP_DURATION_SECONDS, duration, realEndTime(),
+                                   reveal_clip_ ? reveal_clip_->end : 0.0f});
     }
 
     CameraState Timeline::evaluate(const float time) const {
@@ -290,32 +368,42 @@ namespace lfs::sequencer {
     }
 
     void Timeline::sortKeyframes() {
-        std::sort(keyframes_.begin(), keyframes_.end());
+        // Equal-time keys keep their current order.
+        if (!std::is_sorted(keyframes_.begin(), keyframes_.end()))
+            std::stable_sort(keyframes_.begin(), keyframes_.end());
+    }
+
+    nlohmann::json Timeline::saveToJson() const {
+        nlohmann::json json{
+            {"version", JSON_VERSION},
+            {"clip_duration", clip_duration_},
+            {"keyframes", nlohmann::json::array()},
+        };
+        for (const auto& keyframe : keyframes_) {
+            if (keyframe.is_loop_point)
+                continue;
+            json["keyframes"].push_back(
+                {{"time", keyframe.time},
+                 {"position", {keyframe.position.x, keyframe.position.y, keyframe.position.z}},
+                 {"rotation", {keyframe.rotation.w, keyframe.rotation.x, keyframe.rotation.y, keyframe.rotation.z}},
+                 {"focal_length_mm", keyframe.focal_length_mm},
+                 {"easing", static_cast<int>(keyframe.easing)}});
+        }
+        if (clip_)
+            json["animation_clip"] = clip_->toJson();
+        if (reveal_clip_)
+            json["reveal_clip"] = reveal_clip_->toJson();
+        return json;
     }
 
     bool Timeline::saveToJson(const std::string& path) const {
         try {
+            const auto json_bytes = saveToJson().dump(2);
+            if (json_bytes.size() > MAX_TIMELINE_JSON_BYTES) {
+                LOG_ERROR("Timeline output exceeds the 16 MiB file budget: {}", path);
+                return false;
+            }
             const std::filesystem::path path_fs = lfs::core::utf8_to_path(path);
-            nlohmann::json j;
-            j["version"] = JSON_VERSION;
-            j["clip_duration"] = clip_duration_;
-            j["keyframes"] = nlohmann::json::array();
-
-            for (const auto& kf : keyframes_) {
-                if (kf.is_loop_point)
-                    continue;
-                j["keyframes"].push_back({{"time", kf.time},
-                                          {"position", {kf.position.x, kf.position.y, kf.position.z}},
-                                          {"rotation", {kf.rotation.w, kf.rotation.x, kf.rotation.y, kf.rotation.z}},
-                                          {"focal_length_mm", kf.focal_length_mm},
-                                          {"easing", static_cast<int>(kf.easing)}});
-            }
-
-            // Save animation clip if present
-            if (clip_) {
-                j["animation_clip"] = clip_->toJson();
-            }
-
             if (auto result = lfs::io::ensure_output_parent_directory(path_fs); !result) {
                 LOG_ERROR("Failed to prepare timeline output '{}': {}", path, result.error().format());
                 return false;
@@ -325,11 +413,12 @@ namespace lfs::sequencer {
                 lfs::io::AtomicOutputTempName::AppendSuffix,
                 lfs::io::AtomicOutputDurability::Durable);
             std::ofstream file;
-            if (!lfs::core::open_file_for_write(atomic_output.temp_path(), file)) {
+            // Binary mode keeps saved paths byte-identical on every platform (no CRLF rewriting on Windows).
+            if (!lfs::core::open_file_for_write(atomic_output.temp_path(), std::ios::binary, file)) {
                 LOG_ERROR("Failed to open timeline file: {}", path);
                 return false;
             }
-            file << j.dump(2);
+            file << json_bytes;
             file.close();
             if (!file) {
                 LOG_ERROR("Failed to write complete timeline file: {}", path);
@@ -347,17 +436,123 @@ namespace lfs::sequencer {
         }
     }
 
+    bool Timeline::loadFromJson(const nlohmann::json& json) {
+        try {
+            if (!json.is_object())
+                throw std::runtime_error("Timeline JSON root must be an object");
+            if (json.contains("version")) {
+                if (!json["version"].is_number_integer())
+                    throw std::runtime_error("Timeline version must be an integer");
+                const int version = json["version"].get<int>();
+                if (version <= 0 || version > JSON_VERSION)
+                    throw std::runtime_error("Unsupported timeline JSON version");
+            }
+            if (!json.contains("keyframes") || !json["keyframes"].is_array())
+                throw std::runtime_error("Timeline JSON must contain a keyframes array");
+            if (json["keyframes"].size() > MAX_TIMELINE_KEYFRAMES)
+                throw std::runtime_error("Timeline JSON exceeds the keyframe-count budget");
+
+            std::vector<Keyframe> loaded_keyframes;
+            loaded_keyframes.reserve(json["keyframes"].size());
+            KeyframeId next_keyframe_id = 1;
+            for (const auto& saved_keyframe : json["keyframes"]) {
+                if (!saved_keyframe.is_object())
+                    throw std::runtime_error("Timeline keyframe must be an object");
+                const auto position =
+                    jsonFloatArray<3>(saved_keyframe.at("position"), "Timeline position");
+                const auto rotation =
+                    jsonFloatArray<4>(saved_keyframe.at("rotation"), "Timeline rotation");
+                if (!saved_keyframe.at("easing").is_number_integer())
+                    throw std::runtime_error("Timeline easing must be an integer");
+
+                Keyframe keyframe;
+                keyframe.id = next_keyframe_id++;
+                keyframe.time =
+                    jsonFloat(saved_keyframe.at("time"), "Timeline keyframe time");
+                keyframe.position = {position[0], position[1], position[2]};
+                keyframe.rotation = {rotation[0], rotation[1], rotation[2], rotation[3]};
+                keyframe.focal_length_mm = clampFocalLength(
+                    jsonFloat(saved_keyframe.at("focal_length_mm"),
+                              "Timeline focal length"));
+                keyframe.easing =
+                    static_cast<EasingType>(saved_keyframe.at("easing").get<int>());
+                validateKeyframe(keyframe);
+                loaded_keyframes.push_back(keyframe);
+            }
+
+            std::unique_ptr<AnimationClip> loaded_clip;
+            if (json.contains("animation_clip")) {
+                loaded_clip =
+                    std::make_unique<AnimationClip>(
+                        AnimationClip::fromJson(json["animation_clip"]));
+            }
+
+            std::optional<RevealClip> loaded_reveal;
+            if (json.contains("reveal_clip")) {
+                const auto reveal = RevealClip::fromJson(json.at("reveal_clip"), true);
+                if (!reveal) {
+                    LOG_ERROR("Timeline reveal rejected: {}", reveal.error().user_message());
+                    return false;
+                }
+                loaded_reveal = *reveal;
+            }
+
+            // IDs were assigned in file order, so use them to preserve ties
+            // without allocating a second keyframe buffer for a stable sort.
+            if (!std::is_sorted(loaded_keyframes.begin(), loaded_keyframes.end()))
+                std::sort(loaded_keyframes.begin(), loaded_keyframes.end(),
+                          [](const Keyframe& a, const Keyframe& b) {
+                              return a.time < b.time || (a.time == b.time && a.id < b.id);
+                          });
+            float loaded_duration = DEFAULT_CLIP_DURATION_SECONDS;
+            if (json.contains("clip_duration")) {
+                loaded_duration =
+                    jsonFloat(json["clip_duration"], "Timeline clip_duration");
+                if (loaded_duration < 0.0f ||
+                    loaded_duration > MAX_SEQUENCER_TIME_SECONDS) {
+                    throw std::runtime_error(
+                        "Timeline clip_duration is outside the supported range");
+                }
+                // An explicit 0 is a duration. The clamp below matches setClipDuration.
+                // Only a missing key keeps DEFAULT_CLIP_DURATION_SECONDS.
+            }
+            float real_end_time = 0.0f;
+            for (auto it = loaded_keyframes.rbegin();
+                 it != loaded_keyframes.rend(); ++it) {
+                if (!it->is_loop_point) {
+                    real_end_time = it->time;
+                    break;
+                }
+            }
+            const float final_duration = std::max(
+                {MIN_CLIP_DURATION_SECONDS, loaded_duration, real_end_time, loaded_reveal ? loaded_reveal->end : 0.0f});
+
+            keyframes_ = std::move(loaded_keyframes);
+            clip_ = std::move(loaded_clip);
+            reveal_clip_ = loaded_reveal;
+            next_keyframe_id_ = next_keyframe_id;
+            clip_duration_ = final_duration;
+            return true;
+        } catch (const std::exception& error) {
+            LOG_ERROR("Timeline JSON restore failed: {}", error.what());
+            return false;
+        }
+    }
+
     bool Timeline::loadFromJson(const std::string& path) {
         try {
             const std::filesystem::path path_fs = lfs::core::utf8_to_path(path);
             std::ifstream file;
-            if (!lfs::core::open_file_for_read(path_fs, file)) {
+            // The size guard below compares bytes read with filesystem::file_size().
+            // Binary mode is required on Windows so CRLF translation does not shrink
+            // the bytes read below the physical file size.
+            if (!lfs::core::open_file_for_read(path_fs, std::ios::binary, file)) {
                 LOG_ERROR("Failed to open timeline file: {}", path);
                 return false;
             }
 
             std::error_code size_error;
-            const uintmax_t file_size = std::filesystem::file_size(path_fs, size_error);
+            const uintmax_t file_size = lfs::core::native_fs::file_size(path_fs, size_error);
             if (size_error || file_size == 0 || file_size > MAX_TIMELINE_JSON_BYTES)
                 throw std::runtime_error("Timeline JSON is empty or exceeds the 16 MiB input budget");
             std::vector<char> json_bytes(static_cast<size_t>(file_size) + 1);
@@ -366,74 +561,10 @@ namespace lfs::sequencer {
             if (bytes_read != file_size)
                 throw std::runtime_error("Timeline JSON changed size while it was being read");
 
-            const auto j = nlohmann::json::parse(
+            const auto json = nlohmann::json::parse(
                 json_bytes.begin(), json_bytes.begin() + static_cast<ptrdiff_t>(bytes_read));
-            if (!j.is_object())
-                throw std::runtime_error("Timeline JSON root must be an object");
-            if (j.contains("version")) {
-                if (!j["version"].is_number_integer())
-                    throw std::runtime_error("Timeline version must be an integer");
-                const int version = j["version"].get<int>();
-                if (version <= 0 || version > JSON_VERSION)
-                    throw std::runtime_error("Unsupported timeline JSON version");
-            }
-            if (!j.contains("keyframes") || !j["keyframes"].is_array())
-                throw std::runtime_error("Timeline JSON must contain a keyframes array");
-            if (j["keyframes"].size() > MAX_TIMELINE_KEYFRAMES)
-                throw std::runtime_error("Timeline JSON exceeds the keyframe-count budget");
-
-            std::vector<Keyframe> loaded_keyframes;
-            loaded_keyframes.reserve(j["keyframes"].size());
-            KeyframeId next_keyframe_id = 1;
-
-            for (const auto& jkf : j["keyframes"]) {
-                if (!jkf.is_object())
-                    throw std::runtime_error("Timeline keyframe must be an object");
-                const auto position = jsonFloatArray<3>(jkf.at("position"), "Timeline position");
-                const auto rotation = jsonFloatArray<4>(jkf.at("rotation"), "Timeline rotation");
-                if (!jkf.at("easing").is_number_integer())
-                    throw std::runtime_error("Timeline easing must be an integer");
-                Keyframe kf;
-                kf.id = next_keyframe_id++;
-                kf.time = jsonFloat(jkf.at("time"), "Timeline keyframe time");
-                kf.position = {position[0], position[1], position[2]};
-                kf.rotation = {rotation[0], rotation[1], rotation[2], rotation[3]};
-                kf.focal_length_mm = clampFocalLength(
-                    jsonFloat(jkf.at("focal_length_mm"), "Timeline focal length"));
-                kf.easing = static_cast<EasingType>(jkf.at("easing").get<int>());
-                validateKeyframe(kf);
-                loaded_keyframes.push_back(kf);
-            }
-
-            std::unique_ptr<AnimationClip> loaded_clip;
-            if (j.contains("animation_clip")) {
-                loaded_clip = std::make_unique<AnimationClip>(AnimationClip::fromJson(j["animation_clip"]));
-            }
-
-            std::sort(loaded_keyframes.begin(), loaded_keyframes.end());
-            // Pre-v4 fallback: setClipDuration floors to realEndTime() so loaded keyframes
-            // outside the default 30s clip remain visible.
-            float loaded_duration = DEFAULT_CLIP_DURATION_SECONDS;
-            if (j.contains("clip_duration")) {
-                loaded_duration = jsonFloat(j["clip_duration"], "Timeline clip_duration");
-                if (loaded_duration < 0.0f || loaded_duration > MAX_SEQUENCER_TIME_SECONDS)
-                    throw std::runtime_error("Timeline clip_duration is outside the supported range");
-                if (loaded_duration == 0.0f)
-                    loaded_duration = DEFAULT_CLIP_DURATION_SECONDS;
-            }
-            float real_end_time = 0.0f;
-            for (auto it = loaded_keyframes.rbegin(); it != loaded_keyframes.rend(); ++it) {
-                if (!it->is_loop_point) {
-                    real_end_time = it->time;
-                    break;
-                }
-            }
-            const float final_duration = std::max({MIN_CLIP_DURATION_SECONDS, loaded_duration, real_end_time});
-
-            keyframes_ = std::move(loaded_keyframes);
-            clip_ = std::move(loaded_clip);
-            next_keyframe_id_ = next_keyframe_id;
-            clip_duration_ = final_duration;
+            if (!loadFromJson(json))
+                return false;
             LOG_INFO("Loaded {} keyframes from {}", keyframes_.size(), path);
             return true;
         } catch (const std::exception& e) {
@@ -461,7 +592,7 @@ namespace lfs::sequencer {
     float Timeline::totalDuration() const {
         float camera_duration = duration();
         float clip_duration = clip_ ? clip_->duration() : 0.0f;
-        return std::max(camera_duration, clip_duration);
+        return std::max({camera_duration, clip_duration, reveal_clip_ ? reveal_clip_->end : 0.0f});
     }
 
 } // namespace lfs::sequencer

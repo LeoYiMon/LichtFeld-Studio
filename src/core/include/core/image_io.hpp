@@ -9,35 +9,83 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
+#include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace lfs::core {
 
     LFS_CORE_API std::tuple<int, int, int>
     get_image_info(std::filesystem::path p);
+    // Diagnostic count of full pixel decodes triggered by get_image_info's fallback.
+    LFS_CORE_API std::uint64_t image_info_full_decode_count_for_testing() noexcept;
+    // Advisory content sniff; reads at most 4096 bytes and never decodes pixels.
+    LFS_CORE_API bool probe_image_header_bounded(const std::filesystem::path& p, std::string& error);
+    // Header-only validation; unlike get_image_info, never falls back to pixel decoding.
+    LFS_CORE_API std::tuple<int, int, int>
+    probe_image_info(const std::filesystem::path& p);
+    // Target size for the resize_factor/max_width rules shared by every image loader.
+    LFS_CORE_API std::pair<int, int>
+    resized_image_dimensions(int source_width, int source_height, int resize_factor, int max_width);
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image_with_alpha(std::filesystem::path p, int res_div = -1, int max_width = 0);
+    LFS_CORE_API std::tuple<uint16_t*, int, int, int>
+    load_image_with_alpha_u16(std::filesystem::path p, int res_div = -1, int max_width = 0);
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image_from_memory(const uint8_t* data, size_t size);
+
+    LFS_CORE_API std::tuple<unsigned char*, int, int>
+    load_image_grayscale_from_memory(const uint8_t* data, size_t size);
 
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image(std::filesystem::path p, int res_div = -1, int max_width = 0);
 
+    // Loads an RGB thumbnail. JPEG input uses an embedded EXIF thumbnail when
+    // its larger side is at least max_width, otherwise libjpeg DCT scaling
+    // before the final resample; other formats retain their full-decode path.
+    LFS_CORE_API std::tuple<unsigned char*, int, int, int>
+    load_image_thumbnail(std::filesystem::path p, int max_width,
+                         bool* used_exif_thumbnail = nullptr);
+
+    // Loads an RGB preview downscaled to max_width using libjpeg DCT scaling on
+    // the full image (never an EXIF thumbnail, so framing matches camera rays).
+    LFS_CORE_API std::tuple<unsigned char*, int, int, int>
+    load_image_dct_preview(std::filesystem::path p, int max_width);
+
+    // Same libjpeg DCT-scaled RGB preview directly from an in-memory JPEG/image buffer.
+    LFS_CORE_API std::tuple<unsigned char*, int, int, int>
+    load_image_dct_preview_from_memory(const uint8_t* data, size_t size, int max_width);
+
     LFS_CORE_API std::tuple<uint16_t*, int, int, int>
     load_image_u16(std::filesystem::path p, int res_div = -1, int max_width = 0);
 
-    LFS_CORE_API void save_image(const std::filesystem::path& path, Tensor image);
-    LFS_CORE_API void save_image_u8(const std::filesystem::path& path, Tensor image, int jpeg_quality = 95);
+    // Native resolution and native channel count (1-4). Integer formats normalized
+    // to [0,1], float formats passed through. No gamma conversion. nullptr on failure.
+    LFS_CORE_API std::tuple<float*, int, int, int> load_image_float(const std::filesystem::path& p);
+    LFS_CORE_API void resample_bilinear_f32(const float* src, int sw, int sh, int channels,
+                                            float* dst, int dw, int dh);
+    // bit_depth 8 or 16; data is native-endian u8/u16 interleaved.
+    LFS_CORE_API bool save_png(const std::filesystem::path& p, const void* data, int w, int h,
+                               int channels, int bit_depth, int compression_level);
+
+    LFS_CORE_API void save_image(const std::filesystem::path& path, Tensor image,
+                                 const std::optional<std::string>& metadata_comment = {});
+    LFS_CORE_API void save_image_u8(const std::filesystem::path& path, Tensor image, int jpeg_quality = 95,
+                                    const std::optional<std::string>& metadata_comment = {});
     LFS_CORE_API void save_image(const std::filesystem::path& path,
                                  const std::vector<Tensor>& images,
                                  bool horizontal = true,
-                                 int separator_width = 2);
+                                 int separator_width = 2,
+                                 const std::optional<std::string>& metadata_comment = {});
 
     LFS_CORE_API bool save_img_data(const std::filesystem::path& p, const std::tuple<unsigned char*, int, int, int>& image_data);
 
@@ -111,13 +159,15 @@ namespace lfs::core::image_io {
         BatchImageSaver& operator=(BatchImageSaver&&) = delete;
 
         // Queue image for asynchronous saving
-        void queue_save(const std::filesystem::path& path, lfs::core::Tensor image);
+        void queue_save(const std::filesystem::path& path, lfs::core::Tensor image,
+                        const std::optional<std::string>& metadata_comment = {});
 
         // Queue multiple images for side-by-side saving
         void queue_save_multiple(const std::filesystem::path& path,
                                  const std::vector<lfs::core::Tensor>& images,
                                  bool horizontal = true,
-                                 int separator_width = 2);
+                                 int separator_width = 2,
+                                 const std::optional<std::string>& metadata_comment = {});
 
         // Wait for all pending saves to complete
         void wait_all();
@@ -141,6 +191,7 @@ namespace lfs::core::image_io {
             std::vector<lfs::core::Tensor> images;
             bool horizontal = true;
             int separator_width = 2;
+            std::optional<std::string> metadata_comment;
         };
 
         void worker_thread();
@@ -161,15 +212,18 @@ namespace lfs::core::image_io {
     };
 
     // Convenience functions that use the singleton
-    inline void save_image_async(const std::filesystem::path& path, lfs::core::Tensor image) {
-        BatchImageSaver::instance().queue_save(path, image);
+    inline void save_image_async(const std::filesystem::path& path, lfs::core::Tensor image,
+                                 const std::optional<std::string>& metadata_comment = {}) {
+        BatchImageSaver::instance().queue_save(path, image, metadata_comment);
     }
 
     inline void save_images_async(const std::filesystem::path& path,
                                   const std::vector<lfs::core::Tensor>& images,
                                   bool horizontal = true,
-                                  int separator_width = 2) {
-        BatchImageSaver::instance().queue_save_multiple(path, images, horizontal, separator_width);
+                                  int separator_width = 2,
+                                  const std::optional<std::string>& metadata_comment = {}) {
+        BatchImageSaver::instance().queue_save_multiple(path, images, horizontal, separator_width,
+                                                        metadata_comment);
     }
 
     inline void wait_for_pending_saves() {

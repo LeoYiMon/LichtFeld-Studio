@@ -1,15 +1,26 @@
 #include "gs_pipeline.h"
+#include "core/native_fs.hpp"
+#include "core/path_utils.hpp"
+#include "gs_renderer.h"
 #include "perf_timer.h"
+#include "shader_variants.hpp"
 
 #include "core/error.hpp"
+#include "core/logger.hpp"
 #include "diagnostics/vram_profiler.hpp"
 
+#include <algorithm>
+#include <bit>
+#include <cassert>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -20,7 +31,7 @@
 #undef min
 #endif
 
-static const size_t MAX_UNIFORM_SIZE = 192;
+static constexpr size_t MAX_UNIFORM_SIZE = sizeof(VulkanGSRendererUniforms);
 
 // The pre-wave renderer fits in the legacy 96-query budget. Each armed depth
 // wave adds one independently accumulated cumsum interval (begin + end), and
@@ -36,6 +47,8 @@ static constexpr uint32_t MAX_TIMESTAMP_QUERY_COUNT =
 namespace {
     constexpr std::string_view kSlangShaderBytecodeScope = "vksplat.shaders.slang.spirv";
     constexpr std::string_view kSlangShaderRootScope = "vksplat.shaders.slang";
+    std::mutex g_spirv_cache_mutex;
+    std::unordered_map<std::string, std::shared_ptr<const std::vector<uint32_t>>> g_spirv_cache;
 
     [[nodiscard]] bool isGeneratedSlangSpirvPath(const std::string& spirv_path) {
         return spirv_path.find("/generated/") != std::string::npos ||
@@ -43,7 +56,7 @@ namespace {
     }
 
     [[nodiscard]] std::string spirvDiagnosticName(const std::string& spirv_path) {
-        auto name = std::filesystem::path(spirv_path).stem().string();
+        auto name = lfs::core::path_to_utf8(lfs::core::utf8_to_path(spirv_path).stem());
         if (name.empty()) {
             return "unnamed";
         }
@@ -81,11 +94,135 @@ namespace {
             spirvDiagnosticName(spirv_path),
             bytes);
     }
+
+    void writeDebugName(const lfs::rendering::VulkanDebugNameWriter& names,
+                        const VkObjectType type,
+                        const std::uint64_t handle,
+                        const std::string_view name) {
+        const VkResult result = names.set(type, handle, name);
+        if (result != VK_SUCCESS) {
+            fprintf(stderr,
+                    "vkSetDebugUtilsObjectNameEXT failed for '%.*s' (type=%d, handle=0x%llx, result=%s(%d)) at %s:%d\n",
+                    static_cast<int>(name.size()),
+                    name.data(),
+                    static_cast<int>(type),
+                    static_cast<unsigned long long>(handle),
+                    lfs::rendering::vkResultToString(result),
+                    static_cast<int>(result),
+                    __FILE__,
+                    __LINE__);
+        }
+    }
+
+    // What the renderer binds of a compute module: the GLCompute entry point
+    // "main", its LocalSize and its descriptor resources. Push constants come
+    // only from host code, which the shader compiler checks against its manifest.
+    struct SpirvComputeInterface {
+        struct Resource {
+            uint32_t set = 0;
+            uint32_t binding = 0;
+            bool storage_buffer = false;
+        };
+        bool has_main = false;
+        std::array<uint32_t, 3> local_size = {}; // zero when sized by LocalSizeId
+        std::vector<Resource> resources;
+    };
+
+    [[nodiscard]] lfs::Result<SpirvComputeInterface> inspectComputeSpirv(const std::span<const uint32_t> words,
+                                                                         const std::string_view label) {
+        constexpr uint32_t kMagic = 0x07230203u;
+        constexpr uint32_t kMainName[2] = {0x6e69616du, 0u}; // "main\0" as a SPIR-V literal
+        if (words.size() < 5 || words[0] != kMagic) {
+            return vksplatProgramError(lfs::ErrorCode::InvalidArgument,
+                                       std::format("VkSplat compute program '{}' is not SPIR-V (words={}, magic={:#010x})",
+                                                   label, words.size(), words.empty() ? 0u : words[0]),
+                                       LFS_SOURCE_SITE_CURRENT());
+        }
+        SpirvComputeInterface result;
+        std::unordered_map<uint32_t, uint32_t> pointees; // OpTypePointer id -> pointee type
+        std::unordered_map<uint32_t, uint32_t> bindings;
+        std::unordered_map<uint32_t, uint32_t> sets;
+        std::unordered_set<uint32_t> buffer_blocks;
+        struct Variable {
+            uint32_t id = 0;
+            uint32_t pointer_type = 0;
+            uint32_t storage_class = 0;
+        };
+        std::vector<Variable> variables;
+        uint32_t main_id = 0;
+        for (size_t word = 5; word < words.size();) {
+            const uint32_t count = words[word] >> 16u;
+            if (count == 0 || count > words.size() - word) {
+                return vksplatProgramError(lfs::ErrorCode::InvalidArgument,
+                                           std::format("VkSplat compute program '{}' has a malformed instruction at word {}",
+                                                       label, word),
+                                           LFS_SOURCE_SITE_CURRENT());
+            }
+            const auto ins = words.subspan(word, count);
+            switch (ins[0] & 0xffffu) {
+            case 15: // OpEntryPoint GLCompute %id "main"
+                if (count >= 5 && ins[1] == 5u && ins[3] == kMainName[0] && ins[4] == kMainName[1])
+                    main_id = ins[2];
+                break;
+            case 16: // OpExecutionMode %main LocalSize x y z
+                if (count >= 6 && main_id != 0 && ins[1] == main_id && ins[2] == 17u)
+                    result.local_size = {ins[3], ins[4], ins[5]};
+                break;
+            case 71: // OpDecorate
+                if (count >= 4 && ins[2] == 33u)
+                    bindings[ins[1]] = ins[3];
+                else if (count >= 4 && ins[2] == 34u)
+                    sets[ins[1]] = ins[3];
+                else if (count >= 3 && ins[2] == 3u)
+                    buffer_blocks.insert(ins[1]);
+                break;
+            case 32: // OpTypePointer %id StorageClass %type
+                if (count >= 4)
+                    pointees[ins[1]] = ins[3];
+                break;
+            case 59: // OpVariable
+                if (count >= 4)
+                    variables.push_back({ins[2], ins[1], ins[3]});
+                break;
+            default:
+                break;
+            }
+            word += count;
+        }
+        result.has_main = main_id != 0;
+
+        constexpr uint32_t kUniform = 2, kStorageBuffer = 12;
+        for (const auto& variable : variables) {
+            const auto pointer = pointees.find(variable.pointer_type);
+            const uint32_t pointee = pointer != pointees.end() ? pointer->second : 0u;
+            const auto binding = bindings.find(variable.id);
+            const auto set = sets.find(variable.id);
+            if (binding == bindings.end() && set == sets.end())
+                continue;
+            result.resources.push_back({
+                .set = set != sets.end() ? set->second : 0u,
+                .binding = binding != bindings.end() ? binding->second : 0u,
+                .storage_buffer = variable.storage_class == kStorageBuffer ||
+                                  (variable.storage_class == kUniform && buffer_blocks.contains(pointee)),
+            });
+        }
+        return result;
+    }
 } // namespace
+
+lfs::Error vksplatProgramError(const lfs::ErrorCode code, std::string detail, const lfs::core::SourceSite site) {
+    return lfs::make_error(lfs::ErrorInit{
+        .code = code,
+        .domain = lfs::ErrorDomain::Vulkan,
+        .user_message = "Shader program setup failed.",
+        .detail = std::move(detail),
+        .detection = site,
+    });
+}
 
 [[noreturn]] static void throwRendererContractViolation(std::string detail,
                                                         lfs::core::SourceSite site) {
-    // Phase 7C-P4: shared typed helper (vulkan_result.hpp).
+    // Use the shared typed helper from vulkan_result.hpp.
     lfs::rendering::throw_renderer_contract(std::move(detail), site);
 }
 
@@ -101,8 +238,7 @@ namespace {
     return "Unknown";
 }
 
-// Phase 7C-P3: throw dialect for gs_pipeline bounded waits (C1/C2). DeviceLost
-// and other Result errors preserve their typed Error; flow outcomes map to
+// DeviceLost and other bounded-wait errors preserve their typed Error; flow outcomes map to
 // Cancelled / Unavailable. Throws typed lfs::Exception (never stdout / untyped
 // runtime_error).
 [[noreturn]] static void throwBoundedWaitFailure(
@@ -122,7 +258,7 @@ namespace {
         code = lfs::ErrorCode::Cancelled;
         break;
     case lfs::rendering::WaitOutcome::Quarantined:
-        code = lfs::ErrorCode::Unavailable;
+        code = lfs::ErrorCode::DeadlineExceeded;
         break;
     }
     throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
@@ -145,7 +281,13 @@ std::vector<uint32_t> loadSpirv(std::string spirv_path) {
     }
 #endif
 
-    std::ifstream file(spirv_path, std::ios::binary | std::ios::ate);
+    {
+        const std::lock_guard lock(g_spirv_cache_mutex);
+        if (const auto it = g_spirv_cache.find(spirv_path); it != g_spirv_cache.end())
+            return *it->second;
+    }
+
+    std::ifstream file(lfs::core::native_fs::native_path(lfs::core::native_fs::from_utf8(spirv_path)), std::ios::binary | std::ios::ate);
     if (!file) {
         lfs::rendering::throw_vk_setup(
             lfs::ErrorCode::NotFound,
@@ -185,7 +327,16 @@ std::vector<uint32_t> loadSpirv(std::string spirv_path) {
             LFS_SOURCE_SITE_CURRENT());
     }
 
+    {
+        const std::lock_guard lock(g_spirv_cache_mutex);
+        g_spirv_cache[spirv_path] = std::make_shared<const std::vector<uint32_t>>(spirv_code);
+    }
     return spirv_code;
+}
+
+void preloadSpirvFiles(const std::vector<std::string>& paths) {
+    for (const auto& path : paths)
+        (void)loadSpirv(path);
 }
 
 VulkanGSPipeline::VulkanGSPipeline() : instance(VK_NULL_HANDLE),
@@ -204,12 +355,43 @@ void VulkanGSPipeline::setVulkanDispatch(lfs::rendering::VulkanDispatch dispatch
     vulkan_dispatch_ = std::move(dispatch);
 }
 
-const lfs::rendering::VulkanDispatch& VulkanGSPipeline::vulkanDispatch() const noexcept {
-    return vulkan_dispatch_;
-}
-
 const lfs::rendering::SubmissionState& VulkanGSPipeline::lastSubmissionState() const noexcept {
     return last_submission_state_;
+}
+
+void VulkanGSPipeline::trackExternalParent(VkBuffer buffer) {
+    barrier_planner_.track(buffer);
+}
+
+void VulkanGSPipeline::untrackExternalParent(VkBuffer buffer) {
+    barrier_planner_.forget(buffer);
+}
+
+lfs::rendering::vulkan::BufferBarrierPlanner& VulkanGSPipeline::barrierPlanner() noexcept {
+    return barrier_planner_;
+}
+
+const lfs::rendering::vulkan::BufferBarrierPlanner& VulkanGSPipeline::barrierPlanner() const noexcept {
+    return barrier_planner_;
+}
+
+void VulkanGSPipeline::planTransfer(
+    std::span<const lfs::rendering::vulkan::DeclaredAccess> accesses) {
+    if (!commandBatchInProgress) {
+        lfs::rendering::throw_renderer_contract(
+            std::format(
+                "planTransfer requires an active command batch (batch_active={}, access_count={}, command_buffer={:#x})",
+                commandBatchInProgress,
+                accesses.size(),
+                lfs::rendering::vkHandleValue(command_buffer)),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+    const auto planned = barrier_planner_.plan(accesses);
+    emitPlannedBufferBarriers(planned);
+#ifndef NDEBUG
+    const int barrier2_emissions = planned.empty() ? 0 : 1;
+    assert(barrier2_emissions <= 1);
+#endif
 }
 
 VulkanGSPipeline::~VulkanGSPipeline() noexcept {
@@ -257,6 +439,8 @@ void VulkanGSPipeline::initializeExternal(VkInstance external_instance,
     queue_family_index = external_queue_family_index;
     allocator = external_allocator;
     pipeline_cache = external_pipeline_cache;
+    // Epic #1496: planner queue family must match barrier emission shape.
+    barrier_planner_ = lfs::rendering::vulkan::BufferBarrierPlanner(external_queue_family_index);
 
     vk_cmd_push_descriptor_set_ = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
         vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR"));
@@ -274,6 +458,7 @@ void VulkanGSPipeline::initializeExternal(VkInstance external_instance,
     createCommandPool();
     createFence();
     createQueryPools();
+    createBufferRetireTimeline();
 
     commandBatchInProgress = false;
 }
@@ -294,16 +479,17 @@ void VulkanGSPipeline::assignBufferLabels(VulkanGSPipelineBuffers& buffers) {
     _(page_frames)
     _(tiles_touched)
     _(rect_tile_space)
-    _(radii)
     _(xy_vs)
     _(depths)
     _(inv_cov_vs_opacity)
     _(rgb)
+    _(custom_geometry)
     _(overlay_flags)
     _(primitive_depth_keys)
     _(primitive_sort_indices)
     _(tiles_touched_depth_ordered)
     _(visible_flags)
+    _(visible_block_counts)
     _(visible_prefix)
     _(visible_count)
     _(visible_sort_dispatch_args)
@@ -315,6 +501,7 @@ void VulkanGSPipeline::assignBufferLabels(VulkanGSPipelineBuffers& buffers) {
     _(visible_dispatch)
     _(macro_partials)
     _(macro_active_mask)
+    _(exact_depth_sample_mask)
     _(macro_wave_args)
     _(index_buffer_offset)
     _(sorting_keys_1)
@@ -334,6 +521,12 @@ void VulkanGSPipeline::assignBufferLabels(VulkanGSPipelineBuffers& buffers) {
     _(pixel_state)
     _(pixel_depth)
     _(pixel_depth_weight)
+    _(outline_tiles)
+    _(outline_seeds)
+    _(outline_nearest)
+    _(outline_background)
+    _(pixel_outline_ids)
+    _(pixel_outline_scene_depth)
     _(n_contributors)
     _(_cumsum_blockSums)
     _(_cumsum_blockSums2)
@@ -355,9 +548,60 @@ void VulkanGSPipeline::assignBufferLabels(VulkanGSPipelineBuffers& buffers) {
 #undef _
 }
 
+void VulkanGSPipeline::createBufferRetireTimeline() {
+    if (device == VK_NULL_HANDLE) {
+        lfs::rendering::throw_renderer_contract(
+            "createBufferRetireTimeline requires an initialized device",
+            LFS_SOURCE_SITE_CURRENT());
+    }
+    if (buffer_retire_timeline_ != VK_NULL_HANDLE) {
+        return;
+    }
+    VkSemaphoreTypeCreateInfo type_info{};
+    type_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    type_info.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    type_info.initialValue = 0;
+
+    VkSemaphoreCreateInfo create_info{};
+    create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    create_info.pNext = &type_info;
+
+    const VkResult result =
+        vkCreateSemaphore(device, &create_info, nullptr, &buffer_retire_timeline_);
+    if (result != VK_SUCCESS) {
+        buffer_retire_timeline_ = VK_NULL_HANDLE;
+        lfs::rendering::throw_vk_result(
+            result,
+            "vkCreateSemaphore",
+            std::format(
+                "VkSplat buffer-retire timeline creation failed (device={:#x}, result={}({}))",
+                lfs::rendering::vkHandleValue(device),
+                lfs::rendering::vkResultToString(result),
+                static_cast<int>(result)),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+    next_buffer_retire_value_ = 1;
+    setDebugObjectName(VK_OBJECT_TYPE_SEMAPHORE,
+                       buffer_retire_timeline_,
+                       "vksplat.buffer_retire_timeline");
+}
+
+void VulkanGSPipeline::destroyBufferRetireTimeline() {
+    if (buffer_retire_timeline_ == VK_NULL_HANDLE) {
+        return;
+    }
+    if (device != VK_NULL_HANDLE) {
+        vkDestroySemaphore(device, buffer_retire_timeline_, nullptr);
+    }
+    buffer_retire_timeline_ = VK_NULL_HANDLE;
+    next_buffer_retire_value_ = 1;
+}
+
 void VulkanGSPipeline::cleanupBuffers(VulkanGSPipelineBuffers& buffers) {
     HOST_GUARD;
     waitForPendingBatch();
+    drainRetiredBufferShells(/*force=*/true);
+    assert(retired_buffer_shells_.empty());
 #define _(name)                                   \
     {                                             \
         destroyBuffer(buffers.name.deviceBuffer); \
@@ -375,16 +619,17 @@ void VulkanGSPipeline::cleanupBuffers(VulkanGSPipelineBuffers& buffers) {
     _(page_frames)
     _(tiles_touched)
     _(rect_tile_space)
-    _(radii)
     _(xy_vs)
     _(depths)
     _(inv_cov_vs_opacity)
     _(rgb)
+    _(custom_geometry)
     _(overlay_flags)
     _(primitive_depth_keys)
     _(primitive_sort_indices)
     _(tiles_touched_depth_ordered)
     _(visible_flags)
+    _(visible_block_counts)
     _(visible_prefix)
     _(visible_count)
     _(visible_sort_dispatch_args)
@@ -396,6 +641,7 @@ void VulkanGSPipeline::cleanupBuffers(VulkanGSPipelineBuffers& buffers) {
     _(visible_dispatch)
     _(macro_partials)
     _(macro_active_mask)
+    _(exact_depth_sample_mask)
     _(macro_wave_args)
     _(index_buffer_offset)
     _(sorting_keys_1)
@@ -415,6 +661,12 @@ void VulkanGSPipeline::cleanupBuffers(VulkanGSPipelineBuffers& buffers) {
     _(pixel_state)
     _(pixel_depth)
     _(pixel_depth_weight)
+    _(outline_tiles)
+    _(outline_seeds)
+    _(outline_nearest)
+    _(outline_background)
+    _(pixel_outline_ids)
+    _(pixel_outline_scene_depth)
     _(n_contributors)
     _(_cumsum_blockSums)
     _(_cumsum_blockSums2)
@@ -440,36 +692,46 @@ void VulkanGSPipeline::cleanup() {
     // Pipeline never owns the Vulkan instance, device, or VMA allocator —
     // those are always passed in by the host visualizer via initializeExternal.
     // Clean up only what we created on top of them.
+    stopProgramSetWorker();
     if (!commandBatchInProgress) {
         waitForPendingBatch();
     }
     HOST_GUARD;
     lfs::diagnostics::VramProfiler::instance().clearStaticScope(kSlangShaderRootScope);
 
-    if (stager.buffer != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(allocator, stager.buffer, stager.allocation);
-        stager.buffer = VK_NULL_HANDLE;
-        stager.allocation = VK_NULL_HANDLE;
-        stager.allocSize = 0;
-    }
-
     if (device != VK_NULL_HANDLE) {
-        const VkResult idle_result = vkDeviceWaitIdle(device);
+        const VkResult idle_result = lfs::rendering::vk_device_wait_idle_synced(device);
         if (idle_result != VK_SUCCESS) {
-            lfs::rendering::throw_vk_result(
-                idle_result,
-                "vkDeviceWaitIdle",
-                std::format(
-                    "VkSplat cleanup could not retire device work before destroying resources (device={:#x}, result={}({}))",
-                    lfs::rendering::vkHandleValue(device),
-                    lfs::rendering::vkResultToString(idle_result),
-                    static_cast<int>(idle_result)),
-                LFS_SOURCE_SITE_CURRENT());
+            LOG_ERROR("Vulkan: vkDeviceWaitIdle failed during VkSplat pipeline cleanup "
+                      "(device={:#x}, result={}({})); continuing resource destruction",
+                      lfs::rendering::vkHandleValue(device),
+                      lfs::rendering::vkResultToString(idle_result),
+                      static_cast<int>(idle_result));
         }
 
+        drainRetiredBufferShells(/*force=*/true);
+        assert(retired_buffer_shells_.empty());
+        destroyBufferRetireTimeline();
+
+        program_sets_.retired.clear();
+        program_sets_.current = nullptr;
+        program_sets_.sets.clear();
+        ++program_set_serial_;
+        custom_fixed_.reset();
+        custom_variants_.clear();
+        custom_effect_active_ = false;
         for (_ComputePipeline* pipeline : all_compute_pipelines)
             destroyComputePipeline(*pipeline);
+        for (_ComputePipeline* pipeline : pending_compute_pipelines)
+            destroyComputePipeline(*pipeline);
         all_compute_pipelines.clear();
+        pending_compute_pipelines.clear();
+        banded_export_pipelines_.clear();
+        reveal_pipelines_.clear();
+        reveal_initialized_ = false;
+        reveal_active_ = false;
+        banded_export_initialized_ = false;
+        banded_export_active_ = false;
 
         if (fence != VK_NULL_HANDLE) {
             vkDestroyFence(device, fence, nullptr);
@@ -499,6 +761,12 @@ void VulkanGSPipeline::cleanup() {
         }
     }
 
+    // Device already null (or never initialized): drop any leftover shells without VMA free.
+    if (!retired_buffer_shells_.empty()) {
+        drainRetiredBufferShells(/*force=*/true);
+    }
+    buffer_retire_timeline_ = VK_NULL_HANDLE;
+    next_buffer_retire_value_ = 1;
     allocator = VK_NULL_HANDLE;
     device = VK_NULL_HANDLE;
     instance = VK_NULL_HANDLE;
@@ -525,8 +793,11 @@ void VulkanGSPipeline::cleanup() {
 }
 
 void VulkanGSPipeline::populateDeviceInfo(VkPhysicalDevice selected_physical_device) {
+    VkPhysicalDeviceSubgroupSizeControlProperties sizeControlProperties{};
+    sizeControlProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
     VkPhysicalDeviceSubgroupProperties subgroupProperties{};
     subgroupProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    subgroupProperties.pNext = &sizeControlProperties;
     VkPhysicalDeviceProperties2 deviceProperties2{};
     deviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     deviceProperties2.pNext = &subgroupProperties;
@@ -534,33 +805,26 @@ void VulkanGSPipeline::populateDeviceInfo(VkPhysicalDevice selected_physical_dev
     const auto& limits = deviceProperties2.properties.limits;
 
     deviceInfo = {
-        subgroupProperties.subgroupSize,
-        limits.maxComputeSharedMemorySize,
-        limits.maxComputeWorkGroupCount[0],
-        limits.maxComputeWorkGroupCount[1],
-        limits.maxComputeWorkGroupCount[2],
-        limits.maxComputeWorkGroupSize[0],
-        limits.maxComputeWorkGroupSize[1],
-        limits.maxComputeWorkGroupSize[2],
+        .subgroupSize = subgroupProperties.subgroupSize,
+        .sharedSize = limits.maxComputeSharedMemorySize,
+        .maxGroupsX = limits.maxComputeWorkGroupCount[0],
+        .maxGroupsY = limits.maxComputeWorkGroupCount[1],
+        .maxGroupsZ = limits.maxComputeWorkGroupCount[2],
+        .maxStorageBufferRange = limits.maxStorageBufferRange,
+        .maxWorkGroupSize = {limits.maxComputeWorkGroupSize[0],
+                             limits.maxComputeWorkGroupSize[1],
+                             limits.maxComputeWorkGroupSize[2]},
+        .maxWorkGroupInvocations = limits.maxComputeWorkGroupInvocations,
+        .minSubgroupSize = sizeControlProperties.minSubgroupSize,
+        .maxSubgroupSize = sizeControlProperties.maxSubgroupSize,
+        .requiredSubgroupSizeStages = sizeControlProperties.requiredSubgroupSizeStages,
     };
 }
 
 void VulkanGSPipeline::setDebugObjectName(const VkObjectType type,
                                           const std::uint64_t handle,
                                           const std::string_view name) const {
-    const VkResult result = debug_name_writer_.set(type, handle, name);
-    if (result != VK_SUCCESS) {
-        fprintf(stderr,
-                "vkSetDebugUtilsObjectNameEXT failed for '%.*s' (type=%d, handle=0x%llx, result=%s(%d)) at %s:%d\n",
-                static_cast<int>(name.size()),
-                name.data(),
-                static_cast<int>(type),
-                static_cast<unsigned long long>(handle),
-                lfs::rendering::vkResultToString(result),
-                static_cast<int>(result),
-                __FILE__,
-                __LINE__);
-    }
+    writeDebugName(debug_name_writer_, type, handle, name);
 }
 
 void VulkanGSPipeline::validateBufferRange(const _VulkanBuffer& buffer,
@@ -577,6 +841,22 @@ void VulkanGSPipeline::validateBufferRange(const _VulkanBuffer& buffer,
                 buffer.offset,
                 relative_offset,
                 size,
+                buffer.capacity,
+                buffer.allocSize,
+                buffer.label ? buffer.label : "<unlabeled>"),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+    if (size > deviceInfo.maxStorageBufferRange) {
+        lfs::rendering::throw_renderer_contract(
+            std::format(
+                "{} exceeds VkPhysicalDeviceLimits::maxStorageBufferRange (buffer={:#x}, allocation={:#x}, base_offset={}, relative_offset={}, range={}, maxStorageBufferRange={}, view_capacity={}, backing_size={}, label='{}')",
+                operation,
+                lfs::rendering::vkHandleValue(buffer.buffer),
+                lfs::rendering::vkHandleValue(buffer.allocation),
+                buffer.offset,
+                relative_offset,
+                size,
+                deviceInfo.maxStorageBufferRange,
                 buffer.capacity,
                 buffer.allocSize,
                 buffer.label ? buffer.label : "<unlabeled>"),
@@ -712,29 +992,10 @@ void VulkanGSPipeline::createQueryPools() {
     timestamp_query_pool = command_batch_slots_[0].timestamp_query_pool;
 }
 
-void VulkanGSPipeline::createShaderModule(const std::vector<uint32_t>& spirv_code, VkShaderModule* pShaderModule) {
-    VkShaderModuleCreateInfo create_info = {};
-    create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    create_info.codeSize = spirv_code.size() * sizeof(uint32_t);
-    create_info.pCode = spirv_code.data();
-
-    const VkResult result = vkCreateShaderModule(device, &create_info, nullptr, pShaderModule);
-    if (result != VK_SUCCESS) {
-        lfs::rendering::throw_vk_result(
-            result,
-            "vkCreateShaderModule",
-            std::format(
-                "VkSplat shader-module creation failed (device={:#x}, byte_size={}, output={:#x}, result={}({}))",
-                lfs::rendering::vkHandleValue(device),
-                create_info.codeSize,
-                lfs::rendering::vkHandleValue(*pShaderModule),
-                lfs::rendering::vkResultToString(result),
-                static_cast<int>(result)),
-            LFS_SOURCE_SITE_CURRENT());
-    }
-}
-
 void VulkanGSPipeline::beginCommandBatch() {
+    // Cheap non-blocking poll: free growth shells whose timeline keys completed.
+    drainRetiredBufferShells(/*force=*/false);
+
     if (commandBatchInProgress) {
         lfs::rendering::throw_renderer_contract(
             std::format(
@@ -848,6 +1109,9 @@ void VulkanGSPipeline::beginCommandBatch() {
     };
     vulkan_dispatch_.cmd_pipeline_barrier2(command_buffer, &reuse_dependency);
 
+    // Epic #1496 §2.4: planner state matches the reuse barrier just recorded.
+    barrier_planner_.onBatchBegin();
+
     commandBatchInProgress = true;
     try {
         PerfTimer::hostToc();
@@ -952,7 +1216,7 @@ void VulkanGSPipeline::waitForPendingBatchSlot(CommandBatchSlot& slot) {
             wait_info.semaphoreCount = 1;
             wait_info.pSemaphores = &slot.pending_signal;
             wait_info.pValues = &slot.pending_signal_value;
-            // Phase 7C-P3 C1: bounded wait via dispatch. Non-Ready throws and
+            // A non-ready bounded wait throws and
             // leaves pending_signal set (no manufactured readiness).
             lfs::rendering::WaitContext wait_ctx;
             wait_ctx.dispatch = &vulkan_dispatch_;
@@ -995,17 +1259,17 @@ void VulkanGSPipeline::collectTimestampResults(CommandBatchSlot& slot,
     if (timestamp_count == 0)
         return;
     [[maybe_unused]] auto cpu_timer = timeCpuStage("vksplat.command_batch.query_results");
-    VkPhysicalDeviceProperties deviceProperties;
-    vkGetPhysicalDeviceProperties(physical_device, &deviceProperties);
-    double timestampPeriod = deviceProperties.limits.timestampPeriod;
-
     std::vector<uint64_t> timestamps(timestamp_count);
-    const VkResult result = vkGetQueryPoolResults(
+    const VkResult result = vulkan_dispatch_.get_query_pool_results(
         device, slot.timestamp_query_pool,
         0, timestamp_count,
         sizeof(uint64_t) * timestamp_count,
         timestamps.data(), sizeof(uint64_t),
-        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        VK_QUERY_RESULT_64_BIT);
+    // Profiling must never add an unbounded wait after batch retirement.
+    // Missing timestamps can be dropped without affecting the rendered image.
+    if (result == VK_NOT_READY)
+        return;
     if (result != VK_SUCCESS) {
         lfs::rendering::throw_vk_result(
             result,
@@ -1019,6 +1283,10 @@ void VulkanGSPipeline::collectTimestampResults(CommandBatchSlot& slot,
                 static_cast<int>(result)),
             LFS_SOURCE_SITE_CURRENT());
     }
+    VkPhysicalDeviceProperties deviceProperties;
+    vkGetPhysicalDeviceProperties(physical_device, &deviceProperties);
+    double timestampPeriod = deviceProperties.limits.timestampPeriod;
+
     std::vector<double> times(timestamp_count);
     for (uint32_t i = 0; i < timestamp_count; i++)
         times[i] = 1e-9 * double(timestamps[i] - timestamps[0]) * timestampPeriod;
@@ -1390,8 +1658,8 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence,
                 "endCommandBatch fence path requires VulkanDispatch reset_fences",
                 LFS_SOURCE_SITE_CURRENT());
         }
-        // Phase 7C-P3 C2: bounded post-submit fence wait via dispatch.
-        // Non-Ready throws without reset (reset implies free-for-reuse).
+        // A non-ready post-submit fence wait throws without reset because reset
+        // implies the slot is free for reuse.
         lfs::rendering::WaitContext wait_ctx;
         wait_ctx.dispatch = &vulkan_dispatch_;
         wait_ctx.fingerprint = "vksplat.pipeline.wait_post_submit_fence";
@@ -1489,7 +1757,7 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence,
     }
 }
 
-bool VulkanGSPipeline::writeTimestamp(int delta) {
+void VulkanGSPipeline::writeTimestamp(int delta) {
     if (!commandBatchInProgress) {
         lfs::rendering::throw_renderer_contract(
             std::format(
@@ -1540,7 +1808,6 @@ bool VulkanGSPipeline::writeTimestamp(int delta) {
         timestamp_query_pool, timestampNumWritten);
     timestampNumWritten += 1;
     timestampStackDepth += delta;
-    return true;
 }
 
 bool VulkanGSPipeline::writeTimestampNoExcept(int delta) {
@@ -1573,38 +1840,21 @@ void VulkanGSPipeline::setCpuTimerCallback(CpuTimerCallback callback) {
 
 VkAccessFlags2 toAccessMask(VulkanGSPipeline::BarrierMask barrierMask) {
     VkAccessFlags2 result = VK_ACCESS_2_NONE;
-    if (barrierMask == VulkanGSPipeline::TRANSFER_READ ||
-        barrierMask == VulkanGSPipeline::TRANSFER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_INDIRECT_READ)
+    if (barrierMask == VulkanGSPipeline::TRANSFER_READ)
         result |= VK_ACCESS_2_TRANSFER_READ_BIT;
     if (barrierMask == VulkanGSPipeline::TRANSFER_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ_WRITE)
+        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_WRITE)
         result |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
     if (barrierMask == VulkanGSPipeline::COMPUTE_SHADER_READ ||
-        barrierMask == VulkanGSPipeline::COMPUTE_SHADER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::COMPUTE_SHADER_INDIRECT_READ ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_INDIRECT_READ)
+        barrierMask == VulkanGSPipeline::COMPUTE_SHADER_READ_WRITE)
         result |= VK_ACCESS_2_SHADER_READ_BIT;
     if (barrierMask == VulkanGSPipeline::COMPUTE_SHADER_WRITE ||
         barrierMask == VulkanGSPipeline::COMPUTE_SHADER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ_WRITE)
+        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_WRITE)
         result |= VK_ACCESS_2_SHADER_WRITE_BIT;
-    if (barrierMask == VulkanGSPipeline::HOST_READ ||
-        barrierMask == VulkanGSPipeline::HOST_READ_WRITE)
+    if (barrierMask == VulkanGSPipeline::HOST_READ)
         result |= VK_ACCESS_2_HOST_READ_BIT;
-    if (barrierMask == VulkanGSPipeline::HOST_WRITE ||
-        barrierMask == VulkanGSPipeline::HOST_READ_WRITE)
-        result |= VK_ACCESS_2_HOST_WRITE_BIT;
-    if (barrierMask == VulkanGSPipeline::INDIRECT_DISPATCH_READ ||
-        barrierMask == VulkanGSPipeline::COMPUTE_SHADER_INDIRECT_READ ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_INDIRECT_READ)
+    if (barrierMask == VulkanGSPipeline::INDIRECT_DISPATCH_READ)
         result |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
     if (barrierMask == VulkanGSPipeline::CONDITIONAL_RENDERING_READ)
         result |= VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
@@ -1615,28 +1865,16 @@ VkPipelineStageFlags2 toStageMask(VulkanGSPipeline::BarrierMask barrierMask) {
     VkPipelineStageFlags2 result = VK_PIPELINE_STAGE_2_NONE;
     if (barrierMask == VulkanGSPipeline::TRANSFER_READ ||
         barrierMask == VulkanGSPipeline::TRANSFER_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_INDIRECT_READ)
+        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_WRITE)
         result |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     if (barrierMask == VulkanGSPipeline::COMPUTE_SHADER_READ ||
         barrierMask == VulkanGSPipeline::COMPUTE_SHADER_WRITE ||
         barrierMask == VulkanGSPipeline::COMPUTE_SHADER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_WRITE ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_READ_WRITE ||
-        barrierMask == VulkanGSPipeline::COMPUTE_SHADER_INDIRECT_READ ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_INDIRECT_READ)
+        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_WRITE)
         result |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    if (barrierMask == VulkanGSPipeline::HOST_READ ||
-        barrierMask == VulkanGSPipeline::HOST_WRITE ||
-        barrierMask == VulkanGSPipeline::HOST_READ_WRITE)
+    if (barrierMask == VulkanGSPipeline::HOST_READ)
         result |= VK_PIPELINE_STAGE_2_HOST_BIT;
-    if (barrierMask == VulkanGSPipeline::INDIRECT_DISPATCH_READ ||
-        barrierMask == VulkanGSPipeline::COMPUTE_SHADER_INDIRECT_READ ||
-        barrierMask == VulkanGSPipeline::TRANSFER_COMPUTE_SHADER_INDIRECT_READ)
+    if (barrierMask == VulkanGSPipeline::INDIRECT_DISPATCH_READ)
         result |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
     if (barrierMask == VulkanGSPipeline::CONDITIONAL_RENDERING_READ)
         result |= VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
@@ -1666,6 +1904,8 @@ void VulkanGSPipeline::bufferMemoryBarrier(
         if (buffer.buffer == VK_NULL_HANDLE) {
             continue;
         }
+        // Epic #1496 §3.4: legacy barrier invalidates planner state for named buffers.
+        barrier_planner_.invalidate(buffer.buffer);
         validateBufferRange(buffer, 0, buffer.size, "bufferMemoryBarrier");
         VkBufferMemoryBarrier2 barrier = {};
         barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
@@ -1684,13 +1924,19 @@ void VulkanGSPipeline::bufferMemoryBarrier(
     if (barriers.empty())
         return;
 
+    if (vulkan_dispatch_.cmd_pipeline_barrier2 == nullptr) {
+        throwRendererContractViolation(
+            "bufferMemoryBarrier requires VulkanDispatch::cmd_pipeline_barrier2",
+            LFS_SOURCE_SITE_CURRENT());
+    }
+
     const uint32_t barrier_count = static_cast<uint32_t>(barriers.size());
     VkDependencyInfo dependency = {};
     dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dependency.bufferMemoryBarrierCount = barrier_count;
     dependency.pBufferMemoryBarriers = barriers.data();
 
-    vkCmdPipelineBarrier2(command_buffer, &dependency);
+    vulkan_dispatch_.cmd_pipeline_barrier2(command_buffer, &dependency);
 }
 
 void VulkanGSPipeline::bufferMemoryBarrier(const std::vector<BufferBarrier>& requested_barriers) {
@@ -1710,6 +1956,8 @@ void VulkanGSPipeline::bufferMemoryBarrier(const std::vector<BufferBarrier>& req
         const auto& buffer = requested.buffer;
         if (buffer.buffer == VK_NULL_HANDLE)
             continue;
+        // Epic #1496 §3.4: legacy barrier invalidates planner state for named buffers.
+        barrier_planner_.invalidate(buffer.buffer);
         validateBufferRange(buffer, 0, buffer.size, "bufferMemoryBarrier");
         barriers.push_back(VkBufferMemoryBarrier2{
             .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
@@ -1728,6 +1976,12 @@ void VulkanGSPipeline::bufferMemoryBarrier(const std::vector<BufferBarrier>& req
     if (barriers.empty())
         return;
 
+    if (vulkan_dispatch_.cmd_pipeline_barrier2 == nullptr) {
+        throwRendererContractViolation(
+            "bufferMemoryBarrier requires VulkanDispatch::cmd_pipeline_barrier2",
+            LFS_SOURCE_SITE_CURRENT());
+    }
+
     const VkDependencyInfo dependency{
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .pNext = nullptr,
@@ -1739,178 +1993,399 @@ void VulkanGSPipeline::bufferMemoryBarrier(const std::vector<BufferBarrier>& req
         .imageMemoryBarrierCount = 0,
         .pImageMemoryBarriers = nullptr,
     };
-    vkCmdPipelineBarrier2(command_buffer, &dependency);
+    vulkan_dispatch_.cmd_pipeline_barrier2(command_buffer, &dependency);
 }
 
 // Compute pipeline
 
-void VulkanGSPipeline::createComputeDescriptorSetLayout(_ComputePipeline& pipeline) {
-    std::vector<VkDescriptorSetLayoutBinding> bindings;
-    bindings.reserve(pipeline.buffer_layouts.size());
-
-    for (int i : pipeline.buffer_layouts) {
-        VkDescriptorSetLayoutBinding binding;
-        binding.binding = i;
-        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        binding.descriptorCount = 1;
-        binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        binding.pImmutableSamplers = nullptr;
-        bindings.push_back(binding);
-    }
-
-    VkDescriptorSetLayoutCreateInfo layout_info = {};
-    layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layout_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-    layout_info.bindingCount = static_cast<uint32_t>(bindings.size());
-    layout_info.pBindings = bindings.data();
-
-    const VkResult result = vkCreateDescriptorSetLayout(device, &layout_info, nullptr, &pipeline.descriptor_set_layout);
-    if (result != VK_SUCCESS) {
-        lfs::rendering::throw_vk_result(
-            result,
-            "vkCreateDescriptorSetLayout",
-            std::format(
-                "VkSplat compute descriptor-set layout creation failed (pipeline='{}', binding_count={}, device={:#x}, result={}({}))",
-                pipeline.diagnostic_name,
-                bindings.size(),
-                lfs::rendering::vkHandleValue(device),
-                lfs::rendering::vkResultToString(result),
-                static_cast<int>(result)),
-            LFS_SOURCE_SITE_CURRENT());
-    }
-    if (debug_name_writer_.enabled()) {
-        setDebugObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
-                           pipeline.descriptor_set_layout,
-                           std::format("vksplat.{}.descriptor_layout", pipeline.diagnostic_name));
-    }
+VulkanGSPipeline::ComputeBuildContext VulkanGSPipeline::computeBuildContext() const {
+    return {.device = device, .limits = deviceInfo, .names = debug_name_writer_, .dispatch = vulkan_dispatch_};
 }
 
-void VulkanGSPipeline::createComputePipeline(_ComputePipeline& pipeline, const std::string& spirv_path, uint32_t min_shared_memory, bool compatible_subgroup_size) {
-
-    if (min_shared_memory > this->deviceInfo.sharedSize) {
-        pipeline.shader = VK_NULL_HANDLE;
-        return;
+lfs::Status VulkanGSPipeline::prepareComputeProgram(const ComputeBuildContext& context,
+                                                    _ComputePipeline& program,
+                                                    const ComputeProgramSpec& spec,
+                                                    const std::span<const uint32_t> spirv) {
+    const auto reject = [&](const lfs::ErrorCode code, const std::string_view detail, const lfs::core::SourceSite site) {
+        return lfs::Status::failure(
+            vksplatProgramError(code, std::format("VkSplat compute program '{}' {}", spec.label, detail), site));
+    };
+    auto inspected = inspectComputeSpirv(spirv, spec.label);
+    if (!inspected)
+        return lfs::Status::failure(std::move(inspected).error());
+    const auto& shader = *inspected;
+    const auto& limits = context.limits;
+    if (!shader.has_main)
+        return reject(lfs::ErrorCode::InvalidArgument, "has no GLCompute entry point named main",
+                      LFS_SOURCE_SITE_CURRENT());
+    for (const auto& resource : shader.resources) {
+        if (resource.set != 0 || !resource.storage_buffer ||
+            std::ranges::find(spec.bindings, static_cast<int>(resource.binding)) == spec.bindings.end()) {
+            return reject(lfs::ErrorCode::ContractViolation,
+                          std::format("declares set {} binding {} (storage_buffer={}), which the host layout of {} "
+                                      "storage buffers in set 0 does not provide",
+                                      resource.set, resource.binding, resource.storage_buffer, spec.bindings.size()),
+                          LFS_SOURCE_SITE_CURRENT());
+        }
     }
-
-    pipeline.diagnostic_name = spirvDiagnosticName(spirv_path);
-    const auto spirv_code = loadSpirv(spirv_path);
-    recordSlangShaderBytecode(spirv_path, spirv_code.size() * sizeof(uint32_t));
-    createShaderModule(spirv_code, &pipeline.shader);
-    if (debug_name_writer_.enabled()) {
-        setDebugObjectName(VK_OBJECT_TYPE_SHADER_MODULE,
-                           pipeline.shader,
-                           std::format("vksplat.{}.shader", pipeline.diagnostic_name));
+    const auto& local = shader.local_size;
+    if (spec.workgroup != std::array<uint32_t, 3>{} && local != spec.workgroup) {
+        return reject(lfs::ErrorCode::ContractViolation,
+                      std::format("declares workgroup [{},{},{}], the host dispatches [{},{},{}]",
+                                  local[0], local[1], local[2],
+                                  spec.workgroup[0], spec.workgroup[1], spec.workgroup[2]),
+                      LFS_SOURCE_SITE_CURRENT());
     }
-    createComputeDescriptorSetLayout(pipeline);
+    if (local[0] != 0 && limits.maxWorkGroupInvocations != 0 &&
+        (local[0] > limits.maxWorkGroupSize[0] || local[1] > limits.maxWorkGroupSize[1] ||
+         local[2] > limits.maxWorkGroupSize[2] ||
+         uint64_t{local[0]} * local[1] * local[2] > limits.maxWorkGroupInvocations)) {
+        return reject(lfs::ErrorCode::Unsupported,
+                      std::format("workgroup [{},{},{}] exceeds the device limits [{},{},{}] and {} invocations",
+                                  local[0], local[1], local[2], limits.maxWorkGroupSize[0],
+                                  limits.maxWorkGroupSize[1], limits.maxWorkGroupSize[2],
+                                  limits.maxWorkGroupInvocations),
+                      LFS_SOURCE_SITE_CURRENT());
+    }
+    const uint32_t subgroup = spec.required_subgroup_size;
+    if (subgroup != 0 && subgroup != limits.subgroupSize && limits.maxSubgroupSize != 0 &&
+        (!std::has_single_bit(subgroup) || subgroup < limits.minSubgroupSize || subgroup > limits.maxSubgroupSize ||
+         (limits.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0)) {
+        return reject(lfs::ErrorCode::Unsupported,
+                      std::format("requires subgroup size {}, the device pins {}..{} for compute stages {:#x}",
+                                  subgroup, limits.minSubgroupSize, limits.maxSubgroupSize,
+                                  limits.requiredSubgroupSizeStages),
+                      LFS_SOURCE_SITE_CURRENT());
+    }
+    _ComputePipeline record(spec.bindings);
+    record.diagnostic_name = spec.label;
+    record.required_subgroup_size = spec.required_subgroup_size;
+    record.expected_workgroup_size_x = spec.workgroup[0];
+    const auto& vk = context.dispatch;
+    const auto vk_failure = [&](const VkResult result, const std::string_view operation, auto& failed_handle,
+                                const lfs::core::SourceSite site) {
+        failed_handle = VK_NULL_HANDLE;
+        destroyComputeProgram(context.device, vk, record);
+        return lfs::Status::failure(lfs::rendering::make_vk_result_error(
+            result,
+            std::format("{} failed for VkSplat compute program '{}' (device={:#x}, result={}({}))",
+                        operation, spec.label, lfs::rendering::vkHandleValue(context.device),
+                        lfs::rendering::vkResultToString(result), static_cast<int>(result)),
+            site));
+    };
+    const auto name = [&](const VkObjectType type, const auto handle, const std::string_view suffix) {
+        if (context.names.enabled())
+            writeDebugName(context.names, type, lfs::rendering::vkHandleValue(handle),
+                           std::format("vksplat.{}.{}", spec.label, suffix));
+    };
 
-    // Create push constant range for uniforms
-    VkPushConstantRange push_constant_range = {};
+    VkShaderModuleCreateInfo module_info{};
+    module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    module_info.codeSize = spirv.size_bytes();
+    module_info.pCode = spirv.data();
+    VkResult result = vk.create_shader_module(context.device, &module_info, nullptr, &record.shader);
+    if (result != VK_SUCCESS)
+        return vk_failure(result, "vkCreateShaderModule", record.shader, LFS_SOURCE_SITE_CURRENT());
+    name(VK_OBJECT_TYPE_SHADER_MODULE, record.shader, "shader");
+
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+    bindings.reserve(record.buffer_layouts.size());
+    for (const int binding : record.buffer_layouts) {
+        bindings.push_back({
+            .binding = static_cast<uint32_t>(binding),
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .pImmutableSamplers = nullptr,
+        });
+    }
+    VkDescriptorSetLayoutCreateInfo set_layout_info{};
+    set_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    set_layout_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    set_layout_info.bindingCount = static_cast<uint32_t>(bindings.size());
+    set_layout_info.pBindings = bindings.data();
+    result = vk.create_descriptor_set_layout(context.device, &set_layout_info, nullptr, &record.descriptor_set_layout);
+    if (result != VK_SUCCESS) {
+        return vk_failure(result, "vkCreateDescriptorSetLayout", record.descriptor_set_layout,
+                          LFS_SOURCE_SITE_CURRENT());
+    }
+    name(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, record.descriptor_set_layout, "descriptor_layout");
+
+    VkPushConstantRange push_constant_range{};
     push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     push_constant_range.offset = 0;
-    push_constant_range.size = (uint32_t)MAX_UNIFORM_SIZE;
-
-    VkPipelineLayoutCreateInfo pipeline_layout_info = {};
+    push_constant_range.size = static_cast<uint32_t>(MAX_UNIFORM_SIZE);
+    VkPipelineLayoutCreateInfo pipeline_layout_info{};
     pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipeline_layout_info.setLayoutCount = 1;
-    pipeline_layout_info.pSetLayouts = &pipeline.descriptor_set_layout;
+    pipeline_layout_info.pSetLayouts = &record.descriptor_set_layout;
     pipeline_layout_info.pushConstantRangeCount = 1;
     pipeline_layout_info.pPushConstantRanges = &push_constant_range;
+    result = vk.create_pipeline_layout(context.device, &pipeline_layout_info, nullptr, &record.pipeline_layout);
+    if (result != VK_SUCCESS)
+        return vk_failure(result, "vkCreatePipelineLayout", record.pipeline_layout, LFS_SOURCE_SITE_CURRENT());
+    name(VK_OBJECT_TYPE_PIPELINE_LAYOUT, record.pipeline_layout, "pipeline_layout");
 
-    const VkResult layout_result = vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr, &pipeline.pipeline_layout);
-    if (layout_result != VK_SUCCESS) {
-        lfs::rendering::throw_vk_result(
-            layout_result,
-            "vkCreatePipelineLayout",
-            std::format(
-                "VkSplat compute pipeline-layout creation failed (pipeline='{}', descriptor_layout={:#x}, push_constant_bytes={}, result={}({}))",
-                pipeline.diagnostic_name,
-                lfs::rendering::vkHandleValue(pipeline.descriptor_set_layout),
-                push_constant_range.size,
-                lfs::rendering::vkResultToString(layout_result),
-                static_cast<int>(layout_result)),
-            LFS_SOURCE_SITE_CURRENT());
-    }
-    if (debug_name_writer_.enabled()) {
-        setDebugObjectName(VK_OBJECT_TYPE_PIPELINE_LAYOUT,
-                           pipeline.pipeline_layout,
-                           std::format("vksplat.{}.pipeline_layout", pipeline.diagnostic_name));
-    }
-
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT req = {};
-    req.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
-    req.requiredSubgroupSize = SUBGROUP_SIZE; // 32
-
-    VkPipelineShaderStageCreateInfo compute_shader_stage_info = {};
-    compute_shader_stage_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    compute_shader_stage_info.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    compute_shader_stage_info.module = pipeline.shader;
-    compute_shader_stage_info.pName = "main";
-    if (compatible_subgroup_size && deviceInfo.subgroupSize != SUBGROUP_SIZE)
-        compute_shader_stage_info.pNext = &req;
-
-    VkComputePipelineCreateInfo pipeline_info = {};
-    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipeline_info.layout = pipeline.pipeline_layout;
-    pipeline_info.stage = compute_shader_stage_info;
-
-    const VkResult pipeline_result =
-        vkCreateComputePipelines(device, pipeline_cache, 1, &pipeline_info, nullptr, &pipeline.pipeline);
-    if (pipeline_result != VK_SUCCESS) {
-        lfs::rendering::throw_vk_result(
-            pipeline_result,
-            "vkCreateComputePipelines",
-            std::format(
-                "VkSplat compute pipeline creation failed (pipeline='{}', layout={:#x}, shader={:#x}, required_subgroup={}, device_subgroup={}, min_shared_bytes={}, device_shared_bytes={}, result={}({}))",
-                pipeline.diagnostic_name,
-                lfs::rendering::vkHandleValue(pipeline.pipeline_layout),
-                lfs::rendering::vkHandleValue(pipeline.shader),
-                compatible_subgroup_size ? SUBGROUP_SIZE : 0,
-                deviceInfo.subgroupSize,
-                min_shared_memory,
-                deviceInfo.sharedSize,
-                lfs::rendering::vkResultToString(pipeline_result),
-                static_cast<int>(pipeline_result)),
-            LFS_SOURCE_SITE_CURRENT());
-    }
-    if (debug_name_writer_.enabled()) {
-        setDebugObjectName(VK_OBJECT_TYPE_PIPELINE,
-                           pipeline.pipeline,
-                           std::format("vksplat.{}.pipeline", pipeline.diagnostic_name));
-    }
-
-    all_compute_pipelines.push_back(&pipeline);
+    program = std::move(record);
+    return {};
 }
 
-void VulkanGSPipeline::executeCompute(
+lfs::Status VulkanGSPipeline::createComputePrograms(const ComputeBuildContext& context,
+                                                    const VkPipelineCache cache,
+                                                    const std::span<_ComputePipeline* const> programs) {
+    if (programs.empty())
+        return {};
+
+    std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT> subgroup_infos;
+    subgroup_infos.reserve(programs.size());
+    std::vector<VkComputePipelineCreateInfo> infos;
+    infos.reserve(programs.size());
+    std::vector<VkPipeline> pipelines(programs.size(), VK_NULL_HANDLE);
+
+    for (auto* const program : programs) {
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT subgroup_info{};
+        subgroup_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
+        subgroup_info.requiredSubgroupSize = program->required_subgroup_size;
+        subgroup_infos.push_back(subgroup_info);
+
+        VkPipelineShaderStageCreateInfo stage{};
+        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        stage.module = program->shader;
+        stage.pName = "main";
+        if (program->required_subgroup_size != 0 && context.limits.subgroupSize != program->required_subgroup_size)
+            stage.pNext = &subgroup_infos.back();
+
+        VkComputePipelineCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        info.layout = program->pipeline_layout;
+        info.stage = stage;
+        infos.push_back(info);
+    }
+
+    const VkResult result = context.dispatch.create_compute_pipelines(
+        context.device, cache, static_cast<uint32_t>(infos.size()), infos.data(), nullptr, pipelines.data());
+    if (result != VK_SUCCESS) {
+        std::string_view failed;
+        for (std::size_t i = 0; i < pipelines.size(); ++i) {
+            if (pipelines[i] != VK_NULL_HANDLE)
+                context.dispatch.destroy_pipeline(context.device, pipelines[i], nullptr);
+            else if (failed.empty())
+                failed = programs[i]->diagnostic_name;
+        }
+        return lfs::Status::failure(lfs::rendering::make_vk_result_error(
+            result,
+            std::format("VkSplat batched compute pipeline creation failed (count={}, first_failed='{}', result={}({}))",
+                        infos.size(), failed, lfs::rendering::vkResultToString(result), static_cast<int>(result)),
+            LFS_SOURCE_SITE_CURRENT()));
+    }
+
+    for (std::size_t i = 0; i < programs.size(); ++i) {
+        auto& program = *programs[i];
+        program.pipeline = pipelines[i];
+        if (context.names.enabled()) {
+            writeDebugName(context.names, VK_OBJECT_TYPE_PIPELINE, lfs::rendering::vkHandleValue(program.pipeline),
+                           std::format("vksplat.{}.pipeline", program.diagnostic_name));
+        }
+    }
+    return {};
+}
+
+void VulkanGSPipeline::destroyComputeProgram(const VkDevice device,
+                                             const lfs::rendering::VulkanDispatch& dispatch,
+                                             _ComputePipeline& program) noexcept {
+    if (program.descriptor_set_layout != VK_NULL_HANDLE) {
+        dispatch.destroy_descriptor_set_layout(device, program.descriptor_set_layout, nullptr);
+        program.descriptor_set_layout = VK_NULL_HANDLE;
+    }
+    if (program.pipeline != VK_NULL_HANDLE) {
+        dispatch.destroy_pipeline(device, program.pipeline, nullptr);
+        program.pipeline = VK_NULL_HANDLE;
+    }
+    if (program.pipeline_layout != VK_NULL_HANDLE) {
+        dispatch.destroy_pipeline_layout(device, program.pipeline_layout, nullptr);
+        program.pipeline_layout = VK_NULL_HANDLE;
+    }
+    if (program.shader != VK_NULL_HANDLE) {
+        dispatch.destroy_shader_module(device, program.shader, nullptr);
+        program.shader = VK_NULL_HANDLE;
+    }
+}
+
+lfs::Status VulkanGSPipeline::createComputePipeline(_ComputePipeline& pipeline,
+                                                    const ComputeProgramSpec& spec,
+                                                    const std::span<const uint32_t> spirv) {
+    if (auto prepared = prepareComputeProgram(computeBuildContext(), pipeline, spec, spirv); !prepared)
+        return prepared;
+    pending_compute_pipelines.push_back(&pipeline);
+    return {};
+}
+
+void VulkanGSPipeline::createComputePipeline(_ComputePipeline& pipeline,
+                                             const std::string& spirv_path,
+                                             const bool compatible_subgroup_size,
+                                             const uint32_t expected_workgroup_size_x) {
+    const auto spirv_code = loadSpirv(spirv_path);
+    const uint32_t checked = expected_workgroup_size_x != 0 ? 1u : 0u;
+    const ComputeProgramSpec spec{
+        .label = spirvDiagnosticName(spirv_path),
+        .bindings = pipeline.buffer_layouts,
+        .workgroup = {expected_workgroup_size_x, checked, checked},
+        .required_subgroup_size = compatible_subgroup_size ? uint32_t{SUBGROUP_SIZE} : 0u,
+    };
+    if (auto created = createComputePipeline(pipeline, spec, spirv_code); !created) {
+        lfs::rendering::throw_vk_error(
+            std::move(created).error().with_context(std::format("load '{}'", spirv_path), LFS_SOURCE_SITE_CURRENT()));
+    }
+    pipeline.spirv_path = spirv_path;
+    recordSlangShaderBytecode(spirv_path, spirv_code.size() * sizeof(uint32_t));
+}
+
+void VulkanGSPipeline::initializeLegacyVariants(const bool reveal) {
+    const size_t count = all_compute_pipelines.size();
+    const size_t pending_count = pending_compute_pipelines.size();
+    const size_t banded_count = banded_export_pipelines_.size();
+    const size_t reveal_count = reveal_pipelines_.size();
+    auto& variants = reveal ? reveal_pipelines_ : banded_export_pipelines_;
+    const auto append = [&](auto& collection, _ComputePipeline* base, const auto& path, const std::string_view label) {
+        auto variant = std::make_unique<_ComputePipeline>(base->buffer_layouts);
+        auto* result = variant.get();
+        collection.emplace_back(base, std::move(variant));
+        createComputePipeline(*result, lfs::core::path_to_utf8(path / (std::string(label) + ".spv")),
+                              base->required_subgroup_size != 0, base->expected_workgroup_size_x);
+        return result;
+    };
+    try {
+        for (size_t i = 0; i < count; ++i) {
+            auto* const pipeline = all_compute_pipelines[i];
+            const std::filesystem::path path(pipeline->spirv_path);
+            const auto* row = lfs::rendering::shaderVariants(lfs::core::path_to_utf8(path.stem()));
+            const auto label = row ? (reveal ? row->reveal : row->banded) : std::string_view{};
+            if (label.empty())
+                continue;
+            auto* variant = append(variants, pipeline, path.parent_path(), label);
+            if (reveal && banded_export_initialized_) {
+                const auto* reveal_row = lfs::rendering::shaderVariants(label);
+                if (reveal_row && !reveal_row->banded.empty())
+                    append(banded_export_pipelines_, variant, path.parent_path(), reveal_row->banded);
+            }
+        }
+        createPendingComputePipelines();
+    } catch (...) {
+        for (size_t i = banded_count; i < banded_export_pipelines_.size(); ++i)
+            destroyComputePipeline(*banded_export_pipelines_[i].second);
+        for (size_t i = reveal_count; i < reveal_pipelines_.size(); ++i)
+            destroyComputePipeline(*reveal_pipelines_[i].second);
+        all_compute_pipelines.resize(count);
+        pending_compute_pipelines.resize(pending_count);
+        banded_export_pipelines_.resize(banded_count);
+        reveal_pipelines_.resize(reveal_count);
+        throw;
+    }
+}
+
+void VulkanGSPipeline::setRevealEffect(const bool enabled) {
+    if (enabled == reveal_active_)
+        return;
+    const bool banded = banded_export_active_;
+    if (reveal_active_) {
+        for (auto& [pipeline, variant] : reveal_pipelines_)
+            pipeline->swapProgram(*variant);
+        reveal_active_ = false;
+    }
+    if (banded)
+        setBandedExport(false);
+    if (enabled && !reveal_initialized_) {
+        try {
+            initializeLegacyVariants(true);
+        } catch (...) {
+            if (banded)
+                setBandedExport(true);
+            throw;
+        }
+        reveal_initialized_ = true;
+    }
+    if (banded)
+        setBandedExport(true);
+    if (enabled) {
+        for (auto& [pipeline, variant] : reveal_pipelines_)
+            pipeline->swapProgram(*variant);
+    }
+    reveal_active_ = enabled;
+}
+
+void VulkanGSPipeline::setBandedExport(const bool enabled) {
+    if (enabled == banded_export_active_)
+        return;
+    if (reveal_active_) {
+        setRevealEffect(false);
+        setBandedExport(enabled);
+        setRevealEffect(true);
+        return;
+    }
+    if (enabled && !banded_export_initialized_) {
+        initializeLegacyVariants(false);
+        banded_export_initialized_ = true;
+    }
+    // Swap once at the boundary; all variants survive in-flight uses until teardown.
+    for (auto& [pipeline, variant] : banded_export_pipelines_)
+        pipeline->swapProgram(*variant);
+    banded_export_active_ = enabled;
+}
+
+void VulkanGSPipeline::createPendingComputePipelines() {
+    if (auto created = createComputePrograms(computeBuildContext(), pipeline_cache, pending_compute_pipelines);
+        !created) {
+        for (auto* const pipeline : pending_compute_pipelines)
+            destroyComputePipeline(*pipeline);
+        pending_compute_pipelines.clear();
+        lfs::rendering::throw_vk_error(std::move(created).error());
+    }
+    all_compute_pipelines.insert(all_compute_pipelines.end(),
+                                 pending_compute_pipelines.begin(), pending_compute_pipelines.end());
+    pending_compute_pipelines.clear();
+}
+
+void VulkanGSPipeline::emitPlannedBufferBarriers(
+    const std::vector<VkBufferMemoryBarrier2>& barriers) {
+    if (barriers.empty()) {
+        return;
+    }
+    if (vulkan_dispatch_.cmd_pipeline_barrier2 == nullptr) {
+        throwRendererContractViolation(
+            "tagged dispatch requires VulkanDispatch::cmd_pipeline_barrier2",
+            LFS_SOURCE_SITE_CURRENT());
+    }
+    const VkDependencyInfo dependency{
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .pNext = nullptr,
+        .dependencyFlags = 0,
+        .memoryBarrierCount = 0,
+        .pMemoryBarriers = nullptr,
+        .bufferMemoryBarrierCount = static_cast<std::uint32_t>(barriers.size()),
+        .pBufferMemoryBarriers = barriers.data(),
+        .imageMemoryBarrierCount = 0,
+        .pImageMemoryBarriers = nullptr,
+    };
+    // Spec §2.6 / §3.1: at most one barrier2 call per tagged dispatch (coalescing).
+    vulkan_dispatch_.cmd_pipeline_barrier2(command_buffer, &dependency);
+}
+
+void VulkanGSPipeline::recordComputeDispatch(
     std::vector<std::pair<size_t, size_t>> dims,
     const void* uniformsPtr, size_t uniformSize,
     _ComputePipeline& pipeline,
     const std::vector<_VulkanBuffer>& buffers) {
-    if (uniformSize > MAX_UNIFORM_SIZE || (uniformSize > 0 && uniformsPtr == nullptr)) {
-        lfs::rendering::throw_renderer_contract(
-            std::format(
-                "executeCompute push constants require a valid pointer within the VkSplat limit (pipeline='{}', pointer={:#x}, requested_bytes={}, max_bytes={})",
-                pipeline.diagnostic_name,
-                lfs::rendering::vkHandleValue(uniformsPtr),
-                uniformSize,
-                MAX_UNIFORM_SIZE),
-            LFS_SOURCE_SITE_CURRENT());
-    }
-    if (pipeline.pipeline == VK_NULL_HANDLE || pipeline.pipeline_layout == VK_NULL_HANDLE ||
-        vk_cmd_push_descriptor_set_ == nullptr) {
-        lfs::rendering::throw_renderer_contract(
-            std::format(
-                "executeCompute requires a complete compute pipeline (pipeline='{}', pipeline_handle={:#x}, layout={:#x}, push_descriptor_proc={:#x})",
-                pipeline.diagnostic_name,
-                lfs::rendering::vkHandleValue(pipeline.pipeline),
-                lfs::rendering::vkHandleValue(pipeline.pipeline_layout),
-                lfs::rendering::vkHandleValue(vk_cmd_push_descriptor_set_)),
+    if (vulkan_dispatch_.cmd_bind_pipeline == nullptr ||
+        vulkan_dispatch_.cmd_push_constants == nullptr ||
+        vulkan_dispatch_.cmd_dispatch == nullptr) {
+        throwRendererContractViolation(
+            "executeCompute requires VulkanDispatch cmd_bind_pipeline, "
+            "cmd_push_constants, and cmd_dispatch",
             LFS_SOURCE_SITE_CURRENT());
     }
 
-    DEVICE_GUARD;
-
-    vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+    vulkan_dispatch_.cmd_bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
 
     const std::size_t num_buffers = pipeline.buffer_layouts.size();
     std::vector<VkDescriptorBufferInfo> buffer_infos(num_buffers);
@@ -1955,16 +2430,14 @@ void VulkanGSPipeline::executeCompute(
                                 static_cast<uint32_t>(writes.size()),
                                 writes.data());
 
-    // Push constants for uniforms
     if (uniformsPtr) {
-        vkCmdPushConstants(
+        vulkan_dispatch_.cmd_push_constants(
             command_buffer,
             pipeline.pipeline_layout,
             VK_SHADER_STAGE_COMPUTE_BIT,
             0, (uint32_t)uniformSize, uniformsPtr);
     }
 
-    // Dispatch compute shader
     if (dims.empty() || dims.size() > 3) {
         lfs::rendering::throw_renderer_contract(
             std::format(
@@ -2010,55 +2483,25 @@ void VulkanGSPipeline::executeCompute(
                 dims[2].first,
                 dims[2].second),
             LFS_SOURCE_SITE_CURRENT());
-    vkCmdDispatch(command_buffer, nGroupsX, nGroupsY, nGroupsZ);
+    vulkan_dispatch_.cmd_dispatch(command_buffer, nGroupsX, nGroupsY, nGroupsZ);
 }
 
-void VulkanGSPipeline::executeComputeIndirect(
+void VulkanGSPipeline::recordComputeDispatchIndirect(
     const _VulkanBuffer& indirect_buffer,
     VkDeviceSize indirect_offset,
     const void* uniformsPtr, size_t uniformSize,
     _ComputePipeline& pipeline,
     const std::vector<_VulkanBuffer>& buffers) {
-    if (uniformSize > MAX_UNIFORM_SIZE || (uniformSize > 0 && uniformsPtr == nullptr)) {
-        lfs::rendering::throw_renderer_contract(
-            std::format(
-                "executeComputeIndirect push constants require a valid pointer within the VkSplat limit (pipeline='{}', pointer={:#x}, requested_bytes={}, max_bytes={})",
-                pipeline.diagnostic_name,
-                lfs::rendering::vkHandleValue(uniformsPtr),
-                uniformSize,
-                MAX_UNIFORM_SIZE),
-            LFS_SOURCE_SITE_CURRENT());
-    }
-    if ((indirect_offset & 3u) != 0) {
-        lfs::rendering::throw_renderer_contract(
-            std::format(
-                "executeComputeIndirect requires a four-byte-aligned VkDispatchIndirectCommand offset (pipeline='{}', buffer={:#x}, base_offset={}, relative_offset={}, relative_offset_mod4={})",
-                pipeline.diagnostic_name,
-                lfs::rendering::vkHandleValue(indirect_buffer.buffer),
-                indirect_buffer.offset,
-                indirect_offset,
-                indirect_offset & 3u),
-            LFS_SOURCE_SITE_CURRENT());
-    }
-    validateBufferRange(indirect_buffer,
-                        indirect_offset,
-                        sizeof(VkDispatchIndirectCommand),
-                        "executeComputeIndirect dispatch arguments");
-    if (pipeline.pipeline == VK_NULL_HANDLE || pipeline.pipeline_layout == VK_NULL_HANDLE ||
-        vk_cmd_push_descriptor_set_ == nullptr) {
-        lfs::rendering::throw_renderer_contract(
-            std::format(
-                "executeComputeIndirect requires a complete compute pipeline (pipeline='{}', pipeline_handle={:#x}, layout={:#x}, push_descriptor_proc={:#x})",
-                pipeline.diagnostic_name,
-                lfs::rendering::vkHandleValue(pipeline.pipeline),
-                lfs::rendering::vkHandleValue(pipeline.pipeline_layout),
-                lfs::rendering::vkHandleValue(vk_cmd_push_descriptor_set_)),
+    if (vulkan_dispatch_.cmd_bind_pipeline == nullptr ||
+        vulkan_dispatch_.cmd_push_constants == nullptr ||
+        vulkan_dispatch_.cmd_dispatch_indirect == nullptr) {
+        throwRendererContractViolation(
+            "executeComputeIndirect requires VulkanDispatch cmd_bind_pipeline, "
+            "cmd_push_constants, and cmd_dispatch_indirect",
             LFS_SOURCE_SITE_CURRENT());
     }
 
-    DEVICE_GUARD;
-
-    vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+    vulkan_dispatch_.cmd_bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
 
     const std::size_t num_buffers = pipeline.buffer_layouts.size();
     std::vector<VkDescriptorBufferInfo> buffer_infos(num_buffers);
@@ -2104,31 +2547,186 @@ void VulkanGSPipeline::executeComputeIndirect(
                                 writes.data());
 
     if (uniformsPtr) {
-        vkCmdPushConstants(
+        vulkan_dispatch_.cmd_push_constants(
             command_buffer,
             pipeline.pipeline_layout,
             VK_SHADER_STAGE_COMPUTE_BIT,
             0, (uint32_t)uniformSize, uniformsPtr);
     }
 
-    vkCmdDispatchIndirect(command_buffer, indirect_buffer.buffer, indirect_buffer.offset + indirect_offset);
+    vulkan_dispatch_.cmd_dispatch_indirect(
+        command_buffer, indirect_buffer.buffer, indirect_buffer.offset + indirect_offset);
+}
+
+void VulkanGSPipeline::executeCompute(
+    std::vector<std::pair<size_t, size_t>> dims,
+    const void* uniformsPtr, size_t uniformSize,
+    _ComputePipeline& pipeline,
+    const std::vector<_VulkanBuffer>& buffers) {
+    if (uniformSize > MAX_UNIFORM_SIZE || (uniformSize > 0 && uniformsPtr == nullptr)) {
+        lfs::rendering::throw_renderer_contract(
+            std::format(
+                "executeCompute push constants require a valid pointer within the VkSplat limit (pipeline='{}', pointer={:#x}, requested_bytes={}, max_bytes={})",
+                pipeline.diagnostic_name,
+                lfs::rendering::vkHandleValue(uniformsPtr),
+                uniformSize,
+                MAX_UNIFORM_SIZE),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+    if (pipeline.pipeline == VK_NULL_HANDLE || pipeline.pipeline_layout == VK_NULL_HANDLE ||
+        vk_cmd_push_descriptor_set_ == nullptr) {
+        lfs::rendering::throw_renderer_contract(
+            std::format(
+                "executeCompute requires a complete compute pipeline (pipeline='{}', pipeline_handle={:#x}, layout={:#x}, push_descriptor_proc={:#x})",
+                pipeline.diagnostic_name,
+                lfs::rendering::vkHandleValue(pipeline.pipeline),
+                lfs::rendering::vkHandleValue(pipeline.pipeline_layout),
+                lfs::rendering::vkHandleValue(vk_cmd_push_descriptor_set_)),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+
+    // Epic #1496 §3.4: untagged path invalidates every bound buffer (mixed-mode safety).
+    for (const auto& buffer : buffers) {
+        barrier_planner_.invalidate(buffer.buffer);
+    }
+
+    DEVICE_GUARD;
+    recordComputeDispatch(std::move(dims), uniformsPtr, uniformSize, pipeline, buffers);
+}
+
+void VulkanGSPipeline::executeCompute(
+    std::vector<std::pair<size_t, size_t>> dims,
+    const void* uniformsPtr, size_t uniformSize,
+    _ComputePipeline& pipeline,
+    const std::vector<TaggedBinding>& bindings) {
+    if (uniformSize > MAX_UNIFORM_SIZE || (uniformSize > 0 && uniformsPtr == nullptr)) {
+        lfs::rendering::throw_renderer_contract(
+            std::format(
+                "executeCompute push constants require a valid pointer within the VkSplat limit (pipeline='{}', pointer={:#x}, requested_bytes={}, max_bytes={})",
+                pipeline.diagnostic_name,
+                lfs::rendering::vkHandleValue(uniformsPtr),
+                uniformSize,
+                MAX_UNIFORM_SIZE),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+    if (pipeline.pipeline == VK_NULL_HANDLE || pipeline.pipeline_layout == VK_NULL_HANDLE ||
+        vk_cmd_push_descriptor_set_ == nullptr) {
+        lfs::rendering::throw_renderer_contract(
+            std::format(
+                "executeCompute requires a complete compute pipeline (pipeline='{}', pipeline_handle={:#x}, layout={:#x}, push_descriptor_proc={:#x})",
+                pipeline.diagnostic_name,
+                lfs::rendering::vkHandleValue(pipeline.pipeline),
+                lfs::rendering::vkHandleValue(pipeline.pipeline_layout),
+                lfs::rendering::vkHandleValue(vk_cmd_push_descriptor_set_)),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+
+    // Dense ordered list: same indexing as the untagged buffer array.
+    std::vector<_VulkanBuffer> buffers;
+    buffers.reserve(bindings.size());
+    for (const auto& binding : bindings) {
+        buffers.push_back(binding.buffer);
+    }
+
+    std::vector<lfs::rendering::vulkan::DeclaredAccess> accesses;
+    accesses.reserve(bindings.size());
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+        accesses.push_back(lfs::rendering::vulkan::DeclaredAccess{
+            .buffer = &buffers[i],
+            .use = bindings[i].use,
+        });
+    }
+
+    DEVICE_GUARD;
+
+    const auto planned = barrier_planner_.plan(accesses);
+    // Coalescing: one barrier2 for the whole planned set (0 or 1 emission).
+    emitPlannedBufferBarriers(planned);
+#ifndef NDEBUG
+    // Spec §2.6: each tagged dispatch emits ≤ 1 vkCmdPipelineBarrier2 call.
+    const int barrier2_emissions = planned.empty() ? 0 : 1;
+    assert(barrier2_emissions <= 1);
+#endif
+
+    recordComputeDispatch(std::move(dims), uniformsPtr, uniformSize, pipeline, buffers);
+}
+
+void VulkanGSPipeline::executeComputeIndirect(
+    const _VulkanBuffer& indirect_buffer,
+    VkDeviceSize indirect_offset,
+    const void* uniformsPtr, size_t uniformSize,
+    _ComputePipeline& pipeline,
+    const std::vector<TaggedBinding>& bindings) {
+    if (uniformSize > MAX_UNIFORM_SIZE || (uniformSize > 0 && uniformsPtr == nullptr)) {
+        lfs::rendering::throw_renderer_contract(
+            std::format(
+                "executeComputeIndirect push constants require a valid pointer within the VkSplat limit (pipeline='{}', pointer={:#x}, requested_bytes={}, max_bytes={})",
+                pipeline.diagnostic_name,
+                lfs::rendering::vkHandleValue(uniformsPtr),
+                uniformSize,
+                MAX_UNIFORM_SIZE),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+    if ((indirect_offset & 3u) != 0) {
+        lfs::rendering::throw_renderer_contract(
+            std::format(
+                "executeComputeIndirect requires a four-byte-aligned VkDispatchIndirectCommand offset (pipeline='{}', buffer={:#x}, base_offset={}, relative_offset={}, relative_offset_mod4={})",
+                pipeline.diagnostic_name,
+                lfs::rendering::vkHandleValue(indirect_buffer.buffer),
+                indirect_buffer.offset,
+                indirect_offset,
+                indirect_offset & 3u),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+    validateBufferRange(indirect_buffer,
+                        indirect_offset,
+                        sizeof(VkDispatchIndirectCommand),
+                        "executeComputeIndirect dispatch arguments");
+    if (pipeline.pipeline == VK_NULL_HANDLE || pipeline.pipeline_layout == VK_NULL_HANDLE ||
+        vk_cmd_push_descriptor_set_ == nullptr) {
+        lfs::rendering::throw_renderer_contract(
+            std::format(
+                "executeComputeIndirect requires a complete compute pipeline (pipeline='{}', pipeline_handle={:#x}, layout={:#x}, push_descriptor_proc={:#x})",
+                pipeline.diagnostic_name,
+                lfs::rendering::vkHandleValue(pipeline.pipeline),
+                lfs::rendering::vkHandleValue(pipeline.pipeline_layout),
+                lfs::rendering::vkHandleValue(vk_cmd_push_descriptor_set_)),
+            LFS_SOURCE_SITE_CURRENT());
+    }
+
+    std::vector<_VulkanBuffer> buffers;
+    buffers.reserve(bindings.size());
+    for (const auto& binding : bindings) {
+        buffers.push_back(binding.buffer);
+    }
+
+    std::vector<lfs::rendering::vulkan::DeclaredAccess> accesses;
+    accesses.reserve(bindings.size() + 1);
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+        accesses.push_back(lfs::rendering::vulkan::DeclaredAccess{
+            .buffer = &buffers[i],
+            .use = bindings[i].use,
+        });
+    }
+    // Implicit IndirectRead on the dispatch-args buffer (spec §3.1).
+    accesses.push_back(lfs::rendering::vulkan::DeclaredAccess{
+        .buffer = &indirect_buffer,
+        .use = lfs::rendering::vulkan::BufferUse::IndirectRead,
+    });
+
+    DEVICE_GUARD;
+
+    const auto planned = barrier_planner_.plan(accesses);
+    emitPlannedBufferBarriers(planned);
+#ifndef NDEBUG
+    const int barrier2_emissions = planned.empty() ? 0 : 1;
+    assert(barrier2_emissions <= 1);
+#endif
+
+    recordComputeDispatchIndirect(
+        indirect_buffer, indirect_offset, uniformsPtr, uniformSize, pipeline, buffers);
 }
 
 void VulkanGSPipeline::destroyComputePipeline(_ComputePipeline& pipeline) {
-    if (pipeline.descriptor_set_layout != VK_NULL_HANDLE) {
-        vkDestroyDescriptorSetLayout(device, pipeline.descriptor_set_layout, nullptr);
-        pipeline.descriptor_set_layout = VK_NULL_HANDLE;
-    }
-    if (pipeline.pipeline != VK_NULL_HANDLE) {
-        vkDestroyPipeline(device, pipeline.pipeline, nullptr);
-        pipeline.pipeline = VK_NULL_HANDLE;
-    }
-    if (pipeline.pipeline_layout != VK_NULL_HANDLE) {
-        vkDestroyPipelineLayout(device, pipeline.pipeline_layout, nullptr);
-        pipeline.pipeline_layout = VK_NULL_HANDLE;
-    }
-    if (pipeline.shader != VK_NULL_HANDLE) {
-        vkDestroyShaderModule(device, pipeline.shader, nullptr);
-        pipeline.shader = VK_NULL_HANDLE;
-    }
+    destroyComputeProgram(device, vulkan_dispatch_, pipeline);
 }

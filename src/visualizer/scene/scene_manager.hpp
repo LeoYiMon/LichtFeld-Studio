@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_export_options.hpp"
 
+#include "core/error.hpp"
+#include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/export.hpp"
 #include "core/parameters.hpp"
@@ -11,27 +14,30 @@
 #include "core/services.hpp"
 #include "core/splat_data_mirror.hpp"
 #include "geometry/bounding_box.hpp"
+#include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
+#include "io/sidecar_discovery.hpp"
 #include "scene/scene_render_state.hpp"
 #include "scene/selection_state.hpp"
 #include "selection/selection_service.hpp"
 #include "training/components/ppisp.hpp"
 #include "training/components/ppisp_controller_pool.hpp"
+#include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <glm/vec2.hpp>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 
 namespace lfs::vis {
 
     namespace op {
         class SceneSnapshot;
-    }
-
-    // Forward declarations
-    class Trainer;
+        struct CameraMaskAssetSnapshot;
+    } // namespace op
 
     class LFS_VIS_API SceneManager {
     public:
@@ -59,13 +65,11 @@ namespace lfs::vis {
             return content_type_ == ContentType::Empty && !scene_.hasNodes();
         }
 
-        bool hasSplatFiles() const {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            return content_type_ == ContentType::SplatFiles;
-        }
-
-        // Legacy compatibility
-        bool hasPLYFiles() const { return hasSplatFiles(); }
+        [[nodiscard]] bool canClearScene() const;
+        [[nodiscard]] bool hasVisibleTemporalSplats() const;
+        [[nodiscard]] std::string temporalSplatExportError(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
+        [[nodiscard]] bool isTemporalSplatExportBlocked(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
+        [[nodiscard]] bool canApplyCropToNode(core::NodeId id) const;
 
         bool hasDataset() const {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -73,31 +77,46 @@ namespace lfs::vis {
         }
 
         // Path accessors
-        std::vector<std::filesystem::path> getSplatPaths() const {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-
-            std::vector<std::filesystem::path> values;
-            values.reserve(splat_paths_.size());
-
-            for (const auto& [key, value] : splat_paths_) {
-                values.push_back(value);
-            }
-
-            return values;
-        }
-
-        // Legacy compatibility
-        std::vector<std::filesystem::path> getPLYPaths() const { return getSplatPaths(); }
-
         std::filesystem::path getDatasetPath() const {
             std::lock_guard<std::mutex> lock(state_mutex_);
             return dataset_path_;
         }
-        [[nodiscard]] std::optional<std::filesystem::path> getPlyPath(const std::string& name) const;
-        void setPlyPath(const std::string& name, const std::filesystem::path& path);
-        void clearPlyPath(const std::string& name);
-        void movePlyPath(const std::string& old_name, const std::string& new_name);
-        void setDatasetPath(const std::filesystem::path& path);
+
+        struct ColmapExportSource {
+            std::filesystem::path folder;
+            bool from_scene = false;
+            bool binary = true;
+            std::shared_ptr<const core::PointCloud> original_points;
+        };
+
+        [[nodiscard]] std::optional<ColmapExportSource> getColmapExportSource() const;
+        struct ColmapExportSnapshot {
+            std::vector<io::ColmapCameraWriteData> cameras;
+            std::shared_ptr<const core::PointCloud> point_cloud;
+            glm::mat4 point_cloud_transform{1.0f};
+        };
+        [[nodiscard]] ColmapExportSnapshot captureColmapExportSnapshot(
+            std::shared_ptr<const core::PointCloud> original_points = {}) const;
+
+        std::filesystem::path getColmapSparsePath() const {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            return colmap_sparse_path_;
+        }
+
+        std::filesystem::path getPPISPPath() const {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            return ppisp_path_;
+        }
+        [[nodiscard]] std::optional<std::filesystem::path> getPlyPath(core::NodeId id) const;
+        [[nodiscard]] std::optional<std::filesystem::path> getPlyPath(std::string name) const;
+        [[nodiscard]] std::optional<std::filesystem::path> getPlyPath(const core::Uuid& uuid) const;
+        void setPlyPath(core::NodeId id, const std::filesystem::path& path);
+        void setPlyPath(std::string name, const std::filesystem::path& path);
+        void setPlyPath(const core::Uuid& uuid, const std::filesystem::path& path);
+        void clearPlyPath(core::NodeId id);
+        void clearPlyPath(std::string name);
+        void clearPlyPath(const core::Uuid& uuid);
+        void setDatasetPath(const std::filesystem::path& path, bool colmap_from_scene = false);
 
         // Scene access
         core::Scene& getScene() { return scene_; }
@@ -106,12 +125,38 @@ namespace lfs::vis {
         // Service accessors (via service locator)
         TrainerManager* getTrainerManager() { return services().trainerOrNull(); }
         const TrainerManager* getTrainerManager() const { return services().trainerOrNull(); }
+        void setCameraMaskSnapshotCallback(std::function<std::shared_ptr<op::CameraMaskAssetSnapshot>(const core::Uuid&)> callback) {
+            camera_mask_snapshot_callback_ = std::move(callback);
+        }
+        [[nodiscard]] std::shared_ptr<op::CameraMaskAssetSnapshot> retainCameraMaskAsset(const core::Uuid& uuid) const {
+            return camera_mask_snapshot_callback_ ? camera_mask_snapshot_callback_(uuid) : nullptr;
+        }
         RenderingManager* getRenderingManager() { return services().renderingOrNull(); }
 
         void changeContentType(const ContentType& type);
 
         // Operations - Generic splat file loading
         void loadSplatFile(const std::filesystem::path& path);
+        [[nodiscard]] std::expected<lfs::io::LoadResult, std::string> stageSplatFile(
+            const std::filesystem::path& path,
+            lfs::io::ProgressCallback progress = {},
+            lfs::io::CancelCallback cancel_requested = {}, bool preserve_raw = false, std::string* user_error = nullptr);
+        [[nodiscard]] std::string attachLoadedSplatFile(const std::filesystem::path& path,
+                                                        const std::string& name_hint,
+                                                        bool is_visible,
+                                                        lfs::io::LoadResult load_result,
+                                                        bool replace_scene,
+                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr, bool internal_import = false);
+        [[nodiscard]] std::string attachLoadedSplatNode(const std::filesystem::path& path,
+                                                        const std::string& name_hint,
+                                                        bool is_visible,
+                                                        lfs::io::LoadResult load_result,
+                                                        bool preserve_raw = false,
+                                                        core::NodeId parent = core::NULL_NODE,
+                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr);
+        void setImportLicenseCallback(std::function<void(const std::optional<std::vector<uint8_t>>&)> callback) {
+            import_license_callback_ = std::move(callback);
+        }
         std::string addSplatFile(const std::filesystem::path& path, const std::string& name = "", bool is_visible = true);
         std::string addGeneratedSplatNode(std::unique_ptr<core::SplatData> model,
                                           const std::string& source_name,
@@ -120,20 +165,26 @@ namespace lfs::vis {
         size_t consolidateNodeModels();
 
         [[nodiscard]] std::expected<void, std::string> canRemoveNode(core::NodeId id) const;
-        [[nodiscard]] std::expected<void, std::string> removePLYWithResult(const std::string& name, bool keep_children = false);
-        [[nodiscard]] std::expected<void, std::string> removeNodesWithResult(const std::vector<std::string>& names,
-                                                                             bool keep_children = false);
+        [[nodiscard]] std::expected<void, std::string> removePLYWithResult(std::string name, bool keep_children = false);
+        using BatchNodeRemovalResult = std::expected<void, std::string>;
+        [[nodiscard]] BatchNodeRemovalResult removeNodesWithResult(const std::vector<std::string>& names,
+                                                                   bool keep_children = false);
+        [[nodiscard]] BatchNodeRemovalResult removeNodesByIdsWithResult(const std::vector<core::NodeId>& ids,
+                                                                        bool keep_children = false);
+        using DisabledCameraRemovalResult = lfs::Result<size_t>;
+        [[nodiscard]] DisabledCameraRemovalResult removeDisabledCamerasWithResult(core::NodeId camera_group_id);
         size_t publishLiveCameraCount();
-        void removePLY(const std::string& name, bool keep_children = false);
-        void setPLYVisibility(const std::string& name, bool visible);
+        void removePLY(std::string name, bool keep_children = false);
+        void setPLYVisibility(std::string name, bool visible);
         [[nodiscard]] std::expected<void, std::string> removeNodeWithResult(core::NodeId id, bool keep_children = false);
         void removeNode(core::NodeId id, bool keep_children = false);
+        [[nodiscard]] bool discardFailedImport(const core::Uuid& uuid);
         void setNodeVisibility(core::NodeId id, bool visible);
         void setNodeVisibilityTransient(core::NodeId id, bool visible);
 
         // Node selection
         void selectNode(const std::string& name);
-        void selectNode(core::NodeId id);
+        void selectNode(core::NodeId id, uint32_t* import_selection_generation = nullptr);
         void selectNodes(const std::vector<std::string>& names);
         void selectNodesById(const std::vector<core::NodeId>& ids);
         void addToSelection(const std::string& name);
@@ -143,9 +194,9 @@ namespace lfs::vis {
         void clearSelection();
         [[nodiscard]] std::string getSelectedNodeName() const;
         [[nodiscard]] std::vector<std::string> getSelectedNodeNames() const;
+        [[nodiscard]] std::vector<core::NodeId> getSelectedNodeIds() const;
         [[nodiscard]] bool hasSelectedNode() const;
         [[nodiscard]] core::NodeType getSelectedNodeType() const;
-        [[nodiscard]] int getSelectedNodeIndex() const;
         [[nodiscard]] std::vector<bool> getSelectedNodeMask() const;
         [[nodiscard]] int getSelectedCameraUid() const;
         [[nodiscard]] const SelectionState& selectionState() const { return selection_; }
@@ -159,12 +210,8 @@ namespace lfs::vis {
             const glm::ivec2& viewport_size) const;
 
         // Node transforms
-        void setNodeTransform(const std::string& name, const glm::mat4& transform);
+        bool setNodeTransform(const std::string& name, const glm::mat4& transform);
         glm::mat4 getNodeTransform(const std::string& name) const;
-        void setSelectedNodeTranslation(const glm::vec3& translation);
-        glm::vec3 getSelectedNodeTranslation() const;
-        glm::vec3 getSelectedNodeCentroid() const;
-        glm::vec3 getSelectedNodeCenter() const;
 
         // Full transform for selected node (includes rotation and scale)
         void setSelectedNodeTransform(const glm::mat4& transform);
@@ -188,7 +235,10 @@ namespace lfs::vis {
         core::EllipsoidData* getSelectedNodeEllipsoid();
         const core::EllipsoidData* getSelectedNodeEllipsoid() const;
         core::NodeId getActiveSelectionEllipsoidId() const;
-        void syncEllipsoidToRenderSettings();
+
+        // The selected crop polygon, or the one attached to the selected splat.
+        core::NodeId getSelectedNodeCropPolygonId() const;
+        core::NodeId getActiveSelectionCropPolygonId() const;
 
         std::expected<void, std::string> loadDataset(const std::filesystem::path& path,
                                                      const lfs::core::param::TrainingParameters& params);
@@ -199,6 +249,10 @@ namespace lfs::vis {
 
         void prepareTrainingFromScene();
 
+        // Rescans dataset mask folders for cameras missing masks
+        // and synchronizes scene camera node mirrors.
+        size_t refreshDatasetSidecars();
+
         // Apply pre-loaded dataset to scene (for async loading)
         // The LoadResult comes from background thread, scene modification happens on main thread
         std::expected<void, std::string> applyLoadedDataset(
@@ -208,15 +262,33 @@ namespace lfs::vis {
 
         void loadCheckpointForTraining(const std::filesystem::path& path,
                                        const lfs::core::param::TrainingParameters& params);
-        [[nodiscard]] bool clear();
+        [[nodiscard]] bool clear(bool internal_import = false);
+        [[nodiscard]] bool hasTemporalCapture() const;
+        [[nodiscard]] bool canDetachTrainingMotion() const;
         void switchToEditMode(); // Keep trained model, discard dataset
+        void syncLearnedSkyboxNode();
+        [[nodiscard]] bool learnedSkyboxVisible() const;
 
         // For rendering - gets appropriate model
         const lfs::core::SplatData* getModelForRendering() const;
 
         // Build complete render state from scene graph
-        // This is the single source of truth for all rendering data
-        SceneRenderState buildRenderState() const;
+        // This is the single source of truth for all rendering data.
+        // metadata_only skips combined-model concatenation and per-gaussian
+        // transform/selection aggregates; the two caches are distinct.
+        SceneRenderState buildRenderState(SceneRenderStateOptions options = {}) const;
+
+        struct PointCloudRenderCacheStats {
+            size_t merge_builds = 0;
+            size_t cache_hits = 0;
+            double merge_build_seconds = 0;
+            size_t device_bytes_moved = 0;
+            size_t append_device_bytes = 0;
+            size_t pose_device_bytes = 0;
+            size_t visibility_device_bytes = 0;
+            size_t deletion_rebuild_bytes = 0;
+        };
+        [[nodiscard]] PointCloudRenderCacheStats pointCloudRenderCacheStats() const;
 
         // Direct info queries
         struct SceneInfo {
@@ -229,12 +301,14 @@ namespace lfs::vis {
 
         SceneInfo getSceneInfo() const;
 
-        bool renamePLY(const std::string& old_name, const std::string& new_name);
+        bool renamePLY(std::string old_name, const std::string& new_name);
         bool renameNode(core::NodeId id, const std::string& new_name);
-        void updatePlyPath(const std::string& ply_name, const std::filesystem::path& ply_path);
-        bool reparentNode(const std::string& node_name, const std::string& new_parent_name);
+        bool reparentNode(std::string node_name, std::string new_parent_name);
         bool reparentNode(core::NodeId node_id, core::NodeId new_parent_id);
         bool moveNode(core::NodeId node_id, core::NodeId new_parent_id, int index);
+        bool moveNodes(const std::vector<core::NodeId>& node_ids, core::NodeId new_parent_id, int index);
+        bool groupNodes(const std::vector<core::NodeId>& node_ids);
+        bool ungroupNode(core::NodeId node_id);
         std::string addGroupNode(const std::string& name, const std::string& parent_name = "");
         std::string addGroupNode(const std::string& name, core::NodeId parent_id);
         std::string addPlySequenceNode(const std::string& name, const std::string& parent_name = "", size_t frame_count = 0);
@@ -245,8 +319,10 @@ namespace lfs::vis {
         // upload background-decoded frames into render-ready storage.
         [[nodiscard]] lfs::io::SplatTensorAllocator makeExternalSplatAllocator() const;
 
-        std::string duplicateNodeTree(const std::string& name);
-        std::string mergeGroupNode(const std::string& name);
+        std::string duplicateNodeTree(core::NodeId id);
+        std::string duplicateNodeTree(std::string name);
+        std::string mergeGroupNode(core::NodeId group_id);
+        std::string mergeGroupNode(std::string name);
 
         // Permanently remove soft-deleted gaussians from all nodes
         size_t applyDeleted();
@@ -290,20 +366,31 @@ namespace lfs::vis {
 
         void initSelectionService();
         [[nodiscard]] SelectionService* getSelectionService() { return selection_service_.get(); }
+        void completePendingSelectionCounts() const;
 
         void setAppearanceModel(std::unique_ptr<lfs::training::PPISP> ppisp,
-                                std::unique_ptr<lfs::training::PPISPControllerPool> controller_pool = nullptr);
+                                std::unique_ptr<lfs::training::PPISPControllerPool> controller_pool = nullptr,
+                                bool training_viewport = false);
         void clearAppearanceModel();
         [[nodiscard]] lfs::training::PPISP* getAppearancePPISP() { return appearance_ppisp_.get(); }
         [[nodiscard]] const lfs::training::PPISP* getAppearancePPISP() const { return appearance_ppisp_.get(); }
         [[nodiscard]] lfs::training::PPISPControllerPool* getAppearanceControllerPool() { return appearance_controller_pool_.get(); }
         [[nodiscard]] const lfs::training::PPISPControllerPool* getAppearanceControllerPool() const { return appearance_controller_pool_.get(); }
         [[nodiscard]] bool hasAppearanceController() const { return appearance_controller_pool_ != nullptr; }
+        [[nodiscard]] bool appearanceUsesTrainingViewport() const { return appearance_training_viewport_; }
         [[nodiscard]] bool hasAppearanceModel() const { return appearance_ppisp_ != nullptr; }
+
+        // Drop the GUI's borrowed scene-image tensor and drain the GPU so no
+        // in-flight Vulkan work references model tensors that are about to be
+        // freed. Must run before releasing splat models, especially when their
+        // tensors are backed by Vulkan-external storage.
+        void drainGpuForTensorRelease();
 
     private:
         enum class HistoryMode : uint8_t {
             Record,
+            RecordFull,
+            RecordPreserveIds,
             Skip,
         };
 
@@ -321,44 +408,42 @@ namespace lfs::vis {
             std::vector<std::string> removed_node_names;
         };
 
-        [[nodiscard]] bool resetToEmptyState(bool trainer_already_cleared = false);
+        [[nodiscard]] bool resetToEmptyState(bool trainer_already_cleared = false, bool internal_import = false);
         enum class TrainingRemovalImpact {
             None,
             TrainingModel,
             ActiveTrainingCamera,
         };
 
-        [[nodiscard]] TrainingRemovalImpact classifyTrainingRemovalImpact(const std::string& name) const;
-        [[nodiscard]] std::expected<void, std::string> validateNodeRemoval(const std::string& name,
+        [[nodiscard]] TrainingRemovalImpact classifyTrainingRemovalImpact(core::NodeId id) const;
+        [[nodiscard]] std::expected<void, std::string> validateNodeRemoval(core::NodeId id,
                                                                            TrainingRemovalImpact impact) const;
-        [[nodiscard]] std::expected<void, std::string> removeNodeImpl(const std::string& name,
+        [[nodiscard]] std::expected<void, std::string> removeNodeImpl(core::NodeId id,
                                                                       bool keep_children,
                                                                       HistoryMode history_mode);
-        [[nodiscard]] std::expected<void, std::string> removeNodeImpl(const std::string& name,
+        [[nodiscard]] std::expected<void, std::string> removeNodeImpl(core::NodeId id,
                                                                       bool keep_children,
                                                                       HistoryMode history_mode,
-                                                                      TrainingRemovalImpact impact);
-        // Drop the GUI's borrowed scene-image tensor and drain the GPU so no in-flight
-        // Vulkan work references model tensors that are about to be freed. Must run
-        // before releasing splat models, especially when their tensors are backed by
-        // Vulkan-external storage (freeing imported memory under the GPU faults the
-        // device with VK_ERROR_DEVICE_LOST).
-        void drainGpuForTensorRelease();
+                                                                      TrainingRemovalImpact impact, bool internal_import = false);
         void setupEventHandlers();
         void finalizeDatasetSceneLoad(const std::filesystem::path& dataset_path,
                                       const std::filesystem::path& scene_path,
                                       lfs::core::events::state::SceneLoaded::Type type,
                                       size_t num_gaussians,
-                                      int checkpoint_iteration = 0);
+                                      int checkpoint_iteration = 0,
+                                      bool colmap_from_scene = false);
         void syncDatasetCameraFrustumsToRenderSettings();
         void syncCropToolRenderSettings(const core::SceneNode* node);
         void loadPPISPCompanion(const std::filesystem::path& ppisp_path);
         void handleCropActivePly(const lfs::geometry::BoundingBox& crop_box, bool inverse, core::NodeId target_node_id = core::NULL_NODE);
         void handleCropByEllipsoid(const glm::mat4& world_transform, const glm::vec3& radii, bool inverse, core::NodeId target_node_id = core::NULL_NODE);
+        void handleCropByPolygon(const glm::mat4& world_transform, const core::CropPolygonData& polygon, core::NodeId target_node_id);
+        void cropPointCloudByPolygon(core::NodeId node_id, const glm::mat4& world_transform,
+                                     const core::CropPolygonData& polygon, core::NodeId source_volume_id);
         void handleRenamePly(const lfs::core::events::cmd::RenamePLY& event);
-        void handleAddCropBox(const std::string& node_name);
+        void handleAddCropBox(std::string node_name);
         void handleAddCropBox(core::NodeId node_id);
-        void handleAddCropEllipsoid(const std::string& node_name);
+        void handleAddCropEllipsoid(std::string node_name);
         void handleAddCropEllipsoid(core::NodeId node_id);
         void handleResetCropBox();
         void handleResetEllipsoid();
@@ -373,12 +458,53 @@ namespace lfs::vis {
         mutable std::mutex state_mutex_;
 
         ContentType content_type_ = ContentType::Empty;
-        // splat name to splat path
-        std::map<std::string, std::filesystem::path> splat_paths_;
+        // Durable splat identity to source path. Display-name adapters above
+        // resolve to UUID at the API boundary.
+        std::unordered_map<core::Uuid, std::filesystem::path> splat_paths_;
         std::filesystem::path dataset_path_;
+        std::optional<ColmapExportSource> colmap_export_source_;
+        std::filesystem::path colmap_sparse_path_;
+        std::filesystem::path ppisp_path_;
 
         // Cache for parameters
         std::optional<lfs::core::param::TrainingParameters> cached_params_;
+
+        // Snapshot of an in-memory dataset (such as a zero-copy SLAM handoff whose staging
+        // directory contains extracted images/masks without disk COLMAP sparse files) so
+        // Reset Training can cleanly rebuild the initial scene and trainer without disk reload.
+        struct InMemoryCameraSnapshot {
+            lfs::core::Tensor R;
+            lfs::core::Tensor T;
+            float focal_x = 0.0f;
+            float focal_y = 0.0f;
+            float center_x = 0.0f;
+            float center_y = 0.0f;
+            lfs::core::Tensor radial_distortion;
+            lfs::core::Tensor tangential_distortion;
+            lfs::core::CameraModelType camera_model_type = lfs::core::CameraModelType::PINHOLE;
+            std::string image_name;
+            std::filesystem::path image_path;
+            std::filesystem::path mask_path;
+            int camera_width = 0;
+            int camera_height = 0;
+            int uid = 0;
+            int camera_id = 0;
+            std::filesystem::path depth_path;
+            std::filesystem::path normal_path;
+            bool has_alpha = false;
+            bool has_image = true;
+            std::optional<double> capture_seconds;
+        };
+        struct InMemoryDatasetBackup {
+            std::filesystem::path staging_root;
+            std::vector<InMemoryCameraSnapshot> cameras;
+            std::shared_ptr<lfs::core::PointCloud> point_cloud;
+            lfs::core::Tensor scene_center;
+            std::optional<lfs::io::ImportGeoreference> georeference;
+            bool images_have_alpha = false;
+            std::string loader_used;
+        };
+        std::optional<InMemoryDatasetBackup> in_memory_dataset_backup_;
 
         SelectionState selection_;
 
@@ -388,9 +514,17 @@ namespace lfs::vis {
             std::shared_ptr<lfs::core::MeshData> mesh;
             glm::mat4 transform{1.0f};
             struct HierarchyNode {
+                std::string name;
                 core::NodeType type = core::NodeType::SPLAT;
                 glm::mat4 local_transform{1.0f};
+                bool visible = true;
+                bool locked = false;
+                bool point_cloud_source = false;
+                std::unique_ptr<lfs::core::SplatData> data;
+                std::shared_ptr<lfs::core::MeshData> mesh;
+                std::shared_ptr<const core::CollisionVolume> collision{};
                 std::unique_ptr<core::CropBoxData> cropbox;
+                std::unique_ptr<core::EllipsoidData> ellipsoid;
                 std::vector<HierarchyNode> children;
             };
             std::optional<HierarchyNode> hierarchy;
@@ -410,6 +544,7 @@ namespace lfs::vis {
         ClipboardEntry::HierarchyNode copyNodeHierarchy(const core::SceneNode* node);
         void pasteNodeHierarchy(const ClipboardEntry::HierarchyNode& src, core::NodeId parent_id);
 
+        bool appearance_training_viewport_ = false;
         std::unique_ptr<lfs::training::PPISP> appearance_ppisp_;
         std::unique_ptr<lfs::training::PPISPControllerPool> appearance_controller_pool_;
 
@@ -421,8 +556,81 @@ namespace lfs::vis {
         std::optional<core::Scene::SelectionStateSnapshot> selection_preview_before_;
         std::mutex consolidated_compaction_mutex_;
         std::jthread consolidated_compaction_thread_;
+        std::function<void(const std::optional<std::vector<uint8_t>>&)> import_license_callback_;
+        std::function<std::shared_ptr<op::CameraMaskAssetSnapshot>(const core::Uuid&)> camera_mask_snapshot_callback_;
         bool consolidated_compaction_running_ = false;
         bool consolidated_compaction_pending_ = false;
+
+        [[nodiscard]] bool shouldUseCombinedModelForDataset() const;
+        [[nodiscard]] const core::SceneNode* temporalTrainingModelNode() const;
+        mutable std::optional<std::uint64_t> visible_temporal_generation_;
+        mutable bool visible_temporal_model_ = false;
+
+        struct MergedPointCloudCachePart {
+            core::Uuid node_uuid;
+            std::shared_ptr<const core::PointCloud> source;
+            core::Tensor means;
+            core::Tensor colors;
+            uint64_t revision = 0;
+            const void* means_ptr = nullptr;
+            const void* colors_ptr = nullptr;
+            core::TensorShape means_shape;
+            core::TensorShape colors_shape;
+            core::DataType means_dtype = core::DataType::Float32;
+            core::DataType colors_dtype = core::DataType::Float32;
+            glm::mat4 world_transform{1.0f};
+            size_t offset = 0;
+            size_t count = 0;
+            bool visible = false;
+        };
+        struct MergedPointCloudCache {
+            std::vector<MergedPointCloudCachePart> parts;
+            std::shared_ptr<core::PointCloud> merged;
+            core::Tensor means_storage;
+            core::Tensor colors_storage;
+            core::Tensor transform_indices_storage;
+            std::shared_ptr<core::Tensor> transform_indices;
+            std::vector<glm::mat4> transforms;
+            std::vector<bool> visibility;
+            std::vector<std::pair<size_t, size_t>> dirty_ranges;
+            uint64_t revision = 0;
+            bool force_full_upload = false;
+            size_t logical_points = 0;
+            size_t data_capacity = 0;
+            void reset() {
+                parts.clear();
+                merged.reset();
+                means_storage = {};
+                colors_storage = {};
+                transform_indices_storage = {};
+                transform_indices.reset();
+                transforms.clear();
+                visibility.clear();
+                dirty_ranges.clear();
+                revision = 0;
+                force_full_upload = false;
+                logical_points = 0;
+                data_capacity = 0;
+            }
+        };
+        mutable MergedPointCloudCache merged_point_cloud_cache_;
+        mutable PointCloudRenderCacheStats point_cloud_render_cache_stats_;
+
+        mutable std::shared_ptr<const SceneRenderState> cached_render_state_;
+        mutable std::uint64_t cached_render_scene_generation_ = 0;
+        mutable std::uint64_t cached_render_selection_generation_ = 0;
+        mutable std::uint64_t cached_render_gaussian_selection_generation_ = 0;
+        mutable std::uint64_t cached_render_scene_generation_local_ = 0;
+        mutable std::optional<double> cached_render_temporal_camera_frame_;
+        mutable const lfs::core::SplatData* cached_render_model_ = nullptr;
+        mutable ContentType cached_render_content_type_ = ContentType::Empty;
+        mutable bool cached_render_metadata_only_ = false;
+        lfs::io::MaskDiscoveryCache mask_discovery_cache_;
+        mutable bool cached_render_use_combined_ = false;
+        const void* last_skybox_sync_trainer_ = nullptr;
+        std::uint64_t last_skybox_sync_revision_ = 0;
+
+        lfs::event::ScopedHandler event_handlers_;
     };
 
 } // namespace lfs::vis

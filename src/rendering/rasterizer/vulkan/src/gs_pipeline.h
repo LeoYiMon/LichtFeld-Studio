@@ -1,33 +1,55 @@
 #pragma once
+#include "rendering/program_set_handle.hpp"
+#include <deque>
 
-#include <algorithm> // std::sort
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
-#include <cstring> // memcpy
 #include <exception>
 #include <functional>
-#include <map>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 #include <vk_mem_alloc.h>
 #include <vulkan/vulkan.h>
 
 #include <cassert>
 
+#include "barrier_planner.h"
 #include "buffer.h"
 #include "rendering/vulkan_result.hpp"
 #include "rendering/vulkan_wait.hpp"
+
+// Read generated VkSplat shader blobs ahead of renderer construction. The
+// cache is process-local and also serves the normal loadSpirv path.
+void preloadSpirvFiles(const std::vector<std::string>& paths);
+// A generated shader blob through that cache; throws lfs::Exception.
+std::vector<uint32_t> loadSpirv(std::string spirv_path);
+
+// Error for compute program setup; `detail` names the program.
+[[nodiscard]] lfs::Error vksplatProgramError(lfs::ErrorCode code, std::string detail, lfs::core::SourceSite site);
 
 class VulkanGSPipeline {
 public:
     using TimerCallback = std::function<void(const std::vector<std::pair<size_t, double>>&)>;
     using CpuTimerCallback = std::function<void(std::string_view, double)>;
+
+    // Epic #1496: binding + usage tag for the planner-driven dispatch path.
+    struct TaggedBinding {
+        _VulkanBuffer buffer;
+        lfs::rendering::vulkan::BufferUse use = lfs::rendering::vulkan::BufferUse::ComputeRead;
+    };
 
     VulkanGSPipeline();
     ~VulkanGSPipeline() noexcept;
@@ -46,14 +68,29 @@ public:
     // Phase 7A: injectable Vulkan dispatch (production default = real symbols).
     // One seam for begin→submit path + QW-6 failed-submit tests.
     void setVulkanDispatch(lfs::rendering::VulkanDispatch dispatch) noexcept;
-    [[nodiscard]] const lfs::rendering::VulkanDispatch& vulkanDispatch() const noexcept;
     // Last SubmissionState snapshot after endCommandBatch's submit path
     // (including rejected submit). Timeline publication bits must match
     // wasTimelineSignalSubmitted.
     [[nodiscard]] const lfs::rendering::SubmissionState& lastSubmissionState() const noexcept;
 
+    // Epic #1496: adopt/drop external parent VkBuffers for whole-buffer planner state
+    // (shared-scratch import path). Passthrough to BufferBarrierPlanner::track/forget.
+    void trackExternalParent(VkBuffer buffer);
+    void untrackExternalParent(VkBuffer buffer);
+    // Test / audit access to the host-side planner (not a render-path seam).
+    [[nodiscard]] lfs::rendering::vulkan::BufferBarrierPlanner& barrierPlanner() noexcept;
+    [[nodiscard]] const lfs::rendering::vulkan::BufferBarrierPlanner& barrierPlanner() const noexcept;
+
+    // Epic #1496 §3.2: plan transfer/fill/host accesses and emit ≤1 barrier2 when non-empty.
+    // Requires an active command batch. No trailing barrier after the transfer op itself.
+    void planTransfer(std::span<const lfs::rendering::vulkan::DeclaredAccess> accesses);
+
     void createBuffer(size_t size, _VulkanBuffer& buffer);
     void destroyBuffer(_VulkanBuffer& buffer);
+    // Caller must prove via timeline wait that no submitted batch still references the buffer.
+    void destroyBufferRetired(_VulkanBuffer& buffer);
+    // Non-blocking poll of growth-retired shells (force=true only after device/batch idle).
+    void drainRetiredBufferShells(bool force = false);
     void resizeDeviceBuffer(_VulkanBuffer& deviceBuffer, size_t new_byte_size, bool no_shrink = true);
     template <typename T>
     _VulkanBuffer& resizeDeviceBuffer(Buffer<T>& buffer, size_t new_size, bool no_shrink = true);
@@ -81,30 +118,38 @@ public:
     VkCommandBuffer activeCommandBuffer() const {
         return command_buffer;
     }
-    bool writeTimestamp(int delta);
+    void writeTimestamp(int delta);
     bool writeTimestampNoExcept(int delta);
     void addTimerCallback(TimerCallback callback);
     void setCpuTimerCallback(CpuTimerCallback callback);
+    void setBandedExport(bool enabled);
+    void setRevealEffect(bool enabled);
+
+    // A custom effect draw (user shaders) runs the published program set's
+    // projection host and the offline custom cull and 3DGUT raster variants in
+    // place of the built-in programs. A draw that lacks one of them renders
+    // with the built-in programs.
+    struct CustomEffectDraw {
+        bool active = false; // it runs them; else it lacks one
+    };
+    // Changes whenever draws start using other hosts: at publication, release and cleanup.
+    [[nodiscard]] std::uint64_t programSetSerial() const noexcept { return program_set_serial_; }
 
     size_t getCurrentAllocSize() const { return current_vram; }
     size_t getPeakAllocSize() const { return peak_vram; }
 
+    // Live barrier scopes used by tagged plan / BufferUse converters / mixed-mode
+    // tests. TRANSFER_COMPUTE_SHADER_WRITE is the conservative-src golden (tests +
+    // barrier_planner). Dead composites removed in epic #1496 sweep_a F1.
     enum BarrierMask {
         TRANSFER_READ,
         TRANSFER_WRITE,
-        TRANSFER_READ_WRITE,
         COMPUTE_SHADER_READ,
         COMPUTE_SHADER_WRITE,
         COMPUTE_SHADER_READ_WRITE,
-        TRANSFER_COMPUTE_SHADER_READ,
         TRANSFER_COMPUTE_SHADER_WRITE,
-        TRANSFER_COMPUTE_SHADER_READ_WRITE,
         HOST_READ,
-        HOST_WRITE,
-        HOST_READ_WRITE,
         INDIRECT_DISPATCH_READ,
-        COMPUTE_SHADER_INDIRECT_READ,
-        TRANSFER_COMPUTE_SHADER_INDIRECT_READ,
         CONDITIONAL_RENDERING_READ,
     };
 
@@ -168,7 +213,8 @@ protected:
     std::unordered_map<VkSemaphore, std::uint64_t> last_timeline_wait_values_;
     std::unordered_map<VkSemaphore, std::uint64_t> last_timeline_signal_values_;
 
-    static constexpr std::uint32_t kCommandBatchSlotCount = 3;
+    // Keep one measured split-view frame's thirteen submissions in flight.
+    static constexpr std::uint32_t kCommandBatchSlotCount = 13;
     struct CommandBatchSlot {
         VkCommandBuffer command_buffer = VK_NULL_HANDLE;
         VkQueryPool timestamp_query_pool = VK_NULL_HANDLE;
@@ -181,12 +227,36 @@ protected:
     std::uint32_t next_command_batch_slot_ = 0;
     std::uint32_t active_command_batch_slot_ = 0;
 
+    // #1576: pipeline-internal timeline for growth batch-splits (not the viewport render timeline).
+    VkSemaphore buffer_retire_timeline_ = VK_NULL_HANDLE;
+    std::uint64_t next_buffer_retire_value_ = 1;
+    struct BufferRetireKey {
+        VkSemaphore semaphore = VK_NULL_HANDLE;
+        std::uint64_t value = 0;
+    };
+    // Timeline values of every batch in flight when something was retired.
+    struct RetireKeys {
+        std::array<BufferRetireKey, kCommandBatchSlotCount> keys{};
+        std::uint32_t count = 0;
+    };
+    struct RetiredBufferShell {
+        _VulkanBuffer shell;
+        RetireKeys keys;
+    };
+    std::vector<RetiredBufferShell> retired_buffer_shells_;
+    // Scripted-test forge counter for createBuffer when allocator is null.
+    std::uintptr_t test_buffer_handle_counter_ = 0xB1000;
+
     // Phase 7A submission bookkeeping (no-reset / no-replacement row).
     lfs::rendering::VulkanDispatch vulkan_dispatch_{};
     lfs::rendering::SubmissionState last_submission_state_{};
     // Phase 7C-P3: owner latch for bounded wait quarantine (C1/C2). Never
     // authorizes replaceFenceSignaled — policy stays NoResetNoReplacement.
     std::atomic<bool> gpu_wait_quarantined_{false};
+
+    // Epic #1496: host-side buffer hazard planner. Reconstructed in
+    // initializeExternal with the real queue_family_index.
+    lfs::rendering::vulkan::BufferBarrierPlanner barrier_planner_{};
 
     // Vulkan objects
     VkInstance instance;
@@ -204,15 +274,19 @@ protected:
     PFN_vkCmdPushDescriptorSetKHR vk_cmd_push_descriptor_set_ = nullptr;
     lfs::rendering::VulkanDebugNameWriter debug_name_writer_;
 
+    // Zero in a limit below means unknown; validation then skips that check.
     struct DeviceInfo {
         uint32_t subgroupSize;
         uint32_t sharedSize;
         uint32_t maxGroupsX;
         uint32_t maxGroupsY;
         uint32_t maxGroupsZ;
-        uint32_t maxThreadsX;
-        uint32_t maxThreadsY;
-        uint32_t maxThreadsZ;
+        VkDeviceSize maxStorageBufferRange = std::numeric_limits<VkDeviceSize>::max();
+        std::array<uint32_t, 3> maxWorkGroupSize = {};
+        uint32_t maxWorkGroupInvocations = 0;
+        uint32_t minSubgroupSize = 0;
+        uint32_t maxSubgroupSize = 0;
+        VkShaderStageFlags requiredSubgroupSizeStages = 0;
     } deviceInfo;
 
     // Compute pipeline. Storage-buffer bindings are pushed via
@@ -225,6 +299,9 @@ protected:
         VkPipeline pipeline;
         std::vector<int> buffer_layouts;
         std::string diagnostic_name;
+        std::string spirv_path;
+        uint32_t required_subgroup_size = 0; // pinned when the device default differs; 0 = none
+        uint32_t expected_workgroup_size_x = 0;
 
         _ComputePipeline(
             std::vector<int> buffer_layouts) : shader(VK_NULL_HANDLE),
@@ -242,6 +319,12 @@ protected:
             for (int i = 0; i < num_buffers; i++)
                 buffer_layouts[i] = i;
         }
+        void swapProgram(_ComputePipeline& other) {
+            std::swap(shader, other.shader);
+            std::swap(descriptor_set_layout, other.descriptor_set_layout);
+            std::swap(pipeline_layout, other.pipeline_layout);
+            std::swap(pipeline, other.pipeline);
+        }
     };
 
     struct _ComputePipelinePair {
@@ -253,19 +336,17 @@ protected:
     };
 
     std::vector<_ComputePipeline*> all_compute_pipelines;
+    std::vector<_ComputePipeline*> pending_compute_pipelines;
+    std::vector<std::pair<_ComputePipeline*, std::unique_ptr<_ComputePipeline>>> banded_export_pipelines_;
+    bool banded_export_initialized_ = false;
+    bool banded_export_active_ = false;
+    std::vector<std::pair<_ComputePipeline*, std::unique_ptr<_ComputePipeline>>> reveal_pipelines_;
+    bool reveal_initialized_ = false;
+    bool reveal_active_ = false;
+    bool custom_effect_active_ = false;
+    void initializeLegacyVariants(bool reveal);
 
     uint32_t queue_family_index;
-
-    // For CPU-GPU transfers
-    struct _Stager {
-        VkBuffer buffer = VK_NULL_HANDLE;
-        VmaAllocation allocation = VK_NULL_HANDLE;
-        size_t allocSize = 0;
-        std::mutex mutex;
-    };
-    _Stager stager;
-
-    void allocStagingBuffer(size_t size);
 
     void populateDeviceInfo(VkPhysicalDevice selected_physical_device);
     void createCommandPool();
@@ -273,7 +354,6 @@ protected:
     void createQueryPools();
     void waitForPendingBatchSlot(CommandBatchSlot& slot);
     void collectTimestampResults(CommandBatchSlot& slot, std::uint32_t timestamp_count);
-    void createShaderModule(const std::vector<uint32_t>& spirv_code, VkShaderModule* pShaderModule);
     void validateBufferRange(const _VulkanBuffer& buffer,
                              VkDeviceSize relative_offset,
                              VkDeviceSize size,
@@ -291,25 +371,217 @@ protected:
         setDebugObjectName(type, lfs::rendering::vkHandleValue(handle), name);
     }
 
-    void createComputeDescriptorSetLayout(_ComputePipeline& pipeline);
-    void createComputePipeline(_ComputePipeline& pipeline, const std::string& spirv_path, uint32_t min_shared_memory = 0, bool compatible_subgroup_size = true);
+    // The host side of one compute program: what the shader must declare and
+    // how the renderer binds it.
+    struct ComputeProgramSpec {
+        std::string label;                      // stable diagnostic name
+        std::vector<int> bindings;              // storage buffers of descriptor set 0
+        std::array<uint32_t, 3> workgroup = {}; // exact LocalSize; all zero skips the check
+        uint32_t required_subgroup_size = 0;    // pinned when the device default differs; 0 = none
+    };
+
+    // Everything program construction reads, captured by value so a worker
+    // never touches the live renderer.
+    struct ComputeBuildContext {
+        VkDevice device = VK_NULL_HANDLE;
+        DeviceInfo limits{};
+        lfs::rendering::VulkanDebugNameWriter names;
+        lfs::rendering::VulkanDispatch dispatch;
+    };
+    [[nodiscard]] ComputeBuildContext computeBuildContext() const;
+
+    // Checks SPIR-V against `spec` and the device, then creates the shader
+    // module and layouts into `program`. On failure nothing stays created and
+    // `program` is untouched.
+    [[nodiscard]] static lfs::Status prepareComputeProgram(const ComputeBuildContext& context,
+                                                           _ComputePipeline& program,
+                                                           const ComputeProgramSpec& spec,
+                                                           std::span<const uint32_t> spirv);
+    // Creates the VkPipelines of prepared programs in one batch, all or none.
+    [[nodiscard]] static lfs::Status createComputePrograms(const ComputeBuildContext& context,
+                                                           VkPipelineCache cache,
+                                                           std::span<_ComputePipeline* const> programs);
+    static void destroyComputeProgram(VkDevice device,
+                                      const lfs::rendering::VulkanDispatch& dispatch,
+                                      _ComputePipeline& program) noexcept;
+
+    // Prepares a program from in-memory SPIR-V and queues it for
+    // createPendingComputePipelines, which registers it once its VkPipeline
+    // exists. The path overload reads a generated file and delegates here.
+    [[nodiscard]] lfs::Status createComputePipeline(_ComputePipeline& pipeline,
+                                                    const ComputeProgramSpec& spec,
+                                                    std::span<const uint32_t> spirv);
+    void createComputePipeline(_ComputePipeline& pipeline,
+                               const std::string& spirv_path,
+                               bool compatible_subgroup_size = true,
+                               uint32_t expected_workgroup_size_x = 0);
+    void createPendingComputePipelines();
+
+    // Custom program sets (user shaders). A worker builds each requested set
+    // off the frame thread with its own pipeline cache. The owner thread
+    // adopts finished sets at a render boundary; replaced sets are destroyed
+    // once no batch that was in flight at their replacement can use them.
+    struct ComputeProgramSource {
+        ComputeProgramSpec spec;
+        std::vector<uint32_t> spirv;
+    };
+    struct ComputeProgramSet {
+        ComputeProgramSet() = default;
+        ComputeProgramSet(const ComputeProgramSet&) = delete;
+        ComputeProgramSet& operator=(const ComputeProgramSet&) = delete;
+        ~ComputeProgramSet();
+
+        ComputeBuildContext context;
+        std::vector<_ComputePipeline> programs; // request order
+        // Offline custom variants the hosts' draws also run, built from SPIR-V
+        // until one publication adopts them for the renderer's lifetime.
+        std::vector<_ComputePipeline> fixed;
+    };
+    using ProgramSetKey = lfs::rendering::ProgramSetKey;
+    using ProgramSetHandle = lfs::rendering::ProgramSetHandle;
+    [[nodiscard]] lfs::Result<ProgramSetHandle> prepareProgramSet(std::vector<ComputeProgramSource> programs, std::function<void()> finished = {}, bool live = false);
+    [[nodiscard]] lfs::Result<bool> programSetReady(const ProgramSetHandle& handle);
+    void useProgramSet(const ProgramSetHandle& handle);
+    [[nodiscard]] std::uint64_t deviceGeneration() const { return program_sets_.generation.load(); }
+    void waitForProgramSetBuilds();
+    [[nodiscard]] ComputeProgramSet* programSet(const ProgramSetHandle& handle) const {
+        const auto& store = program_sets_;
+        return handle && handle->generation == deviceGeneration() && store.sets.contains(handle->id) ? store.sets.at(handle->id).get() : nullptr;
+    }
+    // Results of builds requested before this call are rejected at publication.
+    void invalidateProgramSets() noexcept;
+    [[nodiscard]] std::size_t retiredProgramSetCount() const noexcept {
+        return program_sets_.retired.size();
+    }
+    // Frees the retired sets no submission uses anymore. Owner thread.
+    void drainRetiredProgramSets();
+    // Starts a custom effect draw that runs `programs`, the projection first,
+    // or ends one. It is active only while the published set and the adopted
+    // variants hold a host for every one of them.
+    CustomEffectDraw setCustomEffect(bool enabled, std::span<_ComputePipeline* const> programs);
+    [[nodiscard]] bool customEffectActive() const noexcept { return custom_effect_active_; }
+    // The host that replaces `program` in a custom effect draw, else `program`.
+    [[nodiscard]] _ComputePipeline& customVariant(_ComputePipeline& program);
+    // Move a live owned buffer into the retire queue (or free immediately if nothing is in flight).
+    void retireDeviceBufferForGrowth(_VulkanBuffer& deviceBuffer);
+    // Retire a buffer no longer needed, splitting a recording batch first as growth does.
+    void releaseDeviceBuffer(_VulkanBuffer& deviceBuffer);
+
     void executeCompute(
         std::vector<std::pair<size_t, size_t>> dims,
         const void* uniformsPtr, size_t uniformSize,
         _ComputePipeline& pipeline,
         const std::vector<_VulkanBuffer>& buffers);
 
-    // Indirect dispatch variant. The dispatch group counts come from a
-    // GPU-resident VkDispatchIndirectCommand at (indirect_buffer, offset).
+    // Epic #1496 §3.1: planner-driven dispatch (plan once, emit ≤1 barrier2, shared bind path).
+    // Indirect dispatch: group counts come from a GPU-resident VkDispatchIndirectCommand
+    // at (indirect_buffer, offset).
+    void executeCompute(
+        std::vector<std::pair<size_t, size_t>> dims,
+        const void* uniformsPtr, size_t uniformSize,
+        _ComputePipeline& pipeline,
+        const std::vector<TaggedBinding>& bindings);
     void executeComputeIndirect(
         const _VulkanBuffer& indirect_buffer,
         VkDeviceSize indirect_offset,
         const void* uniformsPtr, size_t uniformSize,
         _ComputePipeline& pipeline,
-        const std::vector<_VulkanBuffer>& buffers);
+        const std::vector<TaggedBinding>& bindings);
 
 private:
+    // An offline custom variant: its SPIR-V file and its base program's contract.
+    struct FixedProgramSource {
+        ComputeProgramSpec spec;
+        std::string path;
+    };
+    struct ProgramSetJob {
+        ComputeBuildContext context;
+        std::vector<ComputeProgramSource> programs;
+        std::vector<FixedProgramSource> fixed;
+        std::uint64_t generation = 0;
+        std::function<void()> finished;
+        std::uint64_t key = 0;
+        bool live = false;
+        std::weak_ptr<const ProgramSetKey> owner;
+    };
+    struct RetiredProgramSet {
+        std::unique_ptr<ComputeProgramSet> set;
+        RetireKeys keys;
+    };
+    // The worker reaches only the queue, the outcome and the generation, under
+    // the mutex; it never sees the live pipelines or the shared pipeline cache.
+    struct ProgramSetStore {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::thread worker;
+        std::deque<ProgramSetJob> queued;
+        std::unordered_map<std::uint64_t, lfs::Result<std::unique_ptr<ComputeProgramSet>>> built;
+        bool building = false;
+        bool stopping = false;
+        std::atomic<std::uint64_t> generation{1};
+        // Owner thread only.
+        std::unordered_map<std::uint64_t, std::unique_ptr<ComputeProgramSet>> sets;
+        ComputeProgramSet* current = nullptr;
+        std::uint64_t next_key = 0;
+        std::shared_ptr<std::pair<std::mutex, std::vector<std::uint64_t>>> releases = std::make_shared<std::pair<std::mutex, std::vector<std::uint64_t>>>();
+        std::vector<RetiredProgramSet> retired;
+    } program_sets_;
+    static constexpr std::size_t kMaxRetiredProgramSets = 4;
+    std::uint64_t program_set_serial_ = 0;
+    // Offline custom variants adopted from published sets; they never change.
+    std::unique_ptr<ComputeProgramSet> custom_fixed_;
+    // Each program with effect variants -> its hosts, by banded export, and
+    // their labels; resolved at publication and release, not per dispatch.
+    struct CustomVariant {
+        std::array<_ComputePipeline*, 2> hosts{};
+        std::array<std::string, 2> labels;
+    };
+    std::unordered_map<const _ComputePipeline*, CustomVariant> custom_variants_;
+
+    [[nodiscard]] RetireKeys inFlightRetireKeys() const noexcept;
+    [[nodiscard]] bool retireKeysComplete(const RetireKeys& keys) const;
+    static void runProgramSetWorker(ProgramSetStore& store);
+    // Bumps the generation and joins the worker; unpublished results are dropped.
+    void stopProgramSetWorker() noexcept;
+    // The offline variants that draws with `hosts` also run and that are not adopted yet.
+    [[nodiscard]] std::vector<FixedProgramSource> missingFixedVariants(std::span<const ComputeProgramSource> hosts) const;
+    [[nodiscard]] _ComputePipeline* adoptedFixedVariant(std::string_view label) const;
+    void resolveCustomVariants();
+
     void destroyComputePipeline(_ComputePipeline& pipeline);
+    // Shared destroy path for destroyBuffer (wait) / destroyBufferRetired (no wait).
+    void destroyBufferImpl(_VulkanBuffer& buffer, bool wait_for_pending_batch, const char* caller_name);
+    void createBufferRetireTimeline();
+    void destroyBufferRetireTimeline();
+
+    // Shared bind / push-descriptor / push-constants / dispatch recording (batch must be active).
+    void recordComputeDispatch(
+        std::vector<std::pair<size_t, size_t>> dims,
+        const void* uniformsPtr, size_t uniformSize,
+        _ComputePipeline& pipeline,
+        const std::vector<_VulkanBuffer>& buffers);
+    void recordComputeDispatchIndirect(
+        const _VulkanBuffer& indirect_buffer,
+        VkDeviceSize indirect_offset,
+        const void* uniformsPtr, size_t uniformSize,
+        _ComputePipeline& pipeline,
+        const std::vector<_VulkanBuffer>& buffers);
+    // Emit planned buffer barriers as a single vkCmdPipelineBarrier2 (0 or 1 call).
+    void emitPlannedBufferBarriers(const std::vector<VkBufferMemoryBarrier2>& barriers);
+
+    // #1576: mid-batch growth ends the open batch with the retire timeline (no fence wait),
+    // then reopens — same control flow as HostGuard, without the host stall.
+    class [[nodiscard]] GrowthBatchSplitGuard {
+        VulkanGSPipeline* pipeline_ = nullptr;
+        bool was_active_ = false;
+        int uncaught_exceptions_ = 0;
+
+    public:
+        explicit GrowthBatchSplitGuard(VulkanGSPipeline* pipeline);
+        ~GrowthBatchSplitGuard() noexcept(false);
+        GrowthBatchSplitGuard(const GrowthBatchSplitGuard&) = delete;
+        GrowthBatchSplitGuard& operator=(const GrowthBatchSplitGuard&) = delete;
+    };
 };
 
 class [[nodiscard]] DeviceGuard {
@@ -320,22 +592,15 @@ class [[nodiscard]] DeviceGuard {
     std::uint64_t signal_value = 0;
     VkSemaphore secondary_signal_semaphore = VK_NULL_HANDLE;
     std::uint64_t secondary_signal_value = 0;
-    const char* debugInfo1 = nullptr;
-    int debugInfo2 = -1;
     int uncaught_exceptions = 0;
 
 public:
-    DeviceGuard(VulkanGSPipeline* pipeline, const char* debugInfo1 = nullptr, const int debugInfo2 = -1) {
+    DeviceGuard(VulkanGSPipeline* pipeline) {
         this->pipeline = pipeline;
         uncaught_exceptions = std::uncaught_exceptions();
         cbip = pipeline->isCommandBatchInProgress();
         if (!cbip) {
             pipeline->beginCommandBatch();
-            if (debugInfo1) {
-                this->debugInfo1 = debugInfo1;
-                this->debugInfo2 = debugInfo2;
-                printf("DeviceGuard created: %s:%d\n", debugInfo1, debugInfo2);
-            }
         }
     }
     DeviceGuard(VulkanGSPipeline* pipeline,
@@ -343,10 +608,8 @@ public:
                 const VkSemaphore signal_semaphore,
                 const std::uint64_t signal_value,
                 const VkSemaphore secondary_signal_semaphore = VK_NULL_HANDLE,
-                const std::uint64_t secondary_signal_value = 0,
-                const char* debugInfo1 = nullptr,
-                const int debugInfo2 = -1)
-        : DeviceGuard(pipeline, debugInfo1, debugInfo2) {
+                const std::uint64_t secondary_signal_value = 0)
+        : DeviceGuard(pipeline) {
         this->use_fence = use_fence;
         this->signal_semaphore = signal_semaphore;
         this->signal_value = signal_value;
@@ -364,9 +627,6 @@ public:
                                       signal_value,
                                       secondary_signal_semaphore,
                                       secondary_signal_value);
-            if (debugInfo1) {
-                printf("DeviceGuard freed: %s:%d\n", debugInfo1, debugInfo2);
-            }
         } else if (cbip != pipeline->isCommandBatchInProgress()) {
             lfs::rendering::throw_renderer_contract(
                 std::format(
@@ -382,22 +642,15 @@ public:
 class [[nodiscard]] HostGuard {
     VulkanGSPipeline* pipeline;
     bool cbip;
-    const char* debugInfo1 = nullptr;
-    int debugInfo2 = -1;
     int uncaught_exceptions = 0;
 
 public:
-    HostGuard(VulkanGSPipeline* pipeline, const char* debugInfo1 = nullptr, const int debugInfo2 = -1) {
+    HostGuard(VulkanGSPipeline* pipeline) {
         this->pipeline = pipeline;
         uncaught_exceptions = std::uncaught_exceptions();
         cbip = pipeline->isCommandBatchInProgress();
         if (cbip) {
             pipeline->endCommandBatch();
-            if (debugInfo1) {
-                this->debugInfo1 = debugInfo1;
-                this->debugInfo2 = debugInfo2;
-                printf("HostGuard created: %s:%d\n", debugInfo1, debugInfo2);
-            }
         }
     }
     ~HostGuard() noexcept(false) {
@@ -407,9 +660,6 @@ public:
         }
         if (cbip) {
             pipeline->beginCommandBatch();
-            if (debugInfo1) {
-                printf("HostGuard freed: %s:%d\n", debugInfo1, debugInfo2);
-            }
         } else if (cbip != pipeline->isCommandBatchInProgress()) {
             pipeline->cancelCommandBatch();
             lfs::rendering::throw_renderer_contract(

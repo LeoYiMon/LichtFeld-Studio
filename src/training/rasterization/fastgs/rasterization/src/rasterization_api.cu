@@ -13,6 +13,8 @@
 #include "rasterization_api.h"
 #include "rasterization_config.h"
 #include "utils.h"
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <functional>
@@ -26,28 +28,37 @@ namespace fast_lfs::rasterization {
     namespace {
         thread_local std::string last_forward_error;
         thread_local std::string last_backward_error;
+        // Host-only adaptive visible capacity hint for single-pass forward compaction (no GPU ownership).
+        thread_local int tl_visible_cap_hint = 0;
+        thread_local int tl_visible_cap_n_prim = 0;
+        thread_local int tl_visible_low_streak = 0;
 
-        void free_sorted_primitive_indices(void* ptr, cudaStream_t stream) noexcept {
-            if (!ptr) {
-                return;
+        // count cudaPointerGetAttributes preflight calls (test/telemetry).
+        std::atomic<std::uint64_t> g_preflight_pointer_attr_calls{0};
+
+        // Backward helpers are compact: blend only ever contributes for visible
+        // primitives, while the full-N backward preprocess uses the
+        // original->workset map to apply Adam/momentum to invisible rows.
+        // Phase allocations start on 256-byte boundaries.
+        size_t backward_helper_bytes(const int n_visible, const int n_primitives) {
+            const size_t n = static_cast<size_t>(std::max(n_visible, 0));
+            const auto aligned = [n](const size_t element_bytes) { return (n * element_bytes + 255) & ~size_t{255}; };
+            size_t bytes = aligned(sizeof(float2)) + aligned(sizeof(float3)) + 2 * aligned(sizeof(float)) +
+                           2 * aligned(3 * sizeof(float));
+            if (n > 0 && n_primitives > 0) {
+                bytes += SparseReboundState::required_bytes(n_primitives);
             }
-            lfs::diagnostics::VramProfiler::instance().recordDeallocation(ptr);
-#if CUDART_VERSION >= 11020
-            const cudaError_t status = cudaFreeAsync(ptr, stream);
-#else
-            (void)stream;
-            const cudaError_t status = cudaFree(ptr);
-#endif
-            if (status != cudaSuccess) {
-                lfs::core::ensure_cuda_success(
-                    status, "FastGS sorted-index buffer free",
-                    lfs::core::detail::format_cuda_safe(
-                        "ptr={}, stream={}", ptr, static_cast<void*>(stream)),
-                    LFS_SOURCE_SITE_CURRENT(),
-                    lfs::core::CudaFailureDisposition::LogOnlyNoLatch);
-            }
+            return bytes;
         }
 
+        void free_sorted_primitive_indices(void* ptr, cudaStream_t stream) noexcept {
+            // The pointer belongs to the active rasterizer arena frame; the
+            // frame release returns it after backward has finished.
+            release_sorted_primitive_indices(ptr, stream);
+        }
+
+#ifndef NDEBUG
+        // Debug-only preflight helpers (skipped entirely in Release).
         const char* cuda_memory_type_name(cudaMemoryType type) {
             switch (type) {
             case cudaMemoryTypeHost: return "host";
@@ -103,6 +114,7 @@ namespace fast_lfs::rasterization {
                            lfs::core::detail::format_cuda_safe(
                                "FastGS forward preflight: {} is null", name));
 
+            g_preflight_pointer_attr_calls.fetch_add(1, std::memory_order_relaxed);
             cudaPointerAttributes attrs{};
             const cudaError_t attr_err = cudaPointerGetAttributes(&attrs, ptr);
             if (attr_err != cudaSuccess) {
@@ -121,6 +133,7 @@ namespace fast_lfs::rasterization {
                     "but the current CUDA device is {}",
                     name, attrs.device, current_device));
         }
+#endif // !NDEBUG
 
         void validate_fastgs_forward_cuda_preflight(
             const float* means_ptr,
@@ -140,9 +153,7 @@ namespace fast_lfs::rasterization {
             int width,
             int height,
             int n_tiles) {
-            const int current_device = checked_current_cuda_device("FastGS forward preflight");
-            checked_no_pending_cuda_error("FastGS forward preflight");
-
+            // Cheap dimension checks always run (not host driver calls).
             if (n_primitives <= 0 || active_sh_bases <= 0 || active_sh_bases > 16 ||
                 sh_layout_bases <= 0 || sh_layout_bases > 16 ||
                 width <= 0 || height <= 0 || n_tiles <= 0) {
@@ -164,6 +175,11 @@ namespace fast_lfs::rasterization {
                     ", sh_layout_bases=" + std::to_string(sh_layout_bases) + ")");
             }
 
+#ifndef NDEBUG
+            // Full CUDA pointer attribute validation — debug builds only.
+            const int current_device = checked_current_cuda_device("FastGS forward preflight");
+            checked_no_pending_cuda_error("FastGS forward preflight");
+
             checked_device_pointer_on_current_device(means_ptr, "means_ptr", current_device);
             checked_device_pointer_on_current_device(scales_raw_ptr, "scales_raw_ptr", current_device);
             checked_device_pointer_on_current_device(rotations_raw_ptr, "rotations_raw_ptr", current_device);
@@ -176,9 +192,32 @@ namespace fast_lfs::rasterization {
             checked_device_pointer_on_current_device(cam_position_ptr, "cam_position_ptr", current_device);
             checked_device_pointer_on_current_device(image_ptr, "image_ptr", current_device);
             checked_device_pointer_on_current_device(alpha_ptr, "alpha_ptr", current_device);
-            checked_device_pointer_on_current_device(depth_ptr, "depth_ptr", current_device);
+            if (depth_ptr != nullptr) {
+                checked_device_pointer_on_current_device(depth_ptr, "depth_ptr", current_device);
+            }
+#else
+            (void)means_ptr;
+            (void)scales_raw_ptr;
+            (void)rotations_raw_ptr;
+            (void)opacities_raw_ptr;
+            (void)sh_coefficients_0_ptr;
+            (void)sh_coefficients_rest_ptr;
+            (void)w2c_ptr;
+            (void)cam_position_ptr;
+            (void)image_ptr;
+            (void)alpha_ptr;
+            (void)depth_ptr;
+#endif
         }
     } // namespace
+
+    std::uint64_t preflight_pointer_attr_call_count() noexcept {
+        return g_preflight_pointer_attr_calls.load(std::memory_order_relaxed);
+    }
+
+    void reset_preflight_pointer_attr_call_count() noexcept {
+        g_preflight_pointer_attr_calls.store(0, std::memory_order_relaxed);
+    }
 
     ForwardContext forward_raw(
         const float* means_ptr,
@@ -193,6 +232,8 @@ namespace fast_lfs::rasterization {
         float* alpha_ptr,
         float* depth_ptr,
         float* normal_ptr,
+        const float* bg_color_ptr,
+        const float* bg_image_ptr,
         int n_primitives,
         int active_sh_bases,
         int sh_layout_bases,
@@ -205,7 +246,12 @@ namespace fast_lfs::rasterization {
         float near_plane,
         float far_plane,
         bool mip_filter,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float* sh_value_bounds_ptr,
+        unsigned int sh_value_n_cells,
+        unsigned int sh_value_bits,
+        float* max_screen_share_ptr,
+        float dilation_scale) {
 
         if (stream == nullptr) {
             stream = lfs::core::getCurrentCUDAStream();
@@ -248,139 +294,207 @@ namespace fast_lfs::rasterization {
             // synchronizes prior arena users, so asynchronous CUDA failures are
             // attributed before the CUB workspace query below.
             arena = &lfs::core::GlobalArenaManager::instance().get_arena();
-            frame_id = arena->begin_frame(stream);
-            frame_started = true;
 
-            validate_fastgs_forward_cuda_preflight(
-                means_ptr,
-                scales_raw_ptr,
-                rotations_raw_ptr,
-                opacities_raw_ptr,
-                sh_coefficients_0_ptr,
-                sh_coefficients_rest_ptr,
-                w2c_ptr,
-                cam_position_ptr,
-                image_ptr,
-                alpha_ptr,
-                depth_ptr,
-                n_primitives,
-                active_sh_bases,
-                sh_layout_bases,
-                width,
-                height,
-                n_tiles);
-
-            // Get arena allocator for this frame
-            auto arena_allocator = arena->get_allocator(frame_id);
-
-            // Allocate buffers through arena
-            const size_t per_primitive_size = required<PerPrimitiveBuffers>(n_primitives);
-            const size_t per_tile_size = required<PerTileBuffers>(n_tiles);
-
-            char* per_primitive_buffers_blob = arena_allocator(per_primitive_size);
-            char* per_tile_buffers_blob = arena_allocator(per_tile_size);
-
-            if (!per_primitive_buffers_blob || !per_tile_buffers_blob) {
-                return fail("OUT_OF_MEMORY: Failed to allocate initial buffers from arena", true);
-            }
-
-            // Allocate helper buffers for backward pass upfront to avoid allocation failures later
-            const size_t grad_mean2d_size = static_cast<size_t>(n_primitives) * 2 * sizeof(float);
-            const size_t grad_conic_size = static_cast<size_t>(n_primitives) * 3 * sizeof(float);
-            const size_t grad_depth_size = static_cast<size_t>(n_primitives) * sizeof(float);
-            char* grad_mean2d_helper = arena_allocator(grad_mean2d_size);
-            char* grad_conic_helper = arena_allocator(grad_conic_size);
-            char* grad_depth_helper = arena_allocator(grad_depth_size);
-
-            if (!grad_mean2d_helper || !grad_conic_helper || !grad_depth_helper) {
-                return fail("OUT_OF_MEMORY: Failed to allocate backward helper buffers from arena", true);
-            }
-
-            float3* primitive_normals = nullptr;
-            if (normal_ptr != nullptr) {
-                checked_device_pointer_on_current_device(normal_ptr, "normal_ptr",
-                                                         checked_current_cuda_device("FastGS forward preflight"));
-                primitive_normals = reinterpret_cast<float3*>(
-                    arena_allocator(static_cast<size_t>(n_primitives) * sizeof(float3)));
-                if (!primitive_normals) {
-                    return fail("OUT_OF_MEMORY: Failed to allocate primitive normal buffer from arena", true);
+            constexpr int kSmallPrimitiveExactCap = 262144;
+            int visible_cap = n_primitives;
+            if (n_primitives > kSmallPrimitiveExactCap) {
+                if (tl_visible_cap_hint <= 0 || tl_visible_cap_n_prim != n_primitives) {
+                    visible_cap = std::min(n_primitives, std::max(kSmallPrimitiveExactCap, (n_primitives * 11) / 20));
+                    tl_visible_cap_hint = visible_cap;
+                    tl_visible_cap_n_prim = n_primitives;
+                    tl_visible_low_streak = 0;
+                } else {
+                    visible_cap = std::min(n_primitives, tl_visible_cap_hint);
                 }
             }
 
-            // Create allocation wrappers
-            std::function<char*(size_t)> per_primitive_buffers_func =
-                [&per_primitive_buffers_blob](size_t size) -> char* {
-                // Already allocated, just return the pointer
-                return per_primitive_buffers_blob;
-            };
+            const size_t per_tile_size = required<PerTileBuffers>(n_tiles);
+            char* per_tile_buffers_blob = nullptr;
+            std::shared_ptr<FastGSPhaseArena> phase_arena;
+            std::function<char*(size_t)> phase_backward_allocator;
+            ForwardResult forward_result;
 
-            std::function<char*(size_t)> per_tile_buffers_func =
-                [&per_tile_buffers_blob](size_t size) -> char* {
-                return per_tile_buffers_blob;
-            };
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                frame_id = arena->begin_frame(stream);
+                frame_started = true;
 
-            // Call the actual forward implementation
-            ForwardResult forward_result = forward(per_primitive_buffers_func,
-                                                   per_tile_buffers_func,
-                                                   reinterpret_cast<const float3*>(means_ptr),
-                                                   reinterpret_cast<const float3*>(scales_raw_ptr),
-                                                   reinterpret_cast<const float4*>(rotations_raw_ptr),
-                                                   opacities_raw_ptr,
-                                                   reinterpret_cast<const float3*>(sh_coefficients_0_ptr),
-                                                   reinterpret_cast<const float4*>(sh_coefficients_rest_ptr),
-                                                   reinterpret_cast<const float4*>(w2c_ptr),
-                                                   reinterpret_cast<const float3*>(cam_position_ptr),
-                                                   image_ptr,
-                                                   alpha_ptr,
-                                                   depth_ptr,
-                                                   normal_ptr,
-                                                   primitive_normals,
-                                                   n_primitives,
-                                                   active_sh_bases,
-                                                   sh_layout_bases,
-                                                   width,
-                                                   height,
-                                                   focal_x,
-                                                   focal_y,
-                                                   center_x,
-                                                   center_y,
-                                                   near_plane,
-                                                   far_plane,
-                                                   mip_filter,
-                                                   stream);
+                if (attempt == 0) {
+                    validate_fastgs_forward_cuda_preflight(
+                        means_ptr,
+                        scales_raw_ptr,
+                        rotations_raw_ptr,
+                        opacities_raw_ptr,
+                        sh_coefficients_0_ptr,
+                        sh_coefficients_rest_ptr,
+                        w2c_ptr,
+                        cam_position_ptr,
+                        image_ptr,
+                        alpha_ptr,
+                        depth_ptr,
+                        n_primitives,
+                        active_sh_bases,
+                        sh_layout_bases,
+                        width,
+                        height,
+                        n_tiles);
+                }
+
+                auto per_primitive_allocator =
+                    arena->get_allocator(frame_id, "fastgs.per_primitive");
+                auto per_tile_allocator =
+                    arena->get_allocator(frame_id, "fastgs.per_tile");
+                auto sort_phase_allocator =
+                    arena->get_allocator(frame_id, "fastgs.sort_phase");
+                phase_arena = std::make_shared<FastGSPhaseArena>(sort_phase_allocator, stream);
+                auto phase_forward_allocator =
+                    phase_arena->allocator(FastGSPhaseArena::Phase::Forward);
+                phase_backward_allocator =
+                    phase_arena->allocator(FastGSPhaseArena::Phase::Backward);
+
+                per_tile_buffers_blob = per_tile_allocator(per_tile_size);
+                if (!per_tile_buffers_blob) {
+                    return fail("OUT_OF_MEMORY: Failed to allocate tile buffers from arena", true);
+                }
+
+                std::function<char*(size_t)> per_primitive_buffers_func =
+                    per_primitive_allocator;
+                std::function<char*(size_t)> per_tile_buffers_func =
+                    [&per_tile_buffers_blob](size_t /*size*/) -> char* {
+                    return per_tile_buffers_blob;
+                };
+
+                forward_result = forward(
+                    per_primitive_buffers_func,
+                    [phase_arena](size_t size) { phase_arena->begin_phase(FastGSPhaseArena::Phase::Forward, size); },
+                    phase_forward_allocator,
+                    [phase_arena](const void* source, size_t size) { return phase_arena->retain_prefix(source, size); },
+                    per_tile_buffers_func,
+                    reinterpret_cast<const float3*>(means_ptr),
+                    reinterpret_cast<const float3*>(scales_raw_ptr),
+                    reinterpret_cast<const float4*>(rotations_raw_ptr),
+                    opacities_raw_ptr,
+                    reinterpret_cast<const float3*>(sh_coefficients_0_ptr),
+                    reinterpret_cast<const float4*>(sh_coefficients_rest_ptr),
+                    reinterpret_cast<const float2*>(sh_value_bounds_ptr),
+                    sh_value_n_cells,
+                    sh_value_bits,
+                    reinterpret_cast<const float4*>(w2c_ptr),
+                    reinterpret_cast<const float3*>(cam_position_ptr),
+                    image_ptr,
+                    alpha_ptr,
+                    depth_ptr,
+                    normal_ptr,
+                    bg_color_ptr,
+                    bg_image_ptr,
+                    n_primitives,
+                    active_sh_bases,
+                    sh_layout_bases,
+                    width,
+                    height,
+                    focal_x,
+                    focal_y,
+                    center_x,
+                    center_y,
+                    near_plane,
+                    far_plane,
+                    mip_filter,
+                    stream,
+                    max_screen_share_ptr,
+                    dilation_scale,
+                    visible_cap);
+
+                if (!forward_result.visible_capacity_overflow) {
+                    if (n_primitives > kSmallPrimitiveExactCap) {
+                        if (forward_result.n_visible * 4 < visible_cap * 3) {
+                            if (++tl_visible_low_streak >= 32) {
+                                const int shrunk = std::max(
+                                    kSmallPrimitiveExactCap,
+                                    (visible_cap * 7 + forward_result.n_visible * 2) / 8);
+                                tl_visible_cap_hint = std::min(n_primitives, std::max(shrunk, forward_result.n_visible + 4096));
+                                tl_visible_low_streak = 0;
+                            }
+                        } else {
+                            tl_visible_low_streak = 0;
+                        }
+                    }
+                    break;
+                }
+
+                arena->end_frame(frame_id);
+                frame_started = false;
+                const int needed = forward_result.n_visible;
+                visible_cap = (attempt == 0)
+                                  ? std::min(n_primitives, std::max(needed + needed / 16, needed + 4096))
+                                  : n_primitives;
+                tl_visible_cap_hint = visible_cap;
+                tl_visible_cap_n_prim = n_primitives;
+                tl_visible_low_streak = 0;
+            }
 
             // Verify allocations happened
             if (forward_result.n_instances > 0 && !forward_result.sorted_primitive_indices) {
                 // Internal invariant guard, not one of the three OOM-class causes:
-                // StreamOrderedDeviceBuffer::allocate throws on real exhaustion, so
+                // ExactAsync workspace allocation throws on real exhaustion, so
                 // this firing means broken bookkeeping — must not classify retryable.
                 return fail("OUT_OF_MEMORY: Sorted primitive indices were not allocated despite n_instances > 0", false);
             }
+
+            // Reserve the backward helpers' room now, where a shortage is still a
+            // retryable forward failure. backward_raw allocates them inside it, so
+            // the loss phase in between can use the whole slice above the prefix.
+            phase_arena->begin_phase(FastGSPhaseArena::Phase::Backward,
+                                     backward_helper_bytes(forward_result.n_visible, n_primitives));
             // Create and return context
             ForwardContext ctx;
-            ctx.per_primitive_buffers = per_primitive_buffers_blob;
+            ctx.per_primitive_buffers = forward_result.per_primitive_buffers;
             ctx.per_tile_buffers = per_tile_buffers_blob;
             ctx.sorted_primitive_indices = forward_result.sorted_primitive_indices;
-            ctx.per_primitive_buffers_size = per_primitive_size;
+            ctx.contributor_masks = forward_result.contributor_masks;
+            ctx.contributor_positions = forward_result.contributor_positions;
+            ctx.primitive_touched = forward_result.primitive_touched;
+            ctx.contributor_storage_size = forward_result.contributor_storage_size;
+            ctx.per_primitive_buffers_size = forward_result.per_primitive_buffers_size;
             ctx.per_tile_buffers_size = per_tile_size;
             ctx.sorted_primitive_indices_size = forward_result.sorted_primitive_indices_size;
             ctx.per_instance_sort_scratch_size = forward_result.per_instance_sort_scratch_size;
             ctx.per_instance_sort_total_size = forward_result.per_instance_sort_total_size;
+            ctx.visible_sort_scratch_size = forward_result.visible_sort_scratch_size;
+            ctx.tile_sort_key_bytes = forward_result.tile_sort_key_bytes;
             ctx.n_instances = forward_result.n_instances;
+            ctx.n_visible = forward_result.n_visible;
+            ctx.visible_capacity = forward_result.visible_capacity;
             ctx.sh_layout_bases = sh_layout_bases;
+            ctx.dilation_scale = dilation_scale;
             ctx.frame_id = frame_id;
             ctx.stream = stream;
-            ctx.grad_mean2d_helper = grad_mean2d_helper;
-            ctx.grad_conic_helper = grad_conic_helper;
-            ctx.grad_depth_helper = grad_depth_helper;
-            ctx.grad_opacity_helper = nullptr;
-            ctx.grad_color_helper = nullptr;
-            ctx.primitive_normals = primitive_normals;
+            ctx.primitive_normals = forward_result.primitive_normals;
+            ctx.primitive_work_indices = forward_result.primitive_work_indices;
+            ctx.visible_indices = forward_result.visible_indices;
+            ctx.active_block_flag = forward_result.active_block_flag;
+            ctx.active_block_ids = forward_result.active_block_ids;
+            ctx.n_active_blocks = forward_result.n_active_blocks;
+            ctx.phase_allocator = phase_backward_allocator;
+            ctx.phase_arena = phase_arena;
             ctx.success = true;
             ctx.error_message = nullptr;
 
             return ctx;
 
+        } catch (const std::overflow_error& e) {
+            // pathological instance counts (garbage scale/rot after
+            // post-grow corruption, etc.). Soft-fail the frame; trainer skips
+            // the step instead of killing the run.
+            if (frame_started && arena) {
+                arena->end_frame(frame_id);
+                frame_started = false;
+            }
+            last_forward_error = e.what();
+            ForwardContext error_ctx = {};
+            error_ctx.success = false;
+            error_ctx.instance_count_overflow = true;
+            error_ctx.error_message = last_forward_error.c_str();
+            error_ctx.frame_id = frame_id;
+            return error_ctx;
         } catch (const std::exception& e) {
             // Clean up frame on error and return error context instead of throwing
             if (frame_started && arena) {
@@ -390,6 +504,8 @@ namespace fast_lfs::rasterization {
             last_forward_error = e.what();
             ForwardContext error_ctx = {};
             error_ctx.success = false;
+            error_ctx.resource_exhausted =
+                last_forward_error.find("OUT_OF_MEMORY") != std::string::npos;
             error_ctx.error_message = last_forward_error.c_str();
             error_ctx.frame_id = frame_id;
             return error_ctx;
@@ -407,11 +523,38 @@ namespace fast_lfs::rasterization {
         arena.end_frame(forward_ctx.frame_id, forward_ctx.stream);
     }
 
+    std::function<char*(size_t)> begin_loss_phase(const ForwardContext& forward_ctx) {
+        LFS_ASSERT_MSG(forward_ctx.success && forward_ctx.phase_arena,
+                       "FastGS loss phase requires a live forward context");
+        forward_ctx.phase_arena->begin_phase(FastGSPhaseArena::Phase::Loss, 0);
+        return forward_ctx.phase_arena->allocator(FastGSPhaseArena::Phase::Loss);
+    }
+
+    size_t loss_phase_available_bytes(const ForwardContext& forward_ctx) {
+        if (!forward_ctx.success || !forward_ctx.phase_arena) {
+            return 0;
+        }
+        return forward_ctx.phase_arena->available_phase_bytes();
+    }
+
+    ForwardCaptureView forward_capture_view(const ForwardContext& context, const int width, const int height) {
+        if (!context.success || !context.per_tile_buffers || width <= 0 || height <= 0)
+            throw std::invalid_argument("Invalid context for forward capture");
+        const size_t tiles = ((static_cast<size_t>(width) + 15) / 16) *
+                             ((static_cast<size_t>(height) + 15) / 16);
+        if (tiles > static_cast<size_t>(std::numeric_limits<int>::max()))
+            throw std::invalid_argument("Tile count exceeds forward capture capacity");
+        char* blob = static_cast<char*>(context.per_tile_buffers);
+        const auto buffers = PerTileBuffers::from_blob(blob, static_cast<int>(tiles));
+        return {buffers.instance_ranges, buffers.n_contributions};
+    }
+
     BackwardOutputs backward_raw(
-        float* densification_info_ptr,
+        float* densification_weight_ptr,
+        float* densification_error_ptr,
         const float* densification_error_map_ptr,
         const float* grad_image_ptr,
-        const float* grad_alpha_ptr,
+        const BackgroundAlphaGradient& background_grad,
         const float* grad_depth_ptr,
         const float* grad_normal_ptr,
         const float* image_ptr,
@@ -425,7 +568,9 @@ namespace fast_lfs::rasterization {
         const float* cam_position_ptr,
         const ForwardContext& forward_ctx,
         float* grad_w2c_ptr,
+        float* grad_cam_position_ptr,
         int n_primitives,
+        int n_visible,
         int active_sh_bases,
         int sh_layout_bases,
         int width,
@@ -436,7 +581,15 @@ namespace fast_lfs::rasterization {
         float center_y,
         bool mip_filter,
         DensificationType densification_type,
-        const FusedAdamSettings* fused_adam) {
+        const FusedAdamSettings* fused_adam,
+        const float* shN_value_bounds_ptr,
+        unsigned shN_value_n_cells,
+        unsigned shN_value_bits,
+        const float* edge_weight_map,
+        float* edge_score_out,
+        const ColorVarianceLoss& color_variance,
+        PostBackwardVisibleHook post_backward_hook,
+        const DepthCoherenceLoss& depth_coherence) {
 
         // The forward chose the stream and chained the arena frame on it; the
         // backward shares the same context/arena frame and must match.
@@ -450,7 +603,8 @@ namespace fast_lfs::rasterization {
             outputs.error_message = "FastGS backward requires fused Adam settings";
             return outputs;
         }
-        if (n_primitives <= 0 || width <= 0 || height <= 0 || forward_ctx.n_instances < 0) {
+        if (n_primitives <= 0 || n_visible < 0 || n_visible > n_primitives || width <= 0 ||
+            height <= 0 || forward_ctx.n_instances < 0) {
             release_forward_context(forward_ctx);
             outputs.error_message = "Invalid dimensions in backward_raw";
             return outputs;
@@ -466,11 +620,19 @@ namespace fast_lfs::rasterization {
             outputs.error_message = last_backward_error.c_str();
             return outputs;
         }
+        if ((edge_weight_map == nullptr) != (edge_score_out == nullptr)) {
+            release_forward_context(forward_ctx);
+            outputs.error_message = "Invalid edge-score inputs in backward_raw";
+            return outputs;
+        }
 
         try {
             // Validate required inputs using pure CUDA validation
             LFS_VALIDATE_CUDA_DEVICE_POINTER(grad_image_ptr, "grad_image_ptr");
-            LFS_VALIDATE_CUDA_DEVICE_POINTER(grad_alpha_ptr, "grad_alpha_ptr");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(background_grad.grad_alpha_map, "grad_alpha_map");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(background_grad.bg_color, "bg_color");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(background_grad.bg_image, "bg_image");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(background_grad.grad_alpha_extra, "grad_alpha_extra");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(grad_depth_ptr, "grad_depth_ptr");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(grad_normal_ptr, "grad_normal_ptr");
             LFS_VALIDATE_CUDA_DEVICE_POINTER(image_ptr, "image_ptr");
@@ -486,9 +648,19 @@ namespace fast_lfs::rasterization {
             LFS_VALIDATE_CUDA_DEVICE_POINTER(cam_position_ptr, "cam_position_ptr");
 
             // Optional pointer
-            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(densification_info_ptr, "densification_info_ptr");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(densification_weight_ptr, "densification_weight_ptr");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(densification_error_ptr, "densification_error_ptr");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(densification_error_map_ptr, "densification_error_map_ptr");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(grad_w2c_ptr, "grad_w2c_ptr");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(grad_cam_position_ptr, "grad_cam_position_ptr");
+            if ((grad_w2c_ptr == nullptr) != (grad_cam_position_ptr == nullptr))
+                throw std::runtime_error("grad_w2c_ptr and grad_cam_position_ptr must be given together");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(edge_weight_map, "edge_weight_map");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(edge_score_out, "edge_score_out");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.depth_map, "depth_coherence.depth_map");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.lidar_depth_map, "depth_coherence.lidar_depth_map");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.lidar_solid_depth_map, "depth_coherence.lidar_solid_depth_map");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.lidar_solid_band_mask, "depth_coherence.lidar_solid_band_mask");
         } catch (const std::exception& e) {
             release_forward_context(forward_ctx);
             last_backward_error = e.what();
@@ -509,74 +681,100 @@ namespace fast_lfs::rasterization {
             return outputs;
         }
 
-        // Use pre-allocated helper buffers from forward context
-        if (!forward_ctx.grad_mean2d_helper || !forward_ctx.grad_conic_helper || !forward_ctx.grad_depth_helper) {
+        if (forward_ctx.n_visible > 0 && (!forward_ctx.primitive_work_indices || !forward_ctx.phase_arena)) {
             release_forward_context(forward_ctx);
-            outputs.error_message = "Missing pre-allocated helper buffers in forward context";
+            outputs.error_message = "Missing backward phase state in forward context";
             return outputs;
         }
-        float* grad_mean2d_helper = static_cast<float*>(forward_ctx.grad_mean2d_helper);
-        float* grad_conic_helper = static_cast<float*>(forward_ctx.grad_conic_helper);
-        float* grad_depth_helper = static_cast<float*>(forward_ctx.grad_depth_helper);
+        float* grad_mean2d_helper = nullptr;
+        float3* grad_conic_helper = nullptr;
+        float* grad_depth_helper = nullptr;
         float* grad_opacity_helper = nullptr;
         float* grad_color_helper = nullptr;
+        float3* grad_color_mean_helper = nullptr;
         float3* grad_normal_helper = nullptr;
+        char* sparse_rebound_blob = nullptr;
         const float3* primitive_normals = nullptr;
-
+        const size_t visible_count = static_cast<size_t>(forward_ctx.n_visible);
         try {
-            grad_opacity_helper = static_cast<float*>(forward_ctx.grad_opacity_helper);
-            grad_color_helper = static_cast<float*>(forward_ctx.grad_color_helper);
-            if (!grad_opacity_helper || !grad_color_helper) {
-                auto& arena = lfs::core::GlobalArenaManager::instance().get_arena();
-                auto arena_allocator = arena.get_allocator(forward_ctx.frame_id);
-                grad_opacity_helper = reinterpret_cast<float*>(arena_allocator(static_cast<size_t>(n_primitives) * sizeof(float)));
-                grad_color_helper = reinterpret_cast<float*>(arena_allocator(static_cast<size_t>(n_primitives) * 3 * sizeof(float)));
-                if (!grad_opacity_helper || !grad_color_helper) {
-                    throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate fused Adam helper buffers from arena");
+            // The forward reserved this room; the loss scratch above the prefix is dead now.
+            if (visible_count > 0) {
+                forward_ctx.phase_arena->begin_phase(FastGSPhaseArena::Phase::Backward,
+                                                     backward_helper_bytes(forward_ctx.n_visible, n_primitives));
+                const auto take = [&](const size_t element_bytes) {
+                    char* const helper = forward_ctx.phase_allocator(visible_count * element_bytes);
+                    if (!helper)
+                        throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate compact backward helpers from arena");
+                    return helper;
+                };
+                grad_mean2d_helper = reinterpret_cast<float*>(take(sizeof(float2)));
+                grad_conic_helper = reinterpret_cast<float3*>(take(sizeof(float3)));
+                if (grad_depth_ptr != nullptr ||
+                    (depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr) ||
+                    (depth_coherence.lidar_los_weight > 0.0f && depth_coherence.lidar_depth_map != nullptr) ||
+                    (depth_coherence.lidar_solid_weight > 0.0f && depth_coherence.lidar_solid_depth_map != nullptr))
+                    grad_depth_helper = reinterpret_cast<float*>(take(sizeof(float)));
+                grad_opacity_helper = reinterpret_cast<float*>(take(sizeof(float)));
+                grad_color_helper = reinterpret_cast<float*>(take(3 * sizeof(float)));
+                grad_color_mean_helper = reinterpret_cast<float3*>(take(sizeof(float3)));
+                const size_t rebound_bytes = SparseReboundState::required_bytes(n_primitives);
+                if (rebound_bytes > 0) {
+                    sparse_rebound_blob = forward_ctx.phase_allocator(rebound_bytes);
+                    if (!sparse_rebound_blob)
+                        throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate sparse rebound workspace from arena");
                 }
             }
             if (grad_normal_ptr != nullptr) {
                 primitive_normals = static_cast<const float3*>(forward_ctx.primitive_normals);
-                if (!primitive_normals) {
+                if (visible_count > 0 && !primitive_normals) {
                     throw std::runtime_error("Missing primitive normal buffer in forward context");
                 }
-                auto& arena = lfs::core::GlobalArenaManager::instance().get_arena();
-                auto arena_allocator = arena.get_allocator(forward_ctx.frame_id);
+                if (!forward_ctx.phase_allocator) {
+                    throw std::runtime_error("Missing backward phase allocator in forward context");
+                }
                 grad_normal_helper = reinterpret_cast<float3*>(
-                    arena_allocator(static_cast<size_t>(n_primitives) * sizeof(float3)));
-                if (!grad_normal_helper) {
+                    visible_count > 0 ? forward_ctx.phase_allocator(visible_count * sizeof(float3)) : nullptr);
+                if (visible_count > 0 && !grad_normal_helper) {
                     throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate normal gradient helper buffer from arena");
                 }
-                LFS_CUDA_CHECK_MSG(
-                    cudaMemsetAsync(grad_normal_helper, 0, static_cast<size_t>(n_primitives) * sizeof(float3), stream),
-                    "cudaMemsetAsync(grad_normal_helper)");
+                if (visible_count > 0) {
+                    LFS_CUDA_CHECK_MSG(
+                        cudaMemsetAsync(grad_normal_helper, 0, visible_count * sizeof(float3), stream),
+                        "cudaMemsetAsync(grad_normal_helper)");
+                }
             }
 
             // Zero out helper buffers
-            const size_t grad_mean2d_size = static_cast<size_t>(n_primitives) * 2 * sizeof(float);
-            const size_t grad_conic_size = static_cast<size_t>(n_primitives) * 3 * sizeof(float);
-            const size_t grad_depth_size = static_cast<size_t>(n_primitives) * sizeof(float);
-            LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_mean2d_helper, 0, grad_mean2d_size, stream),
-                                 "cudaMemsetAsync(grad_mean2d_helper)");
-            LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_conic_helper, 0, grad_conic_size, stream),
-                                 "cudaMemsetAsync(grad_conic_helper)");
-            LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_depth_helper, 0, grad_depth_size, stream),
-                                 "cudaMemsetAsync(grad_depth_helper)");
-            LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_opacity_helper, 0, static_cast<size_t>(n_primitives) * sizeof(float), stream),
-                                 "cudaMemsetAsync(grad_opacity_helper)");
-            LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_color_helper, 0, static_cast<size_t>(n_primitives) * 3 * sizeof(float), stream),
-                                 "cudaMemsetAsync(grad_color_helper)");
+            if (visible_count > 0) {
+                const size_t grad_mean2d_size = visible_count * sizeof(float2);
+                const size_t grad_conic_size = visible_count * sizeof(float3);
+                const size_t grad_depth_size = visible_count * sizeof(float);
+                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_mean2d_helper, 0, grad_mean2d_size, stream),
+                                     "cudaMemsetAsync(grad_mean2d_helper)");
+                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_conic_helper, 0, grad_conic_size, stream),
+                                     "cudaMemsetAsync(grad_conic_helper)");
+                if (grad_depth_helper != nullptr) {
+                    LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_depth_helper, 0, grad_depth_size, stream),
+                                         "cudaMemsetAsync(grad_depth_helper)");
+                }
+                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_opacity_helper, 0, visible_count * sizeof(float), stream),
+                                     "cudaMemsetAsync(grad_opacity_helper)");
+                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_color_helper, 0, visible_count * 3 * sizeof(float), stream),
+                                     "cudaMemsetAsync(grad_color_helper)");
+            }
 
             if (grad_w2c_ptr) {
                 LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_w2c_ptr, 0, 4 * 4 * sizeof(float), stream),
                                      "cudaMemsetAsync(grad_w2c)");
+                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_cam_position_ptr, 0, 3 * sizeof(float), stream),
+                                     "cudaMemsetAsync(grad_cam_position)");
             }
 
             // Call the actual backward implementation
-            backward(
+            const bool used_sparse_backward = backward(
                 densification_error_map_ptr,
                 grad_image_ptr,
-                grad_alpha_ptr,
+                background_grad,
                 grad_depth_ptr,
                 grad_normal_ptr,
                 image_ptr,
@@ -592,16 +790,30 @@ namespace fast_lfs::rasterization {
                 static_cast<char*>(forward_ctx.per_primitive_buffers),
                 static_cast<char*>(forward_ctx.per_tile_buffers),
                 static_cast<const uint*>(forward_ctx.sorted_primitive_indices),
+                forward_ctx.contributor_masks,
+                forward_ctx.contributor_positions,
+                forward_ctx.primitive_touched,
+                forward_ctx.primitive_work_indices,
+                forward_ctx.visible_indices,
+                forward_ctx.active_block_flag,
+                forward_ctx.active_block_ids,
+                forward_ctx.n_active_blocks,
+                sparse_rebound_blob,
                 grad_opacity_helper,
                 reinterpret_cast<float3*>(grad_color_helper),
+                grad_color_mean_helper,
                 reinterpret_cast<float2*>(grad_mean2d_helper),
                 grad_conic_helper,
                 grad_depth_helper,
                 grad_normal_helper,
-                grad_w2c_ptr ? reinterpret_cast<float4*>(grad_w2c_ptr) : nullptr,
-                densification_info_ptr,
+                reinterpret_cast<float4*>(grad_w2c_ptr),
+                reinterpret_cast<float3*>(grad_cam_position_ptr),
+                densification_weight_ptr,
+                densification_error_ptr,
                 n_primitives,
                 forward_ctx.n_instances,
+                forward_ctx.n_visible,
+                forward_ctx.visible_capacity,
                 active_sh_bases,
                 sh_layout_bases,
                 width,
@@ -611,14 +823,32 @@ namespace fast_lfs::rasterization {
                 center_x,
                 center_y,
                 mip_filter,
+                forward_ctx.dilation_scale,
                 densification_type,
                 *fused_adam,
-                stream);
+                reinterpret_cast<const float2*>(shN_value_bounds_ptr),
+                shN_value_n_cells,
+                shN_value_bits,
+                edge_weight_map,
+                edge_score_out,
+                stream,
+                color_variance,
+                depth_coherence);
+
+            if (post_backward_hook.fn != nullptr) {
+                post_backward_hook.fn(
+                    post_backward_hook.user,
+                    forward_ctx.visible_indices,
+                    static_cast<size_t>(std::max(forward_ctx.n_visible, 0)),
+                    used_sparse_backward,
+                    stream);
+            }
 
             // Mark frame as complete
             release_forward_context(forward_ctx);
 
             outputs.success = true;
+            outputs.used_sparse_backward = used_sparse_backward;
             return outputs;
 
         } catch (const std::exception& e) {
@@ -694,50 +924,33 @@ namespace fast_lfs::rasterization {
         const auto ctx = forward_raw(
             means, scales, rotations, opacities, sh0, nullptr,
             w2c, cam_pos, image, alpha, depth, nullptr,
+            /*bg_color_ptr=*/nullptr, /*bg_image_ptr=*/nullptr,
             NUM_GAUSSIANS, 1, 1,
             IMG_WIDTH, IMG_HEIGHT,
             FOCAL, FOCAL, CENTER_X, CENTER_Y,
             0.01f, 100.0f);
 
         if (ctx.success) {
-            // Allocate image/alpha gradients plus quantised Adam moments (uint8 m/v + per-primitive
-            // fp32 scales). Gaussian gradients are fused.
-            constexpr int PARAM_ELEMENTS = NUM_GAUSSIANS * (3 + 3 + 4 + 1 + 3);
-            constexpr int PARAM_ROWS = NUM_GAUSSIANS * 5; // means,scaling,rotation,opacity,sh0
+            // Allocate image/alpha gradients. Gaussian gradients are fused.
             constexpr size_t GRAD_SIZE = IMG_WIDTH * IMG_HEIGHT * 4 * sizeof(float);
-            constexpr size_t MOMENT_Q_SIZE = PARAM_ELEMENTS * 2 * sizeof(std::uint8_t);
-            constexpr size_t SCALE_SIZE = PARAM_ROWS * 2 * sizeof(float);
-            constexpr size_t GRAD_BUFFER_SIZE = GRAD_SIZE + MOMENT_Q_SIZE + SCALE_SIZE;
             lfs::training::cuda_scratch::DeviceBuffer gradient_buffer(
-                GRAD_BUFFER_SIZE, stream, "fastgs.warmup.gradients");
+                GRAD_SIZE, stream, "fastgs.warmup.gradients");
             char* const grad_buffer = gradient_buffer.as<char>();
             LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(grad_buffer, 0, GRAD_BUFFER_SIZE, stream),
+                cudaMemsetAsync(grad_buffer, 0, GRAD_SIZE, stream),
                 "FastGS warmup gradient initialization");
 
             float* const grad_image = reinterpret_cast<float*>(grad_buffer);
             float* const grad_alpha = grad_image + IMG_WIDTH * IMG_HEIGHT * 3;
-            std::uint8_t* const exp_avg_q = reinterpret_cast<std::uint8_t*>(grad_buffer + GRAD_SIZE);
-            std::uint8_t* const exp_avg_sq_q = exp_avg_q + PARAM_ELEMENTS;
-            float* const exp_avg_scale = reinterpret_cast<float*>(grad_buffer + GRAD_SIZE + MOMENT_Q_SIZE);
-            float* const exp_avg_sq_scale = exp_avg_scale + PARAM_ROWS;
 
-            int moment_offset = 0;
-            int scale_offset = 0;
-            auto make_param = [&](float* param, const int n_elements, const int n_attributes) {
+            auto make_param = [](float* param, const int n_elements, const int n_attributes) {
                 FusedAdamParam adam_param;
                 adam_param.param = param;
-                adam_param.exp_avg_q = exp_avg_q + moment_offset;
-                adam_param.exp_avg_sq_q = exp_avg_sq_q + moment_offset;
-                adam_param.exp_avg_scale = exp_avg_scale + scale_offset;
-                adam_param.exp_avg_sq_scale = exp_avg_sq_scale + scale_offset;
                 adam_param.n_elements = n_elements;
                 adam_param.n_attributes = n_attributes;
                 adam_param.step_size = 0.0f;
                 adam_param.bias_correction2_sqrt_rcp = 1.0f;
                 adam_param.enabled = true;
-                moment_offset += n_elements;
-                scale_offset += n_elements / n_attributes;
                 return adam_param;
             };
 
@@ -751,16 +964,25 @@ namespace fast_lfs::rasterization {
 
             // Backward pass compiles backward kernels (also releases arena)
             backward_raw(
-                nullptr, nullptr, grad_image, grad_alpha, nullptr, nullptr, image, alpha,
+                nullptr, nullptr, nullptr, grad_image, BackgroundAlphaGradient{.grad_alpha_map = grad_alpha}, nullptr, nullptr, image, alpha,
                 means, scales, rotations, opacities, nullptr, w2c, cam_pos, ctx,
-                nullptr,
-                NUM_GAUSSIANS, 1, 1,
+                nullptr, nullptr,
+                NUM_GAUSSIANS, NUM_GAUSSIANS, 1, 1,
                 IMG_WIDTH, IMG_HEIGHT, FOCAL, FOCAL, CENTER_X, CENTER_Y, true,
                 DensificationType::None, &warmup_adam);
 
         } else {
             lfs::core::GlobalArenaManager::instance().get_arena().end_frame(ctx.frame_id);
         }
+    }
+
+    void flush_lazy_adam_raw(
+        const FusedAdamSettings& fused_adam,
+        const int n_primitives,
+        const int active_sh_bases,
+        const int sh_layout_bases,
+        cudaStream_t stream) {
+        flush_lazy_adam(fused_adam, n_primitives, active_sh_bases, sh_layout_bases, stream);
     }
 
 } // namespace fast_lfs::rasterization

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "core/export.hpp"
+
 #include "gui/sequencer_viewport_edit_mode.hpp"
 #include "sequencer/rml_sequencer_panel.hpp"
 #include <RmlUi/Core/EventListener.h>
@@ -20,6 +22,7 @@ namespace Rml {
 } // namespace Rml
 
 namespace lfs::vis {
+    class SequencerFrameDemandTest_ApplyCurrentViewRecordsHistory_Test;
     struct Theme;
     class SequencerController;
 } // namespace lfs::vis
@@ -28,7 +31,7 @@ namespace lfs::vis::gui {
 
     class RmlUIManager;
 
-    class RmlSequencerOverlay {
+    class LFS_VIS_API RmlSequencerOverlay {
     public:
         enum class Action : uint8_t {
             ADD_KEYFRAME,
@@ -39,6 +42,7 @@ namespace lfs::vis::gui {
             SET_ROTATE,
             SET_EASING,
             DELETE_KEYFRAME,
+            REMOVE_REVEAL,
             CLOSE_EDIT_PANEL,
             APPLY_EDIT,
             REVERT_EDIT
@@ -65,7 +69,8 @@ namespace lfs::vis::gui {
         void showContextMenu(float screen_x, float screen_y,
                              std::optional<size_t> keyframe_index,
                              float time,
-                             SequencerViewportEditMode edit_mode);
+                             SequencerViewportEditMode edit_mode,
+                             bool reveal = false);
         void hideContextMenu();
 
         void showTimeEdit(size_t index, float current_time);
@@ -81,7 +86,6 @@ namespace lfs::vis::gui {
 
         void processInput(const lfs::vis::PanelInputState& input);
         void render(int screen_w, int screen_h);
-        void compositeToScreen(int screen_w, int screen_h) const;
         void destroyGraphicsResources();
         void reloadResources();
 
@@ -100,6 +104,8 @@ namespace lfs::vis::gui {
         [[nodiscard]] std::optional<EditResult> consumeFocalEdit();
 
     private:
+        friend class lfs::vis::SequencerFrameDemandTest_ApplyCurrentViewRecordsHistory_Test;
+        void syncInputOwnership();
         void initContext();
         [[nodiscard]] bool ensureContextReady();
         void syncTheme();

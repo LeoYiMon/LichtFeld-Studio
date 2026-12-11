@@ -7,6 +7,7 @@ from importlib import import_module
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 import sys
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -24,7 +25,7 @@ class _HandleStub:
 
 def _make_splat_node(node_type, name, visible_count):
     splat = SimpleNamespace(visible_count=lambda: visible_count)
-    return SimpleNamespace(type=node_type, name=name, splat_data=lambda: splat)
+    return SimpleNamespace(type=node_type, name=name, id=0, parent_id=-1, splat_data=lambda: splat)
 
 
 def _install_lf_stub(monkeypatch):
@@ -38,7 +39,7 @@ def _install_lf_stub(monkeypatch):
     )
     panel_height_mode = SimpleNamespace(FILL="fill", CONTENT="content")
     panel_option = SimpleNamespace(DEFAULT_CLOSED="DEFAULT_CLOSED", HIDE_HEADER="HIDE_HEADER")
-    node_type = IntEnum("NodeType", {"SPLAT": 20})
+    node_type = IntEnum("NodeType", {"SPLAT": 20, "PLY_SEQUENCE": 21})
 
     state = SimpleNamespace(
         selected_name="",
@@ -54,6 +55,19 @@ def _install_lf_stub(monkeypatch):
     class _SceneStub:
         def get_node(self, name):
             return state.nodes.get(name)
+
+        def get_node_by_id(self, node_id):
+            return state.nodes.get(node_id)
+
+        def is_node_effectively_visible(self, node_id):
+            node = self.get_node_by_id(node_id)
+            return node is None or (
+                node.visible and self.is_node_effectively_visible(node.parent_id))
+
+        def get_visible_nodes(self):
+            return [node for key, node in state.nodes.items()
+                    if isinstance(key, int) and node.type == node_type.SPLAT
+                    and self.is_node_effectively_visible(key)]
 
     lf_stub = ModuleType("lichtfeld")
     lf_stub.scene = SimpleNamespace(NodeType=node_type)
@@ -91,17 +105,17 @@ def rendering_panel_module(monkeypatch):
     if str(source_python) not in sys.path:
         sys.path.insert(0, str(source_python))
 
-    sys.modules.pop("lfs_plugins.rendering_panel", None)
+    sys.modules.pop("lfs_plugins.splat_simplify_panel", None)
     sys.modules.pop("lfs_plugins.scrub_fields", None)
     sys.modules.pop("lfs_plugins", None)
     state = _install_lf_stub(monkeypatch)
-    module = import_module("lfs_plugins.rendering_panel")
+    module = import_module("lfs_plugins.splat_simplify_panel")
     return module, state
 
 
 def test_rendering_panel_simplify_tracks_selected_splat_and_applies(rendering_panel_module):
     module, state = rendering_panel_module
-    panel = module.RenderingPanel()
+    panel = module.SplatSimplifyPanel()
     panel._handle = _HandleStub()
     state.selected_name = "Patio"
     state.nodes["Patio"] = _make_splat_node(module.lf.scene.NodeType.SPLAT, "Patio", 608_640)
@@ -143,7 +157,7 @@ def test_rendering_panel_simplify_tracks_selected_splat_and_applies(rendering_pa
 
 def test_rendering_panel_simplify_target_input_clamps_when_source_changes(rendering_panel_module):
     module, state = rendering_panel_module
-    panel = module.RenderingPanel()
+    panel = module.SplatSimplifyPanel()
     panel._handle = _HandleStub()
 
     state.selected_name = "Large"
@@ -166,7 +180,7 @@ def test_rendering_panel_simplify_target_input_clamps_when_source_changes(render
 
 def test_rendering_panel_simplify_lod_base_defaults_to_2_when_source_appears(rendering_panel_module):
     module, state = rendering_panel_module
-    panel = module.RenderingPanel()
+    panel = module.SplatSimplifyPanel()
     panel._handle = _HandleStub()
 
     assert panel._refresh_simplify_source(force=True) is True
@@ -180,7 +194,7 @@ def test_rendering_panel_simplify_lod_base_defaults_to_2_when_source_appears(ren
 
 def test_rendering_panel_simplify_progress_and_cancel_update_retained_state(rendering_panel_module):
     module, state = rendering_panel_module
-    panel = module.RenderingPanel()
+    panel = module.SplatSimplifyPanel()
     panel._handle = _HandleStub()
 
     state.active = True
@@ -197,6 +211,7 @@ def test_rendering_panel_simplify_progress_and_cancel_update_retained_state(rend
     assert panel._handle.dirty_fields == [
         "simplify_can_apply",
         "simplify_show_progress",
+        "simplify_cancel_tooltip",
         "simplify_progress_value",
         "simplify_progress_pct",
         "simplify_progress_stage",
@@ -210,7 +225,7 @@ def test_rendering_panel_simplify_progress_and_cancel_update_retained_state(rend
 
 def test_rendering_panel_simplify_prefers_native_store_progress(rendering_panel_module, monkeypatch):
     module, state = rendering_panel_module
-    panel = module.RenderingPanel()
+    panel = module.SplatSimplifyPanel()
     panel._handle = _HandleStub()
     state.active = False
     state.progress = 0.0
@@ -235,3 +250,80 @@ def test_rendering_panel_simplify_prefers_native_store_progress(rendering_panel_
     assert panel._simplify_progress_value == "0.875"
     assert panel._simplify_progress_stage == "Native simplify"
     assert panel._simplify_error_text == "native error"
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_simplify_window_close_is_available_without_source(rendering_panel_module, monkeypatch, active):
+    module, state = rendering_panel_module
+    panel = module.SplatSimplifyPanel()
+    state.active = active
+    listeners, enabled_calls = {}, []
+    close = SimpleNamespace(add_event_listener=lambda event, handler: listeners.update({event: handler}))
+    doc = SimpleNamespace(get_element_by_id=lambda element_id: close if element_id == "close-btn" else None,
+                          add_event_listener=lambda *_: None, set_attribute=lambda *_: None,
+                          has_attribute=lambda *_: False)
+    monkeypatch.setattr(module.lf.ui, "set_panel_enabled", lambda *args: enabled_calls.append(args), raising=False)
+    monkeypatch.setattr(panel._scrub_fields, "mount", lambda _doc: None)
+    panel._reactive_binding = SimpleNamespace(
+        set_handle=lambda _handle: panel._reactive_binding,
+        watch=lambda *args, **kwargs: None,
+    )
+    panel.on_mount(doc)
+    assert panel._simplify_source_name == ""
+    assert not panel._can_run_simplify()
+    listeners["click"](None)
+    assert enabled_calls == [("lfs.splat_simplify", False)]
+    assert state.cancel_calls == 0
+
+
+def test_simplify_uses_standard_floating_window_chrome():
+    resources = Path(__file__).resolve().parents[2] / "src/visualizer/gui/rmlui/resources"
+    root = ET.parse(resources / "splat_simplify.rml").getroot()
+    assert root.find("body").get("template") == "floating-window"
+    assert root.find("head/link[@type='text/template']").get("href") == "floating_window.rml"
+    template = ET.parse(resources / "floating_window.rml").getroot()
+    assert template.find(".//*[@id='close-btn']") is not None
+    cancel = root.find("body/div[@class='rendering-simplify-actions']/button[@data-event-click='simplify_cancel()']")
+    assert cancel is not None
+    assert "data-attrif-disabled" not in cancel.attrib
+
+
+def test_simplify_cancel_closes_idle_window_without_cancelling_job(rendering_panel_module, monkeypatch):
+    module, state = rendering_panel_module
+    panel = module.SplatSimplifyPanel()
+    enabled_calls = []
+    monkeypatch.setattr(module.lf.ui, "set_panel_enabled", lambda *args: enabled_calls.append(args), raising=False)
+    panel._on_simplify_cancel()
+    assert enabled_calls == [("lfs.splat_simplify", False)]
+    assert state.cancel_calls == 0
+
+
+def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
+    module, state = rendering_panel_module
+    from lichtfeld import scene
+    state.selected_name = "Sequence"
+    state.nodes["Sequence"] = SimpleNamespace(
+        type=scene.NodeType.PLY_SEQUENCE, visible=True, id=3, parent_id=-1)
+    state.nodes[3] = state.nodes['Sequence']
+    state.nodes[1] = _make_splat_node(scene.NodeType.SPLAT, "hidden", 100)
+    state.nodes[1].visible = False
+    state.nodes[2] = _make_splat_node(scene.NodeType.SPLAT, "displayed", 200)
+    state.nodes[2].visible = True
+    for frame_id in (1, 2):
+        state.nodes[frame_id].id = frame_id
+        state.nodes[frame_id].parent_id = 3
+        state.nodes[state.nodes[frame_id].name] = state.nodes[frame_id]
+    panel = module.SplatSimplifyPanel()
+    panel._refresh_simplify_source(force=True)
+    panel._start_simplify()
+    assert panel._simplify_source_name == "displayed"
+    assert state.simplify_calls[0][0] == "Sequence"
+
+    state.selected_name = "hidden"
+    panel._refresh_simplify_source(force=True)
+    assert not panel._can_run_simplify()
+
+    state.selected_name = "Sequence"
+    state.nodes[3].visible = False
+    panel._refresh_simplify_source(force=True)
+    assert not panel._can_run_simplify()

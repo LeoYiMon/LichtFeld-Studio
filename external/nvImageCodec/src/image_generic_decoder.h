@@ -26,8 +26,10 @@ namespace nvimgcodec {
 
     class ImageGenericDecoder : public ImageGenericCodec<ImageGenericDecoder, IImageDecoderFactory, IImageDecoder> {
     public:
-        explicit ImageGenericDecoder(
-            ILogger* logger, ICodecRegistry* codec_registry, const nvimgcodecExecutionParams_t* exec_params, const char* options = nullptr)
+        ImageGenericDecoder(ILogger* logger,
+                            ICodecRegistry* codec_registry,
+                            const nvimgcodecExecutionParams_t* exec_params,
+                            const char* options = nullptr)
             : Base(logger, codec_registry, exec_params, options) {}
 
         ~ImageGenericDecoder() override = default;
@@ -50,13 +52,7 @@ namespace nvimgcodec {
             return name;
         };
 
-        static size_t getProcessorCount(ICodec* codec) {
-            return codec->getDecodersNum();
-        }
-
-        static IImageDecoderFactory* getFactory(ICodec* codec, int i) {
-            return codec->getDecoderFactory(i);
-        }
+        static std::vector<IImageDecoderFactory*> getFactories(ICodec* codec) { return codec->getDecoderFactories(); }
 
         static std::string getId(Factory* factory) {
             return factory->getDecoderId();
@@ -75,18 +71,12 @@ namespace nvimgcodec {
             return processor->getMiniBatchSize();
         }
 
-        static int getProcessorsNum(ICodec* codec) {
-            return codec->getDecodersNum();
-        }
-
         void sortSamples();
         nvimgcodecProcessingStatus_t canProcessImpl(Entry& sample, ProcessorEntry* processor, int tid) noexcept;
         bool processImpl(Entry& sample, int tid) noexcept;
         bool processBatchImpl(ProcessorEntry& processor) noexcept;
         bool allocateTempBuffers(Entry& sample, int tid);
         void copyToOutputBuffer(const nvimgcodecImageInfo_t& output_info, const nvimgcodecImageInfo_t& info, int tid);
-
-        const nvimgcodecDecodeParams_t* curr_params_ = nullptr;
 
         // to sort
         std::vector<uint8_t> subsampling_score_;

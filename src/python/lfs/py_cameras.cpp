@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "py_cameras.hpp"
+#include "io/cache_image_loader.hpp"
 #include "rendering/coordinate_conventions.hpp"
 
 #include "python_compat.hpp"
@@ -57,6 +58,25 @@ namespace {
         return radians * RAD_TO_DEG;
     }
 
+    // lichtfeld imported without the application has no image loader; images, masks and depth maps of a
+    // loaded dataset all go through it, so install the application's cached loader on first use.
+    void ensure_image_loader() {
+        if (lfs::core::has_image_loader()) {
+            return;
+        }
+        lfs::io::CacheLoader::getInstance(false);
+        lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& params) {
+            return lfs::io::CacheLoader::getInstance().load_cached_image(
+                params.path,
+                {.resize_factor = params.resize_factor,
+                 .max_width = params.max_width,
+                 .cuda_stream = params.stream,
+                 .output_uint8 = params.output_uint8,
+                 .skip_blob_cache = params.skip_blob_cache,
+                 .mask_grayscale = params.mask_grayscale});
+        });
+    }
+
     void warn_deprecated_camera_property(const std::string_view property,
                                          const std::string_view guidance) {
         const std::string message = std::format(
@@ -95,6 +115,7 @@ namespace lfs::python {
     std::string PyCamera::depth_path() const { return lfs::core::path_to_utf8(cam_->depth_path()); }
     bool PyCamera::has_mask() const { return cam_->has_mask(); }
     bool PyCamera::has_depth() const { return cam_->has_depth(); }
+    bool PyCamera::has_image() const { return cam_->has_image(); }
     int PyCamera::uid() const { return cam_->uid(); }
 
     PyTensor PyCamera::rotation() const {
@@ -105,7 +126,7 @@ namespace lfs::python {
         return PyTensor(tensor_from_vec3(visualizer_pose_from_camera(*cam_).translation).cuda(), true);
     }
 
-    PyTensor PyCamera::K() const { return PyTensor(cam_->K(), true); }
+    PyTensor PyCamera::K() const { return PyTensor(cam_->K().squeeze(0), true); }
 
     PyTensor PyCamera::view_matrix() const {
         const auto pose = visualizer_pose_from_camera(*cam_);
@@ -144,19 +165,26 @@ namespace lfs::python {
     }
 
     PyTensor PyCamera::load_image(int resize_factor, int max_width, const bool output_uint8) {
+        ensure_image_loader();
         return PyTensor(cam_->load_and_get_image(resize_factor, max_width, output_uint8), true);
     }
 
-    PyTensor PyCamera::load_mask(int resize_factor, int max_width, bool invert, float threshold) {
+    std::optional<PyTensor> PyCamera::load_mask(int resize_factor, int max_width, bool invert, float threshold) {
+        if (!cam_->has_mask())
+            return std::nullopt;
+        ensure_image_loader();
         return PyTensor(cam_->load_and_get_mask(resize_factor, max_width, invert, threshold), true);
     }
 
-    PyTensor PyCamera::load_depth(int resize_factor, int max_width) {
+    std::optional<PyTensor> PyCamera::load_depth(int resize_factor, int max_width) {
+        if (!cam_->has_depth())
+            return std::nullopt;
+        ensure_image_loader();
         return PyTensor(cam_->load_and_get_depth(resize_factor, max_width), true);
     }
 
-    core::Camera* PyCamera::camera() { return cam_; }
-    const core::Camera* PyCamera::camera() const { return cam_; }
+    core::Camera* PyCamera::camera() { return cam_.get(); }
+    const core::Camera* PyCamera::camera() const { return cam_.get(); }
 
     void register_cameras(nb::module_& m) {
         // Camera class
@@ -179,6 +207,7 @@ namespace lfs::python {
             .def_prop_ro("depth_path", &PyCamera::depth_path, "Full path to depth map file")
             .def_prop_ro("has_mask", &PyCamera::has_mask, "Whether a mask file exists")
             .def_prop_ro("has_depth", &PyCamera::has_depth, "Whether a depth map file exists")
+            .def_prop_ro("has_image", &PyCamera::has_image, "Whether the bound dataset image file exists")
             .def_prop_ro("uid", &PyCamera::uid, "Unique camera identifier")
             // Visualizer-space camera pose, directly compatible with render_view().
             .def_prop_ro("rotation", &PyCamera::rotation,
@@ -204,10 +233,10 @@ namespace lfs::python {
             .def("load_mask", &PyCamera::load_mask,
                  nb::arg("resize_factor") = 1, nb::arg("max_width") = 0,
                  nb::arg("invert") = false, nb::arg("threshold") = 0.5f,
-                 "Load mask as tensor [1, H, W] on CUDA")
+                 "Load mask as tensor [1, H, W] on CUDA, or None if the camera has no mask")
             .def("load_depth", &PyCamera::load_depth,
                  nb::arg("resize_factor") = 1, nb::arg("max_width") = 0,
-                 "Load depth map as tensor [H, W] on CUDA");
+                 "Load depth map as tensor [H, W] on CUDA, or None if the camera has no depth map");
 
         // CameraDataset class
         nb::class_<PyCameraDataset>(m, "CameraDataset")

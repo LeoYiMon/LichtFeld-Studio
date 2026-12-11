@@ -35,6 +35,11 @@ namespace lfs::vis::op {
         EllipsoidSet,
         EllipsoidFit,
         EllipsoidReset,
+        CropPolygonDraw,
+        CropPolygonSet,
+
+        ScaleDistancePickPoint,
+        ModelAlignment,
 
         _Count
     };
@@ -46,6 +51,7 @@ namespace lfs::vis::op {
         Scale,
         Mirror,
         Align,
+        ScaleDistance,
 
         _Count
     };

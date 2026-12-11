@@ -3,23 +3,18 @@
 """Export panel for exporting scene nodes."""
 
 import html
-from pathlib import Path
+import math
+from _lfs_path_io import Path
 from typing import Set
 from enum import IntEnum
 
 import lichtfeld as lf
 from . import rml_widgets
 from .scrub_fields import ScrubFieldController, ScrubFieldSpec
+from .default_reset import LabelDefaultReset, values_match
 from .types import Panel
+from .panels import panel_class
 from .ui import RuntimeState, native_value as _native_store_value
-
-# Asset Manager integration (optional)
-try:
-    from .asset_manager_integration import register_catalog_asset_path
-
-    ASSET_MANAGER_AVAILABLE = True
-except ImportError:
-    ASSET_MANAGER_AVAILABLE = False
 
 __lfs_panel_classes__ = ["ExportPanel"]
 __lfs_panel_ids__ = ["lfs.export"]
@@ -34,23 +29,38 @@ class ExportFormat(IntEnum):
     NUREC_USDZ = 5
     RAD = 6
     COLMAP = 7
+    SSOG = 8
+    GLB = 13
+    TRIGSBIN = 14
+    ASOG = 15
 
 
 FORMAT_INFO = (
-    (ExportFormat.PLY, "export.format.ply_standard"),
-    (ExportFormat.SOG, "export.format.sog_supersplat"),
-    (ExportFormat.SPZ, "export.format.spz_niantic"),
-    (ExportFormat.RAD, "export.format.rad_random_access"),
-    (ExportFormat.USD, "export.format.usd_openusd"),
-    (ExportFormat.NUREC_USDZ, "export.format.usdz_nurec"),
-    (ExportFormat.HTML_VIEWER, "export.format.html_viewer"),
-    (ExportFormat.COLMAP, "export.format.colmap_sparse"),
+    (ExportFormat.PLY, "export.format.ply_standard", "export_dialog.format_description.ply"),
+    (ExportFormat.SOG, "export.format.sog_supersplat", "export_dialog.format_description.sog"),
+    (ExportFormat.SSOG, "export.format.ssog", "export_dialog.format_description.ssog"),
+    (ExportFormat.SPZ, "export.format.spz_niantic", "export_dialog.format_description.spz"),
+    (ExportFormat.GLB, "export.format.glb_gltf", "export_dialog.format_description.glb"),
+    (ExportFormat.TRIGSBIN, "export.format.trigsbin", "export_dialog.format_description.trigsbin"),
+    (ExportFormat.ASOG, "export.format.asog", "export_dialog.format_description.asog"),
+    (ExportFormat.RAD, "export.format.rad_random_access", "export_dialog.format_description.rad"),
+    (ExportFormat.USD, "export.format.usd_openusd", "export_dialog.format_description.usd"),
+    (ExportFormat.NUREC_USDZ, "export.format.usdz_nurec", "export_dialog.format_description.nurec_usdz"),
+    (ExportFormat.HTML_VIEWER, "export.format.html_viewer", "export_dialog.format_description.html_viewer"),
+    (ExportFormat.COLMAP, "export.format.colmap_sparse", "export_dialog.format_description.colmap"),
 )
+
+_FORMAT_LABEL_KEYS = {fmt: label_key for fmt, label_key, _desc_key in FORMAT_INFO}
+FORMAT_DESCRIPTION_KEYS = {fmt: desc_key for fmt, _label_key, desc_key in FORMAT_INFO}
 
 EXPORT_PROGRESS_FORMAT_NAMES = {
     ExportFormat.PLY: "PLY",
     ExportFormat.SOG: "SOG",
+    ExportFormat.SSOG: "SSOG",
     ExportFormat.SPZ: "SPZ",
+    ExportFormat.GLB: "GLB",
+    ExportFormat.TRIGSBIN: "TRiGS",
+    ExportFormat.ASOG: "ASOG",
     ExportFormat.HTML_VIEWER: "HTML",
     ExportFormat.USD: "USD",
     ExportFormat.NUREC_USDZ: "USDZ",
@@ -71,15 +81,25 @@ def _progress_format_name(fmt):
     return EXPORT_PROGRESS_FORMAT_NAMES.get(fmt, "file")
 
 
+def _exported_count(node):
+    """Splats the export writes: soft-deleted rows are left out."""
+    try:
+        splat = node.splat_data()
+    except Exception:
+        splat = None
+    if splat is None:
+        return int(node.gaussian_count)
+    return int(splat.visible_count())
+
+
+SSOG_DEFAULTS = {
+    "lod_levels": 4, "lod_ratio": 0.5, "chunk_count_k": 512,
+    "chunk_extent": 16.0, "chunk_min_k": 8, "kmeans_iterations": 10,
+}
+
+
+@panel_class("export")
 class ExportPanel(Panel):
-    id = "lfs.export"
-    label = "Export"
-    space = lf.ui.PanelSpace.FLOATING
-    order = 10
-    template = "rmlui/export_panel.rml"
-    height_mode = lf.ui.PanelHeightMode.CONTENT
-    size = (320, 0)
-    update_policy = "dirty"
 
     def __init__(self):
         self._format = ExportFormat.PLY
@@ -87,17 +107,26 @@ class ExportPanel(Panel):
         self._max_export_sh_degree = 3
         self._export_sh_degree = 3
         self._pinned_sh_degree = True
+        self._ssog_folder_name = ""
+        self._ssog_bundle = True
+        self._ssog_settings = SSOG_DEFAULTS.copy()
+        self._export_error_text = None
+        self._selected_temporal = False
+        self._temporal_needs_fps = False
+        self._temporal_settings = dict.fromkeys(("output_fps", "motion_tolerance", "opacity_tolerance"), "")
+        self._spz_version = 4  # SPZ container: 4 (zstd) or 3 (legacy gzip)
         self._selection_seeded = False
         self._handle = None
         self._last_node_key = None
         self._last_colmap_key = None
-        self._last_colmap_source_path = ""
         self._last_lang = ""
         self._exporting = False
         self._last_progress = -1.0
         self._progress_value = "0"
         self._has_models = False
+        self._show_new_project = False
         self._cached_export_state = {}
+        self._default_reset = LabelDefaultReset(self._reset_default, self._apply_reset)
         self._scrub_fields = ScrubFieldController(
             SCRUB_FIELD_DEFS,
             self._get_scrub_value,
@@ -106,12 +135,34 @@ class ExportPanel(Panel):
         # RAD export settings
         self._rad_flip_y = False  # Y-flip checkbox (off by default)
         self._rad_streamable = True
+        self._include_provenance = True
         self._doc = None  # Document reference for DOM access
-        self._last_export_path = None  # Track last export path for Asset Manager
-        self._last_export_format = None  # Track last export format for Asset Manager
         self._reactive_unsubscribers = []
 
     # ── Data model ────────────────────────────────────────────
+
+    def _reset_default(self, prop):
+        if self._exporting:
+            return None
+        return {"sh_degree": self._max_export_sh_degree, "spz_version": 4, **SSOG_DEFAULTS}.get(prop)
+
+    def _apply_reset(self, prop, value):
+        if self._reset_default(prop) is None:
+            return False
+        self._scrub_fields.prepare_reset(prop)
+        if prop == "sh_degree":
+            self._set_sh_degree(value)
+            current = self._export_sh_degree
+        elif prop == "spz_version":
+            self._set_spz_version(value)
+            current = self._spz_version
+        elif prop in SSOG_DEFAULTS:
+            self._set_ssog_setting(prop, value)
+            current = self._ssog_settings[prop]
+        else:
+            return False
+        self._scrub_fields.sync_all()
+        return values_match(current, value)
 
     def on_bind_model(self, ctx):
         model = ctx.create_data_model("export")
@@ -120,17 +171,42 @@ class ExportPanel(Panel):
 
         model.bind_func("panel_label", lambda: lf.ui.tr("export.export"))
         model.bind_func("export_label", self._get_export_label)
+        model.bind_func("selected_format_label", lambda: lf.ui.tr(_FORMAT_LABEL_KEYS[self._format]))
+        model.bind_func("selected_format_description", lambda: lf.ui.tr(FORMAT_DESCRIPTION_KEYS[self._format]))
+        model.bind_func("show_splat_settings", lambda: self._has_models and self._format != ExportFormat.COLMAP)
+        model.bind_func("hide_export_error", lambda: not self._display_export_error())
         model.bind_func("show_no_models", lambda: not self._has_models)
+        model.bind_func("show_new_project", lambda: self._show_new_project)
         model.bind_func("show_model_selection", lambda: self._format != ExportFormat.COLMAP)
         model.bind_func("show_sh_degree", lambda: self._format != ExportFormat.COLMAP)
-        model.bind_func("export_error_text", self._get_export_error_text)
-        model.bind_func("can_export", self._can_export)
+        model.bind_func("show_ssog_settings", lambda: self._format == ExportFormat.SSOG)
+        model.bind_func("ssog_bundle", lambda: self._ssog_bundle)
+        model.bind_event("toggle_ssog_bundle", self._on_toggle_ssog_bundle)
+        model.bind_func("show_ssog_folder", lambda: not self._ssog_bundle)
+        model.bind("ssog_folder_name", self._get_ssog_folder_name, self._set_ssog_folder_name)
+        for field in self._ssog_settings:
+            model.bind(field, lambda f=field: str(self._ssog_settings[f]),
+                       lambda value, f=field: self._set_ssog_setting(f, value))
+        model.bind_func("show_temporal_motion", lambda: self._show_temporal_setting("motion_tolerance"))
+        model.bind_func("show_temporal_fps", lambda: self._show_temporal_setting("output_fps"))
+        model.bind_func("show_temporal_opacity", lambda: self._show_temporal_setting("opacity_tolerance"))
+        for field in self._temporal_settings:
+            model.bind(field, lambda f=field: self._temporal_settings[f],
+                       lambda value, f=field: self._set_temporal_setting(f, value))
+        model.bind_func("show_spz_version", lambda: self._format == ExportFormat.SPZ)
+        model.bind_func("export_error_text", self._display_export_error)
+        model.bind_func("can_export", lambda: not self._bound_export_error())
         model.bind_func("progress_value", lambda: self._progress_value)
 
         model.bind(
             "sh_degree",
             lambda: str(self._export_sh_degree),
             self._set_sh_degree,
+        )
+        model.bind(
+            "spz_version",
+            lambda: str(self._spz_version),
+            self._set_spz_version,
         )
 
         model.bind_func("show_form", lambda: not self._exporting)
@@ -148,13 +224,52 @@ class ExportPanel(Panel):
             self._set_rad_export_mode,
         )
         model.bind_event("toggle_rad_flip_y", self._on_toggle_rad_flip_y)
+        model.bind_func("include_provenance", lambda: self._include_provenance)
+        model.bind_func("show_include_provenance", self._show_include_provenance)
+        model.bind_event("toggle_include_provenance", self._on_toggle_include_provenance)
 
+        model.bind_event("do_import_splat", self._on_import_splat)
+        model.bind_event("do_new_project", self._on_new_project)
         model.bind_event("do_cancel", self._on_cancel)
         model.bind_event("do_cancel_export", self._on_cancel_export)
         model.bind_record_list("formats")
         model.bind_record_list("models")
 
         self._handle = model.get_handle()
+
+    def _on_toggle_ssog_bundle(self, _handle, _ev, _args):
+        self._set_ssog_bundle(not self._ssog_bundle)
+
+    def _set_ssog_bundle(self, value):
+        self._ssog_bundle = bool(value)
+        self._dirty_model("ssog_bundle", "show_ssog_folder", "can_export", "export_error_text")
+
+    def _get_ssog_folder_name(self):
+        if self._ssog_folder_name:
+            return self._ssog_folder_name
+        names = self._get_selected_node_names()
+        return f"{names[0]}_ssog" if names else "scene_ssog"
+
+    def _set_ssog_folder_name(self, value):
+        self._ssog_folder_name = str(value).strip()
+        self._dirty_model("ssog_folder_name", "can_export", "export_error_text")
+
+    def _valid_ssog_folder_name(self):
+        name = self._get_ssog_folder_name()
+        return bool(name) and name not in {".", ".."} and not any(c in name for c in '/\\:')
+
+    def _set_ssog_setting(self, field, value):
+        bounds = {
+            "lod_levels": (int, 1, 8), "lod_ratio": (float, 0.1, 0.9),
+            "chunk_count_k": (int, 1, 2147483), "chunk_extent": (float, 0.01, 1e6),
+            "chunk_min_k": (int, 0, 2147483), "kmeans_iterations": (int, 1, 1000),
+        }
+        cast, low, high = bounds[field]
+        try:
+            self._ssog_settings[field] = cast(max(low, min(high, float(value))))
+        except (ValueError, TypeError, OverflowError):
+            return
+        self._dirty_model(field)
 
     def _set_sh_degree(self, v):
         try:
@@ -216,12 +331,33 @@ class ExportPanel(Panel):
         self._rad_flip_y = not self._rad_flip_y
         self._dirty_model("rad_flip_y")
 
+    def _show_include_provenance(self):
+        if self._format == ExportFormat.COLMAP:
+            return False
+        if self._format == ExportFormat.GLB or (self._format == ExportFormat.SPZ and self._spz_version == 3):
+            return False
+        return True
+
+    def _on_toggle_include_provenance(self, _handle, _ev, _args):
+        self._include_provenance = not self._include_provenance
+        self._dirty_model("include_provenance")
+
     def _set_rad_export_mode(self, value):
         streamable = str(value) != "non_stream"
         if streamable == self._rad_streamable:
             return
         self._rad_streamable = streamable
         self._dirty_model("rad_export_mode")
+
+    def _set_spz_version(self, value):
+        try:
+            version = int(float(value))
+        except (ValueError, TypeError):
+            return
+        if version not in (3, 4) or version == self._spz_version:
+            return
+        self._spz_version = version
+        self._dirty_model("spz_version", "show_include_provenance")
 
     def _get_scrub_value(self, prop):
         del prop
@@ -236,12 +372,12 @@ class ExportPanel(Panel):
     def on_mount(self, doc):
         super().on_mount(doc)
         self._doc = doc
-        self._exporting = False
+        self._cached_export_state = self._export_state()
+        self._exporting = bool(self._cached_export_state.get("active", False))
         self._last_progress = -1.0
-        self._cached_export_state = {}
         self._selection_seeded = False
         self._last_node_key = None
-        self._last_colmap_source_path = ""
+        self._last_colmap_key = None
         self._last_lang = lf.ui.get_current_language()
 
         export_form = doc.get_element_by_id("export-form")
@@ -266,8 +402,11 @@ class ExportPanel(Panel):
             model_list.add_event_listener("click", self._on_model_toggle)
 
         self._rebuild_format_records()
-        self._rebuild_model_records(self._get_splat_nodes())
+        scene_nodes = self._scene_nodes()
+        self._update_new_project_visibility(scene_nodes)
+        self._rebuild_model_records(scene_nodes)
         self._scrub_fields.mount(doc)
+        self._default_reset.mount(doc)
         self._subscribe_reactive_state()
 
     def _subscribe_reactive_state(self):
@@ -291,7 +430,6 @@ class ExportPanel(Panel):
     def _request_scene_update(self):
         self._last_node_key = None
         self._last_colmap_key = None
-        self._last_colmap_source_path = ""
         self._request_reactive_update()
 
     def _request_reactive_update(self):
@@ -299,7 +437,9 @@ class ExportPanel(Panel):
             rml_widgets.request_model_update(self._handle)
 
     def on_update(self, doc):
-        if self._exporting:
+        # Drag export can start outside this panel. Opening it during that job
+        # must show progress directly, without exposing the manual export form.
+        if self._exporting or self._export_state().get("active", False):
             dirty = self._update_export_progress()
             dirty |= self._scrub_fields.sync_all()
             return dirty
@@ -312,6 +452,18 @@ class ExportPanel(Panel):
             return True
 
         dirty = False
+        requested = lf.ui.take_splat_export_request()
+        if requested:
+            self._selected_nodes = set(requested)
+            self._selection_seeded = True
+            self._pinned_sh_degree = True
+            self._last_node_key = None
+            if self._format == ExportFormat.COLMAP:
+                self._format = ExportFormat.PLY
+                self._rebuild_format_records()
+                self._dirty_model()
+            self._dirty_model("export_label", "can_export", "export_error_text")
+            dirty = True
         current_lang = lf.ui.get_current_language()
         if current_lang != self._last_lang:
             self._last_lang = current_lang
@@ -320,27 +472,23 @@ class ExportPanel(Panel):
             self._last_node_key = None
             dirty = True
 
-        nodes = self._get_splat_nodes()
-        node_key = tuple((n.name, n.gaussian_count) for n in nodes)
-        colmap_source_path = self._get_colmap_sparse_path_raw()
-
-        if colmap_source_path != self._last_colmap_source_path:
-            self._last_colmap_source_path = colmap_source_path
-            self._dirty_model("can_export", "export_error_text")
-            dirty = True
-
-        if self._sync_selection(nodes):
-            self._rebuild_model_records(nodes)
+        scene_nodes = self._scene_nodes()
+        dirty |= self._update_new_project_visibility(scene_nodes)
+        splat_nodes = [node for node in scene_nodes if self._is_exportable_splat(node)]
+        # Parentage is in the key so a regroup rebuilds once, and a quiet frame does not.
+        node_key = self._model_structure_key(scene_nodes)
+        if self._sync_selection(splat_nodes):
+            self._rebuild_model_records(scene_nodes)
             self._dirty_model("export_label", "can_export", "export_error_text")
             dirty = True
 
         if node_key != self._last_node_key:
             self._last_node_key = node_key
-            self._rebuild_model_records(nodes)
-            self._dirty_model("show_no_models", "can_export", "export_error_text")
+            self._rebuild_model_records(scene_nodes)
+            self._dirty_model("show_no_models", "show_splat_settings", "can_export", "export_error_text")
             dirty = True
 
-        colmap_key = (self._format, self._can_export_colmap())
+        colmap_key = (self._format, self._get_colmap_export_info(), self._can_export_colmap())
         if colmap_key != self._last_colmap_key:
             self._last_colmap_key = colmap_key
             self._dirty_model("can_export", "export_error_text")
@@ -352,7 +500,6 @@ class ExportPanel(Panel):
     def on_scene_changed(self, doc):
         self._last_node_key = None
         self._last_colmap_key = None
-        self._last_colmap_source_path = ""
 
     def on_unmount(self, doc):
         self._unsubscribe_reactive_state()
@@ -360,34 +507,42 @@ class ExportPanel(Panel):
         self._handle = None
         self._doc = None
         self._scrub_fields.unmount()
+        self._default_reset.unmount()
 
     # ── Helpers ──────────────────────────────────────────────
 
     def _dirty_model(self, *fields):
         if not self._handle:
             return
+        if not fields or "can_export" in fields or "export_error_text" in fields:
+            self._export_error_text = None
         if not fields:
             self._handle.dirty_all()
             return
+        if ("can_export" in fields or "export_error_text" in fields) and "hide_export_error" not in fields:
+            self._handle.dirty("hide_export_error")
         for field in fields:
             self._handle.dirty(field)
 
     def _get_export_label(self):
         tr = lf.ui.tr
-        if self._format == ExportFormat.COLMAP:
-            return tr("export.export")
-        if len(self._selected_nodes) > 1:
+        if self._format != ExportFormat.COLMAP and len(self._selected_nodes) > 1:
             return tr("export_dialog.export_merged")
-        return tr("export.export")
+        return tr("export_dialog.export_file")
 
-    def _get_colmap_sparse_path_raw(self):
+    def _get_colmap_export_info(self):
         try:
-            return lf.get_colmap_sparse_source_path() or ""
+            return lf.get_colmap_export_info()
         except Exception:
-            return ""
+            return None
+
+    def _get_colmap_export_extension(self):
+        info = self._get_colmap_export_info()
+        return info[1] if info is not None else "txt"
 
     def _get_colmap_suggested_export_path_raw(self):
-        source_path = self._get_colmap_sparse_path_raw()
+        info = self._get_colmap_export_info()
+        source_path = info[0] if info is not None else ""
         if not source_path:
             return ""
 
@@ -395,12 +550,6 @@ class ExportPanel(Panel):
         if path.parent.name == "sparse":
             return str(path.parent)
         return source_path
-
-    def _get_colmap_output_file_names(self):
-        source_path = Path(self._get_colmap_sparse_path_raw())
-        if (source_path / "cameras.bin").exists() and (source_path / "images.bin").exists():
-            return ("cameras.bin", "images.bin", "points3D.bin")
-        return ("cameras.txt", "images.txt", "points3D.txt")
 
     def _colmap_sparse_data_exists(self, folder):
         path = Path(folder)
@@ -416,15 +565,69 @@ class ExportPanel(Panel):
                 return True
         return False
 
+    def _show_temporal_setting(self, field):
+        if not self._selected_temporal:
+            return False
+        if field == "opacity_tolerance":
+            return self._format in (ExportFormat.PLY, ExportFormat.ASOG)
+        if field == "output_fps":
+            return self._temporal_needs_fps and self._format in (ExportFormat.TRIGSBIN, ExportFormat.ASOG)
+        return self._format in (ExportFormat.TRIGSBIN, ExportFormat.ASOG, ExportFormat.PLY)
+
+    def _set_temporal_setting(self, field, value):
+        self._temporal_settings[field] = str(value)
+        self._dirty_model("can_export", "export_error_text")
+
+    def _temporal_options(self):
+        options = {}
+        for field, text in self._temporal_settings.items():
+            if not self._show_temporal_setting(field) or not text.strip():
+                continue
+            try:
+                value = float(text)
+            except ValueError:
+                return None
+            if not math.isfinite(value):
+                return None
+            if field == "opacity_tolerance":
+                if not 0 <= value <= 1:
+                    return None
+            elif value <= 0:
+                return None
+            options[field] = value
+        return options
+
+    def _bound_export_error(self):
+        if self._export_error_text is None:
+            self._export_error_text = self._get_export_error_text()
+        return self._export_error_text
+
+    def _display_export_error(self):
+        if self._format != ExportFormat.COLMAP and not self._has_models:
+            return ""
+        return self._bound_export_error()
+
     def _get_export_error_text(self):
         tr = lf.ui.tr
         if self._format != ExportFormat.COLMAP:
-            return tr("export.select_at_least_one")
+            if not self._selected_nodes:
+                return tr("export.select_at_least_one")
+            options = self._temporal_options()
+            if options is None:
+                return tr("shader.invalid_value")
+            reason = lf.ui.temporal_splat_export_error(
+                int(self._format), self._get_selected_node_names(),
+                options.get("output_fps"), options.get("opacity_tolerance"))
+            if reason:
+                return reason
+            if self._format == ExportFormat.SSOG and not self._ssog_bundle and not self._valid_ssog_folder_name():
+                return tr("export_dialog.invalid_folder_name")
+            return ""
 
         try:
             if lf.ui.get_content_type() != "dataset":
                 return tr("export_dialog.colmap_requires_dataset")
-            if not self._get_colmap_sparse_path_raw():
+            if self._get_colmap_export_info() is None:
                 return tr("export_dialog.colmap_no_sparse")
             scene = lf.get_scene()
             if scene is None or int(getattr(scene, "active_camera_count", 0)) <= 0:
@@ -492,27 +695,190 @@ class ExportPanel(Panel):
             [
                 {
                     "index": str(int(fmt)),
-                    "label": tr(key),
+                    "label": tr(label_key),
+                    "description": tr(desc_key),
                     "selected": fmt == self._format,
                 }
-                for fmt, key in FORMAT_INFO
+                for fmt, label_key, desc_key in FORMAT_INFO
             ],
         )
 
+    def _scene_nodes(self):
+        try:
+            scene = lf.get_scene()
+            if scene is None:
+                return []
+            return list(scene.get_nodes())
+        except Exception:
+            return []
+
+    def _is_empty_scene(self, nodes):
+        return not nodes and lf.ui.get_content_type() == "empty"
+
+    def _update_new_project_visibility(self, nodes):
+        show_new_project = self._is_empty_scene(nodes)
+        if show_new_project == self._show_new_project:
+            return False
+        self._show_new_project = show_new_project
+        self._dirty_model("show_new_project")
+        return True
+
+    def _is_group_node(self, node):
+        return node.type == lf.scene.NodeType.GROUP
+
+    def _is_exportable_splat(self, node):
+        return node.type == lf.scene.NodeType.SPLAT and not node.read_only and int(node.gaussian_count) > 0
+
+    def _node_id(self, node):
+        value = getattr(node, "id", None)
+        return None if value is None else int(value)
+
+    def _parent_id(self, node):
+        value = getattr(node, "parent_id", -1)
+        return -1 if value is None else int(value)
+
+    def _child_ids(self, node):
+        return tuple(int(child) for child in (getattr(node, "children", ()) or ()))
+
+    def _indent(self, depth):
+        # Depth 0 keeps the row's 4dp left padding, so a scene with no group does not shift.
+        return f"{4 + depth * 12}dp"
+
+    def _splat_row(self, node, depth):
+        return {
+            "name": node.name,
+            "selected": node.name in self._selected_nodes,
+            "count_text": f"({_exported_count(node):,})",
+            "is_group": False,
+            "partial": False,
+            "indent": self._indent(depth),
+            "group_id": "",
+        }
+
+    def _group_id_text(self, node):
+        node_id = self._node_id(node)
+        return str(node_id) if node_id is not None else node.name
+
+    def _model_structure_key(self, nodes):
+        parts = []
+        for node in nodes:
+            is_group = self._is_group_node(node)
+            if not is_group and not self._is_exportable_splat(node):
+                continue
+            parts.append((
+                self._node_id(node), node.name, 1 if is_group else 0,
+                self._parent_id(node), int(node.gaussian_count), self._child_ids(node),
+            ))
+        return tuple(parts)
+
+    def _tree(self, nodes):
+        by_id = {}
+        for node in nodes:
+            node_id = self._node_id(node)
+            if node_id is not None:
+                by_id[node_id] = node
+        child_map = {node_id: [] for node_id in by_id}
+        for node in nodes:
+            node_id = self._node_id(node)
+            parent_id = self._parent_id(node)
+            if node_id is not None and parent_id in child_map:
+                child_map[parent_id].append(node)
+        for node_id, node in by_id.items():
+            child_ids = self._child_ids(node)
+            if not child_ids:
+                continue
+            seen = set()
+            ordered = []
+            for child_id in child_ids:
+                child = by_id.get(child_id)
+                if child is None or child_id in seen:
+                    continue
+                ordered.append(child)
+                seen.add(child_id)
+            for child in child_map[node_id]:
+                child_id = self._node_id(child)
+                if child_id not in seen:
+                    ordered.append(child)
+                    seen.add(child_id)
+            child_map[node_id] = ordered
+        roots = [
+            node for node in nodes
+            if self._node_id(node) is None or self._parent_id(node) not in by_id
+        ]
+        return child_map, roots
+
+    def _descendant_splats(self, node, child_map):
+        found = []
+
+        def walk(current):
+            if self._is_exportable_splat(current):
+                found.append(current)
+            for child in child_map.get(self._node_id(current), ()):
+                walk(child)
+
+        for child in child_map.get(self._node_id(node), ()):
+            walk(child)
+        return found
+
+    def _group_splat_names(self, group_id, nodes):
+        child_map, _roots = self._tree(nodes)
+        wanted = str(group_id)
+        for node in nodes:
+            if self._is_group_node(node) and self._group_id_text(node) == wanted:
+                return [splat.name for splat in self._descendant_splats(node, child_map)]
+        return []
+
+    def _model_rows(self, nodes):
+        if not any(self._is_group_node(node) for node in nodes):
+            return [self._splat_row(node, 0) for node in nodes if self._is_exportable_splat(node)]
+
+        child_map, roots = self._tree(nodes)
+        rows = []
+
+        def emit(node, depth):
+            if self._is_group_node(node):
+                splats = self._descendant_splats(node, child_map)
+                if not splats:
+                    return
+                chosen = sum(splat.name in self._selected_nodes for splat in splats)
+                rows.append({
+                    "name": node.name,
+                    "selected": chosen == len(splats),
+                    "partial": 0 < chosen < len(splats),
+                    "is_group": True,
+                    "count_text": f"({sum(_exported_count(splat) for splat in splats):,})",
+                    "indent": self._indent(depth),
+                    "group_id": self._group_id_text(node),
+                })
+                for child in child_map.get(self._node_id(node), ()):
+                    emit(child, depth + 1)
+                return
+            if self._is_exportable_splat(node):
+                rows.append(self._splat_row(node, depth))
+                return
+            for child in child_map.get(self._node_id(node), ()):
+                emit(child, depth)
+
+        for root in roots:
+            emit(root, 0)
+        return rows
+
     def _rebuild_model_records(self, nodes):
+        temporal_assets = [
+            data
+            for node in nodes if node.name in self._selected_nodes
+            for data in (node.splat_data(),)
+            if data is not None and data.is_temporal
+        ]
+        self._selected_temporal = bool(temporal_assets)
+        self._temporal_needs_fps = any(not data.has_temporal_frame_rate for data in temporal_assets)
+        self._dirty_model("show_temporal_motion", "show_temporal_fps", "show_temporal_opacity")
+        if self._format == ExportFormat.SSOG:
+            self._dirty_model("ssog_folder_name")
+        rows = self._model_rows(nodes)
         if self._handle:
-            self._handle.update_record_list(
-                "models",
-                [
-                    {
-                        "name": node.name,
-                        "selected": node.name in self._selected_nodes,
-                        "count_text": f"({node.gaussian_count})",
-                    }
-                    for node in nodes
-                ],
-            )
-        self._has_models = bool(nodes)
+            self._handle.update_record_list("models", rows)
+        self._has_models = any(not row["is_group"] for row in rows)
         self._refresh_sh_degree_bounds(nodes)
 
     # ── Event handlers ────────────────────────────────────────
@@ -535,14 +901,27 @@ class ExportPanel(Panel):
 
         self._format = new_format
         self._rebuild_format_records()
-        # Dirty RAD settings visibility when format changes
+        # Dirty format-dependent settings visibility when format changes
         self._dirty_model(
+            "selected_format_label",
+            "selected_format_description",
+            "show_splat_settings",
+            "show_ssog_settings",
+            "show_temporal_motion",
+            "show_temporal_fps",
+            "show_temporal_opacity",
+            "ssog_bundle",
+            "show_ssog_folder",
+            "ssog_folder_name",
             "show_rad_settings",
             "show_model_selection",
             "show_sh_degree",
+            "show_spz_version",
+            "show_include_provenance",
             "export_error_text",
             "rad_flip_y",
             "rad_export_mode",
+            "spz_version",
             "can_export",
             "export_label",
         )
@@ -552,34 +931,57 @@ class ExportPanel(Panel):
         if checkbox is None:
             return
 
-        if checkbox.has_attribute("checked"):
+        nodes = self._scene_nodes()
+        group_id = checkbox.get_attribute("data-group-id", "")
+        if group_id:
+            names = self._group_splat_names(group_id, nodes)
+            if checkbox.has_attribute("checked"):
+                self._selected_nodes.update(names)
+            else:
+                self._selected_nodes.difference_update(names)
+        elif checkbox.has_attribute("checked"):
             self._selected_nodes.add(node_name)
         else:
             self._selected_nodes.discard(node_name)
 
-        self._rebuild_model_records(self._get_splat_nodes())
+        self._rebuild_model_records(nodes)
         self._dirty_model("can_export", "export_label", "export_error_text")
 
     def _on_select_all(self, _ev):
-        nodes = self._get_splat_nodes()
-        self._selected_nodes = {node.name for node in nodes}
+        nodes = self._scene_nodes()
+        self._selected_nodes = {node.name for node in nodes if self._is_exportable_splat(node)}
         self._rebuild_model_records(nodes)
         self._dirty_model("can_export", "export_label", "export_error_text")
 
     def _on_select_none(self, _ev):
+        nodes = self._scene_nodes()
         self._selected_nodes.clear()
-        self._rebuild_model_records(self._get_splat_nodes())
+        self._rebuild_model_records(nodes)
         self._dirty_model("can_export", "export_label", "export_error_text")
 
     def _on_export(self, _handle, _ev, _args):
-        if not self._can_export():
-            return
         self._do_export()
 
     def _on_export_submit(self, ev):
-        if self._can_export():
-            self._do_export()
+        self._do_export()
         ev.stop_propagation()
+
+    def _on_import_splat(self, _handle, _ev, _args):
+        if self._has_models:
+            return
+
+        from .file_menu import ImportPlyOperator
+
+        ImportPlyOperator().execute(None)
+
+    def _on_new_project(self, _handle, _ev, _args):
+        if not self._is_empty_scene(self._scene_nodes()):
+            return
+
+        from .import_panels import open_new_project_panel
+
+        if open_new_project_panel():
+            lf.ui.set_panel_enabled("lfs.export", False)
 
     def _on_cancel(self, _handle, _ev, _args):
         if self._exporting:
@@ -593,26 +995,18 @@ class ExportPanel(Panel):
     # ── Export logic ──────────────────────────────────────────
 
     def _get_splat_nodes(self):
-        nodes = []
         try:
-            scene = lf.get_scene()
-            if scene is None:
-                return nodes
-            for node in scene.get_nodes():
-                if node.type == lf.scene.NodeType.SPLAT and node.gaussian_count > 0:
-                    nodes.append(node)
+            return [node for node in self._scene_nodes() if self._is_exportable_splat(node)]
         except Exception:
-            pass
-        return nodes
+            return []
 
     def _can_export_colmap(self):
         try:
             if lf.ui.get_content_type() != "dataset":
                 return False
             scene = lf.get_scene()
-            source_path = self._get_colmap_sparse_path_raw()
             return (
-                bool(source_path)
+                self._get_colmap_export_info() is not None
                 and scene is not None
                 and int(getattr(scene, "active_camera_count", 0)) > 0
             )
@@ -620,9 +1014,7 @@ class ExportPanel(Panel):
             return False
 
     def _can_export(self):
-        if self._format == ExportFormat.COLMAP:
-            return self._can_export_colmap()
-        return bool(self._selected_nodes)
+        return not self._get_export_error_text()
 
     def _get_selected_node_names(self):
         selected = []
@@ -632,12 +1024,25 @@ class ExportPanel(Panel):
         return selected
 
     def _get_save_path(self, default_name):
+        if self._format == ExportFormat.SSOG:
+            if self._ssog_bundle:
+                return lf.ui.save_ssog_file_dialog(default_name)
+            if not self._valid_ssog_folder_name():
+                return ""
+            parent = lf.ui.open_folder_dialog()
+            return str(Path(parent) / self._get_ssog_folder_name()) if parent else ""
         if self._format == ExportFormat.PLY:
             return lf.ui.save_ply_file_dialog(default_name)
         if self._format == ExportFormat.SOG:
             return lf.ui.save_sog_file_dialog(default_name)
         if self._format == ExportFormat.SPZ:
             return lf.ui.save_spz_file_dialog(default_name)
+        if self._format == ExportFormat.ASOG:
+            return lf.ui.save_asog_file_dialog(default_name)
+        if self._format == ExportFormat.TRIGSBIN:
+            return lf.ui.save_trigsbin_file_dialog(default_name)
+        if self._format == ExportFormat.GLB:
+            return lf.ui.save_glb_file_dialog(default_name)
         if self._format == ExportFormat.USD:
             return lf.ui.save_usd_file_dialog(default_name)
         if self._format == ExportFormat.NUREC_USDZ:
@@ -655,22 +1060,28 @@ class ExportPanel(Panel):
         return None
 
     def _confirm_colmap_overwrite(self, path, selected_nodes):
-        file_names = self._get_colmap_output_file_names()
-        file_list = f"{file_names[0]}, {file_names[1]}, and {file_names[2]}"
-        message = (
-            "COLMAP export will overwrite existing sparse reconstruction data in:\n"
-            f"{path}\n\n"
-            f"This writes {file_list}."
+        tr = lf.ui.tr
+        from .localization import safe_format
+
+        written_files = safe_format(
+            tr("export_dialog.colmap_writes_sparse"),
+            self._get_colmap_export_extension(),
         )
+        message = (
+            f"{tr('runtime.colmap_overwrite_message')}\n"
+            f"{path}\n\n"
+            f"{written_files}."
+        )
+        overwrite_label = tr("export.overwrite")
 
         def on_result(button_label):
-            if button_label == "Overwrite":
+            if button_label == overwrite_label:
                 self._start_export(path, selected_nodes)
 
         lf.ui.confirm_dialog(
-            "Export COLMAP sparse",
+            tr("export.format.colmap_sparse"),
             message,
-            ["Overwrite", "Cancel"],
+            [overwrite_label, tr("common.cancel")],
             on_result,
         )
 
@@ -680,10 +1091,29 @@ class ExportPanel(Panel):
             return
 
         selected_nodes = [] if self._format == ExportFormat.COLMAP else self._get_selected_node_names()
-        default_name = "colmap_sparse" if self._format == ExportFormat.COLMAP else selected_nodes[0]
+        if self._format == ExportFormat.COLMAP:
+            default_name = "colmap_sparse"
+        else:
+            default_name = selected_nodes[0]
+            try:
+                iteration = lf.trainer_current_iteration()
+                if iteration > 0:
+                    default_name = f"{default_name}_{iteration}"
+            except Exception:
+                pass
         path = self._get_save_path(default_name)
 
         if path:
+            if self._format == ExportFormat.SSOG and (Path(path) / "lod-meta.json").exists():
+                tr = lf.ui.tr
+                overwrite_label = tr("export.overwrite")
+                lf.ui.confirm_dialog(
+                    tr("export.format.ssog"),
+                    f"{tr('export_dialog.ssog_overwrite')}\n{path}",
+                    [overwrite_label, tr("common.cancel")],
+                    lambda reply: self._start_export(path, selected_nodes) if reply == overwrite_label else None,
+                )
+                return
             if self._format == ExportFormat.COLMAP:
                 if self._colmap_sparse_data_exists(path):
                     self._confirm_colmap_overwrite(path, selected_nodes)
@@ -693,18 +1123,13 @@ class ExportPanel(Panel):
 
     def _start_export(self, path, selected_nodes):
         if path:
-
-            # Store export info for Asset Manager registration
-            self._last_export_path = path
-            self._last_export_format = self._format
-
             self._exporting = True
             self._last_progress = -1.0
             self._progress_value = "0"
             self._cached_export_state = {
                 "active": True,
                 "progress": 0.0,
-                "stage": "Starting",
+                "stage": lf.ui.tr("runtime.task_starting"),
                 "format": _progress_format_name(self._format),
             }
             self._dirty_model(
@@ -724,6 +1149,10 @@ class ExportPanel(Panel):
                     self._export_sh_degree,
                     rad_flip_y=self._rad_flip_y,
                     rad_streamable=self._rad_streamable,
+                    spz_version=self._spz_version,
+                    include_provenance=self._include_provenance,
+                    **self._ssog_settings,
+                    **(self._temporal_options() or {}),
                 )
             finally:
                 self._request_reactive_update()
@@ -754,12 +1183,6 @@ class ExportPanel(Panel):
         if not state.get("active", False):
             self._exporting = False
             self._selection_seeded = False
-            # Register export with Asset Manager if successful
-            completed = state.get("stage") == "Complete" and not state.get("error")
-            if completed and self._last_export_path and self._last_export_format is not None:
-                self._register_export(self._last_export_path, self._last_export_format)
-            self._last_export_path = None
-            self._last_export_format = None
             self._last_progress = -1.0
             self._progress_value = "0"
             self._dirty_model(
@@ -798,47 +1221,3 @@ class ExportPanel(Panel):
             return True
 
         return False
-
-    def _format_to_asset_type(self, fmt: ExportFormat) -> str:
-        """Map ExportFormat to asset type string for Asset Manager."""
-        mapping = {
-            ExportFormat.PLY: "ply",
-            ExportFormat.SOG: "sog",
-            ExportFormat.SPZ: "spz",
-            ExportFormat.RAD: "rad",
-            ExportFormat.USD: "usd",
-            ExportFormat.NUREC_USDZ: "usdz",
-            ExportFormat.HTML_VIEWER: "html",
-            ExportFormat.COLMAP: "dataset",
-        }
-        return mapping.get(fmt, "unknown")
-
-    def _register_export(self, path: str, fmt: ExportFormat):
-        """Register exported file with Asset Manager catalog.
-
-        Called after successful export to add/update the asset in the catalog
-        and refresh the Asset Manager UI if open.
-
-        Args:
-            path: Output file path
-            fmt: Export format used
-        """
-        if not ASSET_MANAGER_AVAILABLE:
-            return
-
-        try:
-            # Determine asset type from format
-            asset_type = self._format_to_asset_type(fmt)
-
-            role = "trained_output" if lf.trainer_current_iteration() > 0 else "export"
-            register_catalog_asset_path(
-                path,
-                asset_type=asset_type,
-                role=role,
-                select=True,
-            )
-
-        except Exception:
-            # Asset Manager integration is non-intrusive
-            # Log error but don't fail the export
-            pass

@@ -4,6 +4,7 @@
 #include "core/error_envelope.hpp"
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/events.hpp"
+#include "core/training_progress_json.hpp"
 #include "tcp_publisher.hpp"
 
 #include <nlohmann/json.hpp>
@@ -14,6 +15,16 @@
 #include <optional>
 #include <thread>
 #include <vector>
+
+TEST(TcpPublisherTest, StaticAndTemporalProgressShareTheWireContract) {
+    lfs::core::events::state::TrainingProgress event{.iteration = 17, .loss = 0.25f, .num_gaussians = 32};
+    const nlohmann::json expected{{"iteration", 17}, {"loss", 0.25}, {"num_gaussians", 32}, {"is_refining", false}};
+    EXPECT_EQ(nlohmann::json(event), expected);
+    event.temporal = lfs::core::TemporalFrameSample{3, 24, 0.125};
+    auto sampled = expected;
+    sampled["temporal"] = {{"frame_index", 3}, {"frame_count", 24}, {"capture_seconds", 0.125}};
+    EXPECT_EQ(nlohmann::json(event), sampled);
+}
 
 TEST(TcpPublisherTest, ConcurrentEmittersStopAndDrainCleanly) {
     auto& bridge = lfs::event::EventBridge::instance();
@@ -98,7 +109,8 @@ TEST(TcpPublisherTest, TrainingCompletedGoldenWireMessage) {
             .domain = "CUDA",
             .message = "Out of GPU memory",
             .operation_id = 42,
-            .retryable = false}};
+            .retryable = false},
+        .error_message_key = "messages.err_distorted_images"};
 
     const nlohmann::json message = lfs::tcp::PublisherServer::wireMessageFor(event);
     EXPECT_EQ(message["command"], "event");
@@ -114,6 +126,8 @@ TEST(TcpPublisherTest, TrainingCompletedGoldenWireMessage) {
     EXPECT_EQ(data["error_info"]["code"], "ResourceExhausted");
     EXPECT_EQ(data["error_info"]["operation_id"].get<std::uint64_t>(), 42u);
     EXPECT_FALSE(data.contains("resource_exhausted"));
+    EXPECT_FALSE(data.contains("error_message_key"));
+    EXPECT_EQ(message.dump().find("messages.err_"), std::string::npos);
 
     const lfs::core::events::state::TrainingCompleted clean{
         .iteration = 7000,

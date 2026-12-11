@@ -6,11 +6,13 @@
 #include "training/kernels/depth_loss.hpp"
 
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -23,8 +25,7 @@ namespace lfs::training {
 
     using RawDepthAnchorMap = std::unordered_map<std::string, kernels::DepthAnchor>;
 
-    // Identifies the inputs a cached anchor set was fitted against. A mismatch
-    // (re-run SfM, regenerated depth, changed resize) forces a recompute.
+    // Identifies the geometry, camera data and depth files behind a cached fit.
     struct DepthAnchorFingerprint {
         std::uint64_t hash = 0;
         int version = 0;
@@ -35,11 +36,19 @@ namespace lfs::training {
     // Robust per-camera affine fit of each depth prior against the point cloud.
     // The GPU projection runs serially on the calling thread; the CPU RANSAC
     // fits drain on a worker pool and overlap the next camera's depth decode.
-    // Keyed by camera image_name; returns raw pre-aggregation anchors (both the
+    // Keyed by depthAnchorCameraKey; returns raw pre-aggregation anchors (both the
     // disparity and depth candidates), so the caller resolves the dataset prior.
     // The optional progress callback fires once per depth camera as it is
     // projected, with (done, total_depth_cameras).
+    // The camera's lens as the GPU projection models it; pinhole once undistortion is prepared.
+    [[nodiscard]] kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam);
+    [[nodiscard]] kernels::DepthCameraProjection photograph_projection(const lfs::core::Camera& cam);
+
+    [[nodiscard]] std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
+        const lfs::core::Camera& cam, int tile_x, int tile_y);
+
     using DepthAnchorProgress = std::function<void(std::size_t done, std::size_t total)>;
+    [[nodiscard]] std::string depthAnchorCameraKey(const lfs::core::Camera& camera);
     [[nodiscard]] RawDepthAnchorMap computeRawDepthAnchors(
         const lfs::core::Tensor& means,
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
@@ -47,13 +56,20 @@ namespace lfs::training {
         int max_width,
         const DepthAnchorProgress& progress = {});
 
-    // Fingerprints only the inputs that both producers (trainer, preprocess) see
-    // identically and that meaningfully change the fit: per-camera intrinsics,
-    // pose, and depth-file identity (size+mtime). Cloud subsample (max_cap) and
-    // prior resolution are deliberately excluded — the robust fit is invariant to
-    // them, and they differ between the two producers.
+    // Fingerprints the fit's seed geometry, camera observations, intrinsics,
+    // pose, and depth-file metadata and content. Startup only: the cloud is
+    // copied to the host once. Different cloud subsets conservatively miss.
+    [[nodiscard]] std::uint64_t computeAnchorSeedFingerprint(const lfs::core::Tensor& means);
     [[nodiscard]] DepthAnchorFingerprint computeAnchorFingerprint(
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+        std::uint64_t seed_fingerprint,
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const DepthAnchorProgress& progress = {});
+
+    [[nodiscard]] inline DepthAnchorFingerprint computeAnchorFingerprint(
+        const lfs::core::Tensor& means,
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+        return computeAnchorFingerprint(computeAnchorSeedFingerprint(means), cameras);
+    }
 
     // Sidecar lives next to the depth priors it aligns: derived from the shared
     // parent of the cameras' depth paths (handles depth/ vs depths/). Empty when
@@ -66,7 +82,7 @@ namespace lfs::training {
         const RawDepthAnchorMap& anchors,
         const DepthAnchorFingerprint& fingerprint);
 
-    [[nodiscard]] std::optional<RawDepthAnchorMap> readDepthAnchorSidecar(
+    [[nodiscard]] std::expected<RawDepthAnchorMap, std::string_view> readDepthAnchorSidecar(
         const std::filesystem::path& path,
         const DepthAnchorFingerprint& expected);
 

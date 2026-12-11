@@ -4,14 +4,26 @@
 
 #include "core/data_loading_service.hpp"
 #include "core/checkpoint_format.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
 #include "core/services.hpp"
+#include "gui/error_surface_types.hpp"
+#include "gui/gui_manager.hpp"
+#include "gui/rml_modal_overlay.hpp"
+#include "io/splat_path.hpp"
+#include "io/video/video_extensions.hpp"
 #include "scene/scene_manager.hpp"
+#include "visualizer_impl.hpp"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <format>
+#include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace lfs::vis {
     namespace {
@@ -29,6 +41,26 @@ namespace lfs::vis {
 
             return {};
         }
+        std::optional<float> readDropFps(const core::ModalResult& result) {
+            const auto fps = result.form_values.find("fps");
+            if (fps == result.form_values.end())
+                return std::nullopt;
+            const auto parsed = parsePlySequenceFps(fps->second);
+            return parsed && *parsed >= MIN_SEQUENCE_FPS && *parsed <= MAX_SEQUENCE_FPS
+                       ? parsed
+                       : std::nullopt;
+        }
+
+        std::optional<size_t> readDropGroup(const core::ModalResult& result) {
+            const auto group = result.form_values.find("group");
+            if (group == result.form_values.end())
+                return std::nullopt;
+            size_t index = 0;
+            const auto& value = group->second;
+            const auto end = value.data() + value.size();
+            const auto converted = std::from_chars(value.data(), end, index);
+            return converted.ec == std::errc{} && converted.ptr == end ? std::optional{index} : std::nullopt;
+        }
     } // namespace
 
     DataLoadingService::DataLoadingService(SceneManager* scene_manager)
@@ -43,7 +75,7 @@ namespace lfs::vis {
 
         // Listen for file load commands
         cmd::LoadFile::when([this](const auto& cmd) {
-            handleLoadFileCommand(cmd.is_dataset, cmd.path);
+            handleLoadFileCommand(cmd);
         });
 
         // Listen for checkpoint load for training commands
@@ -52,36 +84,311 @@ namespace lfs::vis {
         });
     }
 
-    void DataLoadingService::handleLoadFileCommand(const bool is_dataset, const std::filesystem::path& path) {
-        if (is_dataset) {
-            return; // Handled async by GuiManager
+    void DataLoadingService::handleLoadFileCommand(
+        const lfs::core::events::cmd::LoadFile& cmd) {
+        // user_batch marks UI-drop origin, including single files and their
+        // confirmation continuations. API requests retain busy rejection.
+        // New drops wait for the backlog and modal, even between imports. A
+        // confirmed drop resumes ahead of later arrivals once the loader is idle.
+        if (cmd.user_batch && !cmd.is_dataset && !isCheckpointFile(cmd.path) && viewer_ && viewer_->getGuiManager() &&
+            (sequence_probe_.valid() || viewer_->getGuiManager()->asyncTasks().isImporting() ||
+             (!cmd.discard_changes &&
+              (!pending_imports_.empty() ||
+               (viewer_->getGuiManager()->modalOverlay() &&
+                (viewer_->getGuiManager()->modalOverlay()->isOpen() ||
+                 viewer_->getGuiManager()->modalOverlay()->hasPendingRequest())))))) {
+            pending_imports_.push_back(cmd);
+            return;
         }
+        startLoadFileCommand(cmd);
+    }
 
-        // Checkpoint files get special handling - redirect to training resume flow
-        if (isCheckpointFile(path)) {
-            handleLoadCheckpointForTrainingCommand(path, {}, {});
+    void DataLoadingService::startLoadFileCommand(
+        const lfs::core::events::cmd::LoadFile& command) {
+        // A confirmed ordinary import already resolved the drop choice.
+        if (viewer_ && viewer_->getGuiManager() && command.user_batch && !command.is_dataset &&
+            !command.discard_changes && command.ply_sequence_fps == 0.0f && !isCheckpointFile(command.path)) {
+            auto paths = command.paths.empty() ? std::vector<std::filesystem::path>{command.path} : command.paths;
+            const bool folder = paths.size() == 1 && lfs::core::native_fs::is_directory(paths.front());
+            const bool existing_splat_folder = folder &&
+                                               (lfs::core::native_fs::exists(paths.front() / "lod-meta.json") ||
+                                                (lfs::core::native_fs::exists(paths.front() / "meta.json") &&
+                                                 lfs::core::native_fs::exists(paths.front() / "means_l.webp")));
+            if (!existing_splat_folder && (folder || gui::SequencerUIManager::couldBeNumberedPlyDrop(paths))) {
+                sequence_probe_ = std::async(std::launch::async, [paths = std::move(paths)] {
+                    return gui::SequencerUIManager::detectDroppedPlySequences(paths);
+                });
+                sequence_probe_command_ = command;
+                sequence_probe_folder_ = folder;
+                return;
+            }
+        }
+        finishLoadFileCommand(command);
+    }
+
+    void DataLoadingService::offerPlyDropChoice(core::events::cmd::LoadFile command, PlyDropProbe probe,
+                                                const bool folder) {
+        auto* const gui = viewer_->getGuiManager();
+        if (probe.groups.empty()) {
+            if (!folder) {
+                finishLoadFileCommand(command);
+
+            } else {
+                core::events::state::FileDropFailed{
+                    .files = {core::path_to_utf8(command.path)},
+                    .error = LOCF("file_drop.supported_formats_detail", io::video::supported_video_extensions_display())}
+                    .emit();
+            }
             return;
         }
 
-        if (scene_manager_->getContentType() == SceneManager::ContentType::Dataset) {
-            if (!scene_manager_->clear()) {
+        const auto first_valid = std::ranges::find_if(probe.groups, [](const auto& group) { return !group.duplicate; });
+        const auto selected = static_cast<size_t>(std::distance(probe.groups.begin(), first_valid));
+        const auto initial_fps = first_valid != probe.groups.end() ? first_valid->fps.value_or(DEFAULT_SEQUENCE_FPS)
+                                                                   : DEFAULT_SEQUENCE_FPS;
+        const std::string sequence_label = LOC("sequencer.import_as_sequence");
+        const std::string single_label = LOC("sequencer.import_single_splat");
+        const std::string separate_label = LOC("sequencer.import_separate_splats");
+        const std::string cancel_label = LOC("common.cancel");
+        const std::string modal_key = "ply-sequence-import";
+        const bool single_file = !folder && command.paths.size() <= 1;
+        const bool has_separate = probe.separate.size() > 1;
+        const auto buttons = [=](bool valid) {
+            return std::vector<core::ModalButtonSpec>{
+                {sequence_label, "primary", !valid},
+                {single_label, "secondary", !single_file},
+                {separate_label, "secondary", !has_separate},
+                {cancel_label, "secondary"}};
+        };
+
+        std::string body = R"(<div class="project-form"><label class="modal-field">)";
+        body += std::format(R"(<span class="modal-field-label">{}</span><select name="group">)",
+                            gui::escapeRmlText(LOC("sequencer.import_group")));
+        for (size_t index = 0; index < probe.groups.size(); ++index) {
+            const auto& candidate = probe.groups[index];
+            auto label = LOCF("sequencer.import_group_frames",
+                              core::path_to_utf8(candidate.frames.front().filename()), candidate.frames.size());
+            if (candidate.duplicate)
+                label.append(" - ").append(LOC("sequencer.import_duplicate_frames"));
+            if (candidate.gap)
+                label.append(" - ").append(LOC("sequencer.import_missing_frames"));
+            body += std::format(R"(<option value="{}"{}>{}</option>)", index,
+                                index == selected ? R"( selected="selected")" : "",
+                                gui::escapeRmlText(label));
+        }
+        body += std::format(
+            R"(</select></label><label class="modal-field"><span class="modal-field-label">{}</span><input type="text" name="fps" value="{}" /></label></div>)",
+            gui::escapeRmlText(LOC("sequencer.ply_fps")), initial_fps);
+
+        const auto generation = sequence_choice_generation_;
+        core::ModalRequest modal;
+        modal.key = modal_key;
+        modal.title = LOC("sequencer.load_ply_sequence");
+        modal.body_rml = std::move(body);
+        modal.buttons = buttons(first_valid != probe.groups.end());
+        modal.submit_button_label = single_file ? single_label : sequence_label;
+        modal.width_dp = 600;
+        std::vector<std::optional<float>> group_fps;
+        for (const auto& group : probe.groups)
+            group_fps.push_back(group.duplicate ? std::nullopt : std::optional{group.fps.value_or(DEFAULT_SEQUENCE_FPS)});
+        modal.on_change = [gui, modal_key, buttons, group_fps = std::move(group_fps)](const core::ModalResult& result) {
+            const auto index = readDropGroup(result);
+            const auto valid_group = index && *index < group_fps.size() && group_fps[*index].has_value();
+            auto fps = readDropFps(result);
+            if (valid_group && result.changed_field == "group") {
+                fps = group_fps[*index];
+                gui->modalOverlay()->setFormValues(modal_key, {{"fps", std::format("{}", *fps)}});
+            }
+            gui->modalOverlay()->updateForm(modal_key, std::nullopt, buttons(valid_group && fps.has_value()));
+        };
+        modal.on_result = [this, generation, command = std::move(command), probe = std::move(probe),
+                           sequence_label, single_label, separate_label, folder, single_file](const core::ModalResult& result) mutable {
+            if (generation != sequence_choice_generation_)
                 return;
+            if (single_file && result.button_label == single_label) {
+                command.paths.clear();
+            } else if (result.button_label == separate_label && probe.separate.size() > 1) {
+                command.paths = std::move(probe.separate);
+                command.path = command.paths.front();
+            } else if (result.button_label == sequence_label) {
+                const auto index = readDropGroup(result);
+                const auto fps = readDropFps(result);
+                if (!fps || !index || *index >= probe.groups.size() || probe.groups[*index].duplicate)
+                    return;
+                if (!folder) {
+                    std::set<std::filesystem::path> grouped;
+                    for (const auto& group : probe.groups)
+                        grouped.insert(group.frames.begin(), group.frames.end());
+                    for (auto& path : probe.separate) {
+                        if (!grouped.contains(path))
+                            command.ply_sequence_leftovers.push_back(std::move(path));
+                    }
+                }
+                command.paths = std::move(probe.groups[*index].frames);
+                command.path = command.paths.front();
+                command.ply_sequence_fps = *fps;
+                command.replace = true;
+            } else {
+                return;
+            }
+            finishLoadFileCommand(command);
+        };
+        gui->enqueueModal(std::move(modal));
+    }
+
+    void DataLoadingService::finishLoadFileCommand(const core::events::cmd::LoadFile& cmd) {
+        auto* const gui = viewer_ ? viewer_->getGuiManager() : nullptr;
+        if (cmd.ply_sequence_fps > 0.0f && (!viewer_ || !viewer_->getGuiManager())) {
+            core::events::state::SplatFileLoadFailed{.path = cmd.path, .error = LOC("runtime.video_gui_manager_unavailable")}.emit();
+            return;
+        }
+        if (viewer_ && viewer_->preflightLoadFileWipe(cmd)) {
+            return;
+        }
+        if (cmd.is_dataset) {
+            return; // Handled async by GuiManager
+        }
+        if (viewer_ && viewer_->deferLoadFileForTraining(cmd)) {
+            return;
+        }
+
+        bool project_hydrating = false;
+        if (viewer_) {
+            const auto project_info = viewer_->projectGetInfo();
+            project_hydrating = project_info &&
+                                project_info->hydration_state ==
+                                    "hydrating";
+        }
+        const bool additive_during_hydration =
+            project_hydrating &&
+            scene_manager_->getContentType() !=
+                SceneManager::ContentType::Dataset;
+
+        // Checkpoint files get special handling - redirect to training resume flow
+        if (isCheckpointFile(cmd.path)) {
+            handleLoadCheckpointForTrainingCommand(cmd.path, {}, {});
+            return;
+        }
+
+        // An additive load during hydration joins the project being opened; an
+        // explicit replacement still clears it.
+        const bool replace_scene =
+            viewer_ ? ((cmd.replace || !additive_during_hydration) &&
+                       viewer_->loadFileWouldReplaceScene(false, cmd.replace))
+                    : (cmd.replace ||
+                       scene_manager_->getContentType() ==
+                           SceneManager::ContentType::Dataset);
+        if (replace_scene) {
+            if (!scene_manager_->canClearScene()) {
+                lfs::core::events::state::FileDropFailed{
+                    .files = {lfs::core::path_to_utf8(cmd.path)},
+                    .error = LOC("file_drop.blocked_during_training")}
+                    .emit();
+                return;
+            }
+            if (viewer_) {
+                // The confirmed UI-drop head replaces the scene, but later drops
+                // still belong to its queue. Explicit API/project clears retain
+                // their normal cancellation behavior.
+                auto queued_drops = cmd.user_batch ? std::move(pending_imports_)
+                                                   : decltype(pending_imports_){};
+                const bool reset = viewer_->resetUntitledSessionForReplaceLoad();
+                if (cmd.user_batch)
+                    pending_imports_ = std::move(queued_drops);
+                if (!reset)
+                    return;
             }
         }
 
-        try {
-            if (scene_manager_->getContentType() == SceneManager::ContentType::SplatFiles) {
-                const std::string name = lfs::core::path_to_utf8(path.stem());
-                scene_manager_->addSplatFile(path, name);
+        if (cmd.ply_sequence_fps > 0.0f) {
+            const auto directory = displayParentPath(cmd.path);
+            const auto loaded = gui->sequencerUI().loadPlySequenceFrames(directory, cmd.paths, cmd.ply_sequence_fps, true);
+            if (!loaded) {
+                core::events::state::SplatFileLoadFailed{
+                    .path = cmd.path,
+                    .error = std::string(loaded.error().user_message())}
+                    .emit();
                 return;
             }
+            if (!cmd.ply_sequence_leftovers.empty())
+                finishLoadFileCommand(core::events::cmd::LoadFile{
+                    .path = cmd.ply_sequence_leftovers.front(),
+                    .is_dataset = false,
+                    .paths = cmd.ply_sequence_leftovers,
+                    .user_batch = true});
+            return;
+        }
 
-            // First import into an empty scene must take the full load path so SceneLoaded,
-            // application-scene binding, and UI state all refresh together.
-            scene_manager_->loadSplatFile(path);
+        try {
+            const auto paths = cmd.paths.empty()
+                                   ? std::vector<std::filesystem::path>{cmd.path}
+                                   : cmd.paths;
+            // The first successful file binds the application scene. Subsequent
+            // files in this batch and later queued batches append to it.
+            const bool replace_first =
+                cmd.replace ||
+                (!additive_during_hydration &&
+                 scene_manager_->getContentType() !=
+                     SceneManager::ContentType::SplatFiles);
+            if (!viewer_ || !viewer_->getGuiManager() ||
+                !viewer_->getGuiManager()->asyncTasks().startSplatLoad(paths, replace_first, {}, {}, std::nullopt, cmd.user_batch && paths.size() > 1)) {
+                throw std::runtime_error("Import already in progress");
+            }
         } catch (const std::exception& e) {
-            LOG_ERROR("Failed to load {}: {}", lfs::core::path_to_utf8(path), e.what());
-            lfs::core::events::state::SplatFileLoadFailed{.path = path, .error = e.what()}.emit();
+            LOG_ERROR("Failed to load {}: {}", lfs::core::path_to_utf8(cmd.path), e.what());
+            lfs::core::events::state::SplatFileLoadFailed{.path = cmd.path, .error = e.what()}.emit();
+        }
+    }
+
+    void DataLoadingService::processPendingImports() {
+        if (pending_imports_.empty() && !sequence_probe_.valid())
+            return;
+        auto* const gui = viewer_ ? viewer_->getGuiManager() : nullptr;
+        const bool can_advance = gui && !gui->asyncTasks().isImporting() &&
+                                 (!gui->modalOverlay() || (!gui->modalOverlay()->isOpen() &&
+                                                           !gui->modalOverlay()->hasPendingRequest()));
+        if (sequence_probe_.valid()) {
+            if ((sequence_probe_command_ && !can_advance) ||
+                sequence_probe_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+
+            auto command = std::exchange(sequence_probe_command_, std::nullopt);
+            try {
+                auto sequences = sequence_probe_.get();
+                if (command)
+                    offerPlyDropChoice(*command, std::move(sequences), sequence_probe_folder_);
+            } catch (const std::exception& error) {
+                LOG_ERROR("PLY sequence import failed: {}", error.what());
+                if (command)
+                    lfs::core::events::state::SplatFileLoadFailed{.path = command->path, .error = error.what()}.emit();
+            }
+            if (command)
+                return;
+        }
+        // A confirmation may defer the head request without starting an import.
+        // Do not drain later drops through that modal or in the same poll.
+        if (!pending_imports_.empty() && can_advance) {
+            auto command = std::move(pending_imports_.front());
+            pending_imports_.pop_front();
+            startLoadFileCommand(command);
+        }
+    }
+
+    void DataLoadingService::rejectPendingImports(const std::string& reason) {
+        ++sequence_choice_generation_;
+        auto rejected = std::move(pending_imports_);
+        pending_imports_.clear();
+        if (auto probe = std::exchange(sequence_probe_command_, std::nullopt))
+            rejected.push_front(std::move(*probe));
+        for (const auto& command : rejected) {
+            const auto report = [&](const std::filesystem::path& path) {
+                lfs::core::events::state::SplatFileLoadFailed{.path = path, .error = reason}.emit();
+            };
+            if (command.paths.empty())
+                report(command.path);
+            else
+                for (const auto& path : command.paths)
+                    report(path);
         }
     }
 
@@ -90,28 +397,35 @@ namespace lfs::vis {
         const std::filesystem::path& dataset_path,
         const std::filesystem::path& output_path) {
         LOG_INFO("Loading checkpoint for training: {}", lfs::core::path_to_utf8(checkpoint_path));
+        if (viewer_ && !viewer_->resetUntitledSessionForReplaceLoad()) {
+            return;
+        }
         if (auto result = loadCheckpointForTraining(checkpoint_path, dataset_path, output_path); !result) {
             LOG_ERROR("Failed to load checkpoint for training: {}", result.error());
+            lfs::core::events::state::SplatFileLoadFailed{
+                .path = checkpoint_path,
+                .error = result.error()}
+                .emit();
         }
     }
 
     bool DataLoadingService::isSOGFile(const std::filesystem::path& path) const {
         // Check for .sog extension
-        auto ext = path.extension().string();
+        auto ext = lfs::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
         if (ext == ".sog") {
             return true;
         }
 
         // Check for SOG directory (with meta.json and WebP files)
-        if (std::filesystem::is_directory(path)) {
-            if (std::filesystem::exists(path / "meta.json")) {
+        if (lfs::core::native_fs::is_directory(path)) {
+            if (lfs::core::native_fs::exists(path / "meta.json")) {
                 // Check for SOG-specific files
-                if (std::filesystem::exists(path / "means_l.webp") ||
-                    std::filesystem::exists(path / "means_u.webp") ||
-                    std::filesystem::exists(path / "quats.webp") ||
-                    std::filesystem::exists(path / "scales.webp") ||
-                    std::filesystem::exists(path / "sh0.webp")) {
+                if (lfs::core::native_fs::exists(path / "means_l.webp") ||
+                    lfs::core::native_fs::exists(path / "means_u.webp") ||
+                    lfs::core::native_fs::exists(path / "quats.webp") ||
+                    lfs::core::native_fs::exists(path / "scales.webp") ||
+                    lfs::core::native_fs::exists(path / "sh0.webp")) {
                     return true;
                 }
             }
@@ -120,11 +434,11 @@ namespace lfs::vis {
         // Check if it's a meta.json file that's part of a SOG dataset
         if (path.filename() == "meta.json") {
             auto parent = path.parent_path();
-            if (std::filesystem::exists(parent / "means_l.webp") ||
-                std::filesystem::exists(parent / "means_u.webp") ||
-                std::filesystem::exists(parent / "quats.webp") ||
-                std::filesystem::exists(parent / "scales.webp") ||
-                std::filesystem::exists(parent / "sh0.webp")) {
+            if (lfs::core::native_fs::exists(parent / "means_l.webp") ||
+                lfs::core::native_fs::exists(parent / "means_u.webp") ||
+                lfs::core::native_fs::exists(parent / "quats.webp") ||
+                lfs::core::native_fs::exists(parent / "scales.webp") ||
+                lfs::core::native_fs::exists(parent / "sh0.webp")) {
                 return true;
             }
         }
@@ -133,13 +447,13 @@ namespace lfs::vis {
     }
 
     bool DataLoadingService::isPLYFile(const std::filesystem::path& path) const {
-        auto ext = path.extension().string();
+        auto ext = lfs::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
         return ext == ".ply";
     }
 
     bool DataLoadingService::isCheckpointFile(const std::filesystem::path& path) const {
-        auto ext = path.extension().string();
+        auto ext = lfs::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
         return ext == ".resume";
     }
@@ -151,9 +465,12 @@ namespace lfs::vis {
             LOG_INFO("Loading PLY file: {}", lfs::core::path_to_utf8(path));
 
             // Load through scene manager
-            scene_manager_->loadSplatFile(path);
+            if (!viewer_ || !viewer_->getGuiManager() ||
+                !viewer_->getGuiManager()->asyncTasks().startSplatLoad({path}, true)) {
+                throw std::runtime_error("Import already in progress");
+            }
 
-            LOG_INFO("Successfully loaded PLY: {} (from: {})",
+            LOG_INFO("Queued PLY for loading: {} (from: {})",
                      lfs::core::path_to_utf8(path.filename()),
                      lfs::core::path_to_utf8(displayParentPath(path)));
 
@@ -172,9 +489,12 @@ namespace lfs::vis {
             LOG_INFO("Loading SOG file: {}", lfs::core::path_to_utf8(path));
 
             // Load through scene manager
-            scene_manager_->loadSplatFile(path);
+            if (!viewer_ || !viewer_->getGuiManager() ||
+                !viewer_->getGuiManager()->asyncTasks().startSplatLoad({path}, true)) {
+                throw std::runtime_error("Import already in progress");
+            }
 
-            LOG_INFO("Successfully loaded SOG: {} (from: {})",
+            LOG_INFO("Queued SOG for loading: {} (from: {})",
                      lfs::core::path_to_utf8(path.filename()),
                      lfs::core::path_to_utf8(displayParentPath(path)));
 
@@ -191,16 +511,19 @@ namespace lfs::vis {
 
         try {
             // Determine file type
-            if (isSOGFile(path)) {
+            if (lfs::io::is_ssog_path(path) || isSOGFile(path)) {
                 return loadSOG(path);
             } else if (isPLYFile(path)) {
                 return loadPLY(path);
             } else {
                 // Let the scene manager figure it out with the generic loader
                 LOG_INFO("Loading splat file: {}", lfs::core::path_to_utf8(path));
-                scene_manager_->loadSplatFile(path);
+                if (!viewer_ || !viewer_->getGuiManager() ||
+                    !viewer_->getGuiManager()->asyncTasks().startSplatLoad({path}, true)) {
+                    throw std::runtime_error("Import already in progress");
+                }
 
-                LOG_INFO("Successfully loaded splat file: {}", lfs::core::path_to_utf8(path.filename()));
+                LOG_INFO("Queued splat file for loading: {}", lfs::core::path_to_utf8(path.filename()));
                 return {};
             }
         } catch (const std::exception& e) {
@@ -216,71 +539,12 @@ namespace lfs::vis {
             return std::unexpected("No splat files were provided");
         }
 
-        const auto started_at = std::chrono::steady_clock::now();
-
-        size_t loaded = 0;
-        size_t failed = 0;
-        std::vector<std::string> failures;
-        failures.reserve(paths.size());
-
-        // Scene tensor allocation and attachment remain on the graphics thread. The
-        // PLY loader already issues sequential OS read-ahead and uses a fused decode;
-        // concurrent full-file walkers only contend for storage while multiplying its
-        // large host staging footprint.
-        for (size_t index = 0; index < paths.size(); ++index) {
-            std::string load_error;
-            if (loaded == 0) {
-                if (auto result = loadSplatFile(paths[index]); !result) {
-                    load_error = result.error();
-                }
-            } else {
-                try {
-                    addSplatFileToScene(paths[index]);
-                } catch (const std::exception& error) {
-                    load_error = error.what();
-                }
-            }
-
-            if (load_error.empty()) {
-                ++loaded;
-                continue;
-            }
-
-            ++failed;
-            failures.emplace_back(std::format("{}: {}",
-                                              lfs::core::path_to_utf8(paths[index].filename()),
-                                              load_error));
-            LOG_ERROR("Failed to load {}: {}",
-                      lfs::core::path_to_utf8(paths[index]), load_error);
-            lfs::core::events::state::SplatFileLoadFailed{
-                .path = paths[index],
-                .error = load_error}
-                .emit();
+        if (!viewer_ || !viewer_->getGuiManager() ||
+            !viewer_->getGuiManager()->asyncTasks().startSplatLoad(paths, true)) {
+            return std::unexpected("Import already in progress");
         }
 
-        if (loaded > 1) {
-            scene_manager_->consolidateNodeModels();
-        }
-
-        const double elapsed_seconds = std::chrono::duration<double>(
-                                           std::chrono::steady_clock::now() - started_at)
-                                           .count();
-        LOG_INFO("Splat batch loaded {}/{} files in {:.3f}s ({} failed)",
-                 loaded, paths.size(), elapsed_seconds, failed);
-
-        if (loaded == 0) {
-            std::string error = "No splat files could be loaded";
-            if (!failures.empty()) {
-                error += ": ";
-                for (size_t index = 0; index < failures.size(); ++index) {
-                    if (index > 0) {
-                        error += "; ";
-                    }
-                    error += failures[index];
-                }
-            }
-            return std::unexpected(std::move(error));
-        }
+        LOG_INFO("Queued {} splat files for asynchronous loading", paths.size());
         return {};
     }
 
@@ -291,13 +555,16 @@ namespace lfs::vis {
             LOG_DEBUG("Adding PLY to scene: {}", lfs::core::path_to_utf8(path));
 
             // Extract name from path
-            std::string name = lfs::core::path_to_utf8(path.stem());
+            std::string name = lfs::io::splat_import_name(path);
             LOG_TRACE("Extracted PLY name: {}", name);
 
             // Add through scene manager
-            scene_manager_->addSplatFile(path, name);
+            if (!viewer_ || !viewer_->getGuiManager() ||
+                !viewer_->getGuiManager()->asyncTasks().startSplatLoad({path}, false, {name})) {
+                throw std::runtime_error("Import already in progress");
+            }
 
-            LOG_INFO("Added PLY '{}' to scene", name);
+            LOG_INFO("Queued PLY '{}' for loading", name);
 
         } catch (const std::exception& e) {
             std::string error_msg = std::format("Failed to add PLY: {}", e.what());
@@ -313,13 +580,16 @@ namespace lfs::vis {
             LOG_DEBUG("Adding SOG to scene: {}", lfs::core::path_to_utf8(path));
 
             // Extract name from path
-            std::string name = lfs::core::path_to_utf8(path.stem());
+            std::string name = lfs::io::splat_import_name(path);
             LOG_TRACE("Extracted SOG name: {}", name);
 
-            // Add through scene manager
-            scene_manager_->addSplatFile(path, name);
+            // Add through the shared asynchronous loader.
+            if (!viewer_ || !viewer_->getGuiManager() ||
+                !viewer_->getGuiManager()->asyncTasks().startSplatLoad({path}, false, {name})) {
+                throw std::runtime_error("Import already in progress");
+            }
 
-            LOG_INFO("Added SOG '{}' to scene", name);
+            LOG_INFO("Queued SOG '{}' for loading", name);
 
         } catch (const std::exception& e) {
             std::string error_msg = std::format("Failed to add SOG: {}", e.what());
@@ -329,14 +599,17 @@ namespace lfs::vis {
     }
 
     void DataLoadingService::addSplatFileToScene(const std::filesystem::path& path) {
-        if (isSOGFile(path)) {
+        if (lfs::io::is_ssog_path(path) || isSOGFile(path)) {
             addSOGToScene(path);
         } else if (isPLYFile(path)) {
             addPLYToScene(path);
         } else {
             // Generic add
-            std::string name = lfs::core::path_to_utf8(path.stem());
-            scene_manager_->addSplatFile(path, name);
+            std::string name = lfs::io::splat_import_name(path);
+            if (!viewer_ || !viewer_->getGuiManager() ||
+                !viewer_->getGuiManager()->asyncTasks().startSplatLoad({path}, false, {name})) {
+                throw std::runtime_error("Import already in progress");
+            }
         }
     }
 
@@ -383,6 +656,7 @@ namespace lfs::vis {
             if (checkpoint_params_result) {
                 params = *checkpoint_params_result;
             }
+            params.no_download = params_.no_download;
             // Override dataset/output paths if provided by user
             if (!dataset_path.empty()) {
                 params.dataset.data_path = dataset_path;

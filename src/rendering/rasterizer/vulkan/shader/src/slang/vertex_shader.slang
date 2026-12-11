@@ -1,7 +1,31 @@
 #include "config.slang"
 
+#ifndef LFS_REVEAL
+#define LFS_REVEAL 0
+#endif
+
+// Custom effect hosts (user shaders) build on the reveal variants and evaluate
+// the bound effect once per projected element.
+#ifndef LFS_CUSTOM_EFFECT
+#define LFS_CUSTOM_EFFECT 0
+#endif
+
 import utils;
 import spherical_harmonics;
+#include "reveal_stages.inc"
+#if LFS_CUSTOM_EFFECT
+#ifndef NO_MAIN
+import lfs;
+#endif
+#include "custom_effect_layout.inc"
+#endif
+
+#define LFS_COLOR_INLINE
+#define LFS_COLOR_VEC3 float3
+#define LFS_COLOR_UINT uint
+#define LFS_COLOR_MIX lerp
+#include "display_color.inc"
+
 
 #ifndef LFS_3DGUT_PROJECTION
 #define LFS_3DGUT_PROJECTION 0
@@ -22,6 +46,18 @@ import spherical_harmonics;
 // per swizzled-slot component with per-page band scales from page_frames.
 #ifndef LFS_QUANT_POOL
 #define LFS_QUANT_POOL 0
+#endif
+
+// Standalone PLY/SOG SH rest: IEEE f16 float4-swizzle (same topology as fp32,
+// half the bytes). Mutually exclusive with LFS_QUANT_POOL / LFS_SHN_Q16.
+#ifndef LFS_SHN_F16
+#define LFS_SHN_F16 0
+#endif
+
+// Training-viewport exportable SH rest: pad-dropped q16 + per-256 float2
+// bounds. Mutually exclusive with LFS_QUANT_POOL / LFS_SHN_F16.
+#ifndef LFS_SHN_Q16
+#define LFS_SHN_Q16 0
 #endif
 
 
@@ -58,7 +94,14 @@ Gaussian_3D load_gaussian_split(
     int32_t g_idx,
     StructuredBuffer<float> xyz_ws,
     StructuredBuffer<float> sh0,
+#if LFS_SHN_F16
+    uint64_t shN_address,
+#elif LFS_SHN_Q16
+    uint64_t shN_address,
+    StructuredBuffer<float2> shN_bounds,
+#else
     StructuredBuffer<float4> shN,
+#endif
     StructuredBuffer<float4> rotations,
     StructuredBuffer<float> scaling_raw,
     StructuredBuffer<float> opacity_raw,
@@ -67,8 +110,18 @@ Gaussian_3D load_gaussian_split(
     uint shN_layout_slots
 ) {
     float3 g_xyz_ws = read_t3_float3(g_idx, xyz_ws);
+#if LFS_SHN_F16
+    SpherHarmCoeffs g_sh_coeffs = read_spherical_harmonics_coeffs_split_f16(
+        g_idx, sh0, shN_address, active_sh, shN_layout_slots);
+#elif LFS_SHN_Q16
+    // shN_layout_slots carries n_cells (pad-dropped u16 cells per primitive)
+    // on the q16 path (host sets uniforms.shN_layout_slots = n_cells).
+    SpherHarmCoeffs g_sh_coeffs = read_spherical_harmonics_coeffs_split_q16(
+        g_idx, sh0, shN_address, shN_bounds, active_sh, shN_layout_slots);
+#else
     SpherHarmCoeffs g_sh_coeffs = read_spherical_harmonics_coeffs_split(
         g_idx, sh0, shN, active_sh, shN_layout_slots);
+#endif
     float4 g_rotations = rotations[g_idx];
     // Matches CUDA reference: clamp raw log-scale before activation so a
     // single broken splat cannot blow up into a screen-spanning haze floater
@@ -168,23 +221,27 @@ struct SplatActiveState {
     float3 mean_ws;
     uint model_transform_base;
     bool model_transform_enabled;
+#if LFS_CUSTOM_EFFECT
+    int node_idx;
+#endif
 };
+// crop_flags must already be loaded; callers gate on the enable bit before
+// any transform/min/max loads (and skip whole slot groups when none are active).
 [ForceInline]
 void apply_crop_box_filter(
     StructuredBuffer<float4> overlay_params,
     uint flags_idx,
-    bool node_data_enabled,
+    float4 crop_flags,
     int node_idx,
     float3 mean_ws,
     inout bool active,
     inout uint overlay_flags)
 {
     if (!active) return;
-    float4 crop_flags = overlay_params[flags_idx];
     if (!overlay_enabled(crop_flags.x)) return;
 
     int parent_node_idx = overlay_int(crop_flags.w);
-    bool applies = parent_node_idx < 0 || (node_data_enabled && node_idx == parent_node_idx);
+    bool applies = parent_node_idx < 0 || node_idx == parent_node_idx;
     if (!applies) return;
 
     float3 local = transform_point_rows(overlay_params, flags_idx + 3u, mean_ws);
@@ -204,22 +261,22 @@ void apply_crop_box_filter(
     }
 }
 
+// ellipsoid_flags must already be loaded; enable is checked before radii/transform.
 [ForceInline]
 void apply_ellipsoid_filter(
     StructuredBuffer<float4> overlay_params,
     uint flags_idx,
-    bool node_data_enabled,
+    float4 ellipsoid_flags,
     int node_idx,
     float3 mean_ws,
     inout bool active,
     inout uint overlay_flags)
 {
     if (!active) return;
-    float4 ellipsoid_flags = overlay_params[flags_idx];
     if (!overlay_enabled(ellipsoid_flags.x)) return;
 
     int parent_node_idx = overlay_int(ellipsoid_flags.w);
-    bool applies = parent_node_idx < 0 || (node_data_enabled && node_idx == parent_node_idx);
+    bool applies = parent_node_idx < 0 || node_idx == parent_node_idx;
     if (!applies) return;
 
     float3 local = transform_point_rows(overlay_params, flags_idx + 2u, mean_ws);
@@ -232,6 +289,55 @@ void apply_ellipsoid_filter(
     if (outside) {
         overlay_flags |= OVERLAY_FLAG_NONSELECTABLE;
         if (overlay_enabled(ellipsoid_flags.z)) {
+            overlay_flags |= OVERLAY_FLAG_DIM;
+        } else {
+            active = false;
+        }
+    }
+}
+
+// polygon_flags must already be loaded. Inside means |z| <= half_depth and the
+// even-odd rule over the outline, the same test as soft_crop_by_polygon.
+[ForceInline]
+void apply_crop_polygon_filter(
+    StructuredBuffer<float4> overlay_params,
+    uint flags_idx,
+    float4 polygon_flags,
+    int node_idx,
+    float3 mean_ws,
+    inout bool active,
+    inout uint overlay_flags)
+{
+    if (!active) return;
+    if (!overlay_enabled(polygon_flags.x)) return;
+
+    int parent_node_idx = overlay_int(polygon_flags.w);
+    bool applies = parent_node_idx < 0 || node_idx == parent_node_idx;
+    if (!applies) return;
+
+    float3 local = transform_point_rows(overlay_params, flags_idx + OVERLAY_PARAM_CROP_POLYGON_TRANSFORM, mean_ws);
+    float4 params = overlay_params[flags_idx + OVERLAY_PARAM_CROP_POLYGON_PARAMS];
+    uint count = min(uint(max(overlay_int(params.y), 0)), OVERLAY_PARAM_CROP_POLYGON_MAX_VERTICES);
+    bool inside = abs(local.z) <= params.x && count >= 3u;
+    if (inside) {
+        bool crossing = false;
+        float4 last_pair = overlay_params[flags_idx + OVERLAY_PARAM_CROP_POLYGON_VERTICES + (count - 1u) / 2u];
+        float2 b = ((count - 1u) & 1u) == 0u ? last_pair.xy : last_pair.zw;
+        for (uint i = 0u; i < count; ++i) {
+            float4 pair = overlay_params[flags_idx + OVERLAY_PARAM_CROP_POLYGON_VERTICES + i / 2u];
+            float2 a = (i & 1u) == 0u ? pair.xy : pair.zw;
+            if ((a.y > local.y) != (b.y > local.y) &&
+                local.x < (b.x - a.x) * (local.y - a.y) / (b.y - a.y) + a.x) {
+                crossing = !crossing;
+            }
+            b = a;
+        }
+        inside = crossing;
+    }
+    bool outside = inside == overlay_enabled(polygon_flags.y);
+    if (outside) {
+        overlay_flags |= OVERLAY_FLAG_NONSELECTABLE;
+        if (overlay_enabled(polygon_flags.z)) {
             overlay_flags |= OVERLAY_FLAG_DIM;
         } else {
             active = false;
@@ -253,33 +359,65 @@ SplatActiveState compute_splat_active_state(
     float4 emphasis_flags = overlay_params[OVERLAY_PARAM_EMPHASIS_FLAGS];
     bool node_data_enabled = overlay_enabled(emphasis_flags.y);
     int node_count = overlay_int(emphasis_flags.z);
-    int node_idx = node_data_enabled ? read_int32(transform_indices, logical_idx) : -1;
-    int model_transform_idx = node_data_enabled ? node_idx : 0;
-    model_transform_idx = clamp(model_transform_idx, 0, int(max(model_transform_count, 1u)) - 1);
+    // Without per-splat indices the scene has one model, so every splat is node 0.
+    int node_idx = node_data_enabled ? read_int32(transform_indices, logical_idx) : 0;
+    int model_transform_idx = clamp(node_idx, 0, int(max(model_transform_count, 1u)) - 1);
     uint model_transform_base = uint(model_transform_idx) * 4u;
     bool model_transform_enabled = model_transform_count > 0u;
     float3 mean_ws = model_transform_enabled
                          ? transform_point_rows(model_transforms, model_transform_base, xyz_ws_in)
                          : xyz_ws_in;
 
-    apply_crop_box_filter(overlay_params, OVERLAY_PARAM_CROP_FLAGS,
-                          node_data_enabled, node_idx, mean_ws,
-                          active, overlay_flags);
-    for (uint crop_i = 0u; crop_i < OVERLAY_PARAM_CROP_EXTRA_COUNT; ++crop_i) {
-        apply_crop_box_filter(overlay_params,
-                              OVERLAY_PARAM_CROP_EXTRA_BASE + crop_i * OVERLAY_PARAM_CROP_STRIDE,
-                              node_data_enabled, node_idx, mean_ws,
-                              active, overlay_flags);
+    // Host packs crop boxes densely: primary at CROP_FLAGS, then extras. If the
+    // primary enable bit is off, no crop is active — skip the whole 16-slot walk.
+    // When extras exist they are contiguous; stop at the first disabled slot.
+    {
+        float4 crop_flags = overlay_params[OVERLAY_PARAM_CROP_FLAGS];
+        if (overlay_enabled(crop_flags.x)) {
+            apply_crop_box_filter(overlay_params, OVERLAY_PARAM_CROP_FLAGS, crop_flags,
+                                  node_idx, mean_ws,
+                                  active, overlay_flags);
+            for (uint crop_i = 0u; crop_i < OVERLAY_PARAM_CROP_EXTRA_COUNT; ++crop_i) {
+                const uint flags_idx =
+                    OVERLAY_PARAM_CROP_EXTRA_BASE + crop_i * OVERLAY_PARAM_CROP_STRIDE;
+                float4 extra_flags = overlay_params[flags_idx];
+                if (!overlay_enabled(extra_flags.x))
+                    break;
+                apply_crop_box_filter(overlay_params, flags_idx, extra_flags,
+                                      node_idx, mean_ws,
+                                      active, overlay_flags);
+            }
+        }
     }
 
-    apply_ellipsoid_filter(overlay_params, OVERLAY_PARAM_ELLIPSOID_FLAGS,
-                           node_data_enabled, node_idx, mean_ws,
-                           active, overlay_flags);
-    for (uint ellipsoid_i = 0u; ellipsoid_i < OVERLAY_PARAM_ELLIPSOID_EXTRA_COUNT; ++ellipsoid_i) {
-        apply_ellipsoid_filter(overlay_params,
-                               OVERLAY_PARAM_ELLIPSOID_EXTRA_BASE + ellipsoid_i * OVERLAY_PARAM_ELLIPSOID_STRIDE,
-                               node_data_enabled, node_idx, mean_ws,
-                               active, overlay_flags);
+    {
+        float4 ellipsoid_flags = overlay_params[OVERLAY_PARAM_ELLIPSOID_FLAGS];
+        if (overlay_enabled(ellipsoid_flags.x)) {
+            apply_ellipsoid_filter(overlay_params, OVERLAY_PARAM_ELLIPSOID_FLAGS, ellipsoid_flags,
+                                   node_idx, mean_ws,
+                                   active, overlay_flags);
+            for (uint ellipsoid_i = 0u; ellipsoid_i < OVERLAY_PARAM_ELLIPSOID_EXTRA_COUNT; ++ellipsoid_i) {
+                const uint flags_idx =
+                    OVERLAY_PARAM_ELLIPSOID_EXTRA_BASE + ellipsoid_i * OVERLAY_PARAM_ELLIPSOID_STRIDE;
+                float4 extra_flags = overlay_params[flags_idx];
+                if (!overlay_enabled(extra_flags.x))
+                    break;
+                apply_ellipsoid_filter(overlay_params, flags_idx, extra_flags,
+                                       node_idx, mean_ws,
+                                       active, overlay_flags);
+            }
+        }
+    }
+
+    // Densely packed like the boxes and ellipsoids: stop at the first disabled slot.
+    for (uint polygon_i = 0u; polygon_i < OVERLAY_PARAM_CROP_POLYGON_COUNT; ++polygon_i) {
+        const uint flags_idx = OVERLAY_PARAM_CROP_POLYGON_BASE + polygon_i * OVERLAY_PARAM_CROP_POLYGON_STRIDE;
+        float4 polygon_flags = overlay_params[flags_idx];
+        if (!overlay_enabled(polygon_flags.x))
+            break;
+        apply_crop_polygon_filter(overlay_params, flags_idx, polygon_flags,
+                                  node_idx, mean_ws,
+                                  active, overlay_flags);
     }
 
     float4 view_flags = overlay_params[OVERLAY_PARAM_VIEW_FLAGS];
@@ -299,32 +437,60 @@ SplatActiveState compute_splat_active_state(
     }
 
     if (active && overlay_enabled(emphasis_flags.x) && node_data_enabled && node_idx >= 0 && node_idx < node_count) {
-        if (read_byte(node_mask, uint(node_idx)) == 0) {
+        if ((read_byte(node_mask, uint(node_idx)) & 1u) == 0u) {
             overlay_flags |= (OVERLAY_FLAG_DIM | OVERLAY_FLAG_NONSELECTABLE);
         }
     }
 
-    if (active && emphasis_flags.w > 0.0f && node_data_enabled && node_idx >= 0 && node_idx < node_count) {
-        if (read_byte(node_mask, uint(node_idx)) != 0) {
-            overlay_flags |= OVERLAY_FLAG_FLASH;
-        }
-    }
-
     float4 visibility_flags = overlay_params[OVERLAY_PARAM_VISIBILITY_FLAGS];
-    if (active && overlay_enabled(visibility_flags.x) && node_data_enabled && node_idx >= 0 && node_idx < node_count) {
-        if (read_byte(node_mask, uint(node_idx)) == 0) {
+    if (active && overlay_enabled(visibility_flags.x) && node_idx >= 0 && node_idx < node_count) {
+        if ((read_byte(node_mask, uint(node_idx)) & 2u) == 0u) {
             active = false;
         }
     }
 
+    if (active && overlay_enabled(overlay_params[OVERLAY_PARAM_MARKER_FLAGS].z) &&
+        node_idx >= 0 && node_idx < node_count &&
+        (overlay_flags & OVERLAY_FLAG_NONSELECTABLE) == 0u &&
+        (read_byte(node_mask, uint(node_idx)) & 1u) != 0u) {
+        overlay_flags |= OVERLAY_FLAG_OUTLINE_SELECTED;
+    }
     SplatActiveState state;
     state.active = active;
     state.overlay_flags = overlay_flags;
     state.mean_ws = mean_ws;
     state.model_transform_base = model_transform_base;
     state.model_transform_enabled = model_transform_enabled;
+#if LFS_CUSTOM_EFFECT
+    state.node_idx = node_idx;
+#endif
     return state;
 }
+
+#if LFS_CUSTOM_EFFECT
+// The custom bindings of a node's elements in evaluation order (global, the
+// node's own, the reveal binding while a reveal is set; LFS_VK_CUSTOM_NONE when
+// absent) and the node's object id in .w.
+uint4 custom_chain(StructuredBuffer<float4> overlay_params, int node_idx) {
+    const uint tail = OVERLAY_PARAM_COUNT;
+    const uint4 header = asuint(overlay_params[tail + LFS_VK_CUSTOM_HEADER_SLOT]);
+    uint2 object = uint2(LFS_VK_CUSTOM_NONE, LFS_VK_CUSTOM_NONE);
+    if (node_idx >= 0 && uint(node_idx) < header.x) {
+        const uint objects = tail + LFS_VK_CUSTOM_HEADER_SLOTS + header.y * LFS_VK_CUSTOM_PARAMETER_SLOTS +
+                             (header.y + 3u) / 4u;
+        object = asuint(overlay_params[objects + uint(node_idx)].xy);
+    }
+    uint4 chain = uint4(header.z, object.x, header.w, object.y);
+    for (uint i = 0u; i < 3u; ++i)
+        if (chain[i] >= header.y)
+            chain[i] = LFS_VK_CUSTOM_NONE;
+    return chain;
+}
+
+bool custom_chain_bound(uint4 chain) {
+    return any(chain.xyz != LFS_VK_CUSTOM_NONE);
+}
+#endif
 
 // Position-level visibility tests, exact mirrors of the center rejects inside
 // project_gaussian_to_camera_model / _gut. The cull prepass must never reject
@@ -369,6 +535,18 @@ Splat_2D_Vertex project_gaussian_to_camera(Gaussian_3D g, Camera cam, uint activ
     return { xyz_vs, rgb, cov_vs.xyz, float4(inv_cov_vs, opac), det };
 }
 
+// Declares `dir`, the view direction to a world-space mean rotated back into
+// the node's source frame where the SH coefficients live. A macro, so the
+// legacy projection functions compile exactly as before.
+#define LFS_SOURCE_VIEW_DIRECTION(mean_ws, cam, model_transform_rows, model_transform_base, model_transform_enabled) \
+    float3 dir = view_direction_to_point(mean_ws, cam); \
+    if (model_transform_enabled) { \
+        float3 r0, r1, r2; \
+        if (extract_rotation_rows(model_transform_rows, model_transform_base, r0, r1, r2)) { \
+            dir = transpose_mul_rows(r0, r1, r2, dir); \
+        } \
+    }
+
 Splat_2D_Vertex project_gaussian_to_camera_model(
     Gaussian_3D g,
     Camera cam,
@@ -378,7 +556,8 @@ Splat_2D_Vertex project_gaussian_to_camera_model(
     uint model_transform_base,
     bool model_transform_enabled,
     bool mip_filter,
-    bool spark_rad_opacity_path) {
+    bool spark_rad_opacity_path,
+    bool standard_portal) {
     float3 xyz_vs = project_point(mean_ws, cam);
     // Reject behind-camera, non-finite, and far off-screen means. The EWA
     // projection Jacobian degenerates as the mean moves outside the frustum
@@ -386,18 +565,12 @@ Splat_2D_Vertex project_gaussian_to_camera_model(
     // CUDA reference uses clip_xy=1.4 (20% margin).
     if (xyz_vs.z <= NEAR_CLIP ||
         !isfinite(dot(xyz_vs, xyz_vs)) ||
-        !image_point_in_image_bounds_margin(xyz_vs.xy, cam, 0.2f)) {
+        (!standard_portal && !image_point_in_image_bounds_margin(xyz_vs.xy, cam, 0.2f))) {
         return { float3(0.0), float3(0.0), float3(0.0), float4(0.0), 0.0 };
     }
     xyz_vs.xy -= 0.5;  // pixel offset
 
-    float3 dir = view_direction_to_point(mean_ws, cam);
-    if (model_transform_enabled) {
-        float3 r0, r1, r2;
-        if (extract_rotation_rows(model_transform_rows, model_transform_base, r0, r1, r2)) {
-            dir = transpose_mul_rows(r0, r1, r2, dir);
-        }
-    }
+    LFS_SOURCE_VIEW_DIRECTION(mean_ws, cam, model_transform_rows, model_transform_base, model_transform_enabled)
     float3 rgb = compute_color_from_sh_coeffs(g.sh_coeffs, dir, active_sh);
 
     float3x3 cov_ws = get_covariance_from_quat_scales(
@@ -406,9 +579,12 @@ Splat_2D_Vertex project_gaussian_to_camera_model(
     if (model_transform_enabled) {
         cov_ws = transform_covariance_rows(model_transform_rows, model_transform_base, cov_ws);
     }
-    float4 cov_vs = covariance_3d_to_2d(cam, mean_ws, cov_ws, mip_filter, spark_rad_opacity_path);
+    float4 cov_vs = standard_portal
+        ? covariance_3d_to_2d_portal(cam, mean_ws, cov_ws, mip_filter)
+        : covariance_3d_to_2d(cam, mean_ws, cov_ws, mip_filter, spark_rad_opacity_path);
     float opac = g.opacities * cov_vs.w;
-    float3 cov_projected = clamp_covariance_2d_extent(cov_vs.xyz, opac);
+    float3 cov_projected = standard_portal ? clamp_covariance_2d_portal(cov_vs.xyz, cam)
+                                         : clamp_covariance_2d_extent(cov_vs.xyz, opac);
     float det = compute_det(cov_projected);
     float3 inv_cov_vs = compute_inverse(cov_projected);
 
@@ -459,6 +635,11 @@ Splat_2D_Vertex project_gaussian_to_camera_gut(
     // 3DGUT uses the unscented transform for screen-space binning; final alpha
     // is evaluated against the pixel ray in the raster shader.
     float3x3 rotation = quat_to_rotmat(safe_quat_normalize(g.rotations));
+#if LFS_REVEAL
+    float3 original_mean = model_transform_enabled
+        ? transform_point_rows(model_transform_rows, model_transform_base, g.xyz_ws) : g.xyz_ws;
+    float3 reveal_offset = mean_ws - original_mean;
+#endif
     float3 sigma_points[NUM_SIGMA_POINTS];
     sigma_points[0] = mean_ws;
     for (uint i = 0u; i < D; ++i) {
@@ -469,9 +650,15 @@ Splat_2D_Vertex project_gaussian_to_camera_gut(
         sigma_points[1u + i] = model_transform_enabled
                                     ? transform_point_rows(model_transform_rows, model_transform_base, source_plus)
                                     : source_plus;
+#if LFS_REVEAL
+        sigma_points[1u + i] += reveal_offset;
+#endif
         sigma_points[1u + D + i] = model_transform_enabled
                                         ? transform_point_rows(model_transform_rows, model_transform_base, source_minus)
                                         : source_minus;
+#if LFS_REVEAL
+        sigma_points[1u + D + i] += reveal_offset;
+#endif
     }
 
     float2 image_points[NUM_SIGMA_POINTS];
@@ -508,13 +695,7 @@ Splat_2D_Vertex project_gaussian_to_camera_gut(
         return { float3(0.0), float3(0.0), float3(0.0), float4(0.0), 0.0 };
     }
 
-    float3 dir = view_direction_to_point(mean_ws, cam);
-    if (model_transform_enabled) {
-        float3 r0, r1, r2;
-        if (extract_rotation_rows(model_transform_rows, model_transform_base, r0, r1, r2)) {
-            dir = transpose_mul_rows(r0, r1, r2, dir);
-        }
-    }
+    LFS_SOURCE_VIEW_DIRECTION(mean_ws, cam, model_transform_rows, model_transform_base, model_transform_enabled)
     float3 rgb = compute_color_from_sh_coeffs(g.sh_coeffs, dir, active_sh);
     float3 inv_cov_vs = compute_inverse(cov_vs.xyz);
     float opac = g.opacities * cov_vs.w;
@@ -596,6 +777,18 @@ layout(binding=2) StructuredBuffer<uint> shN;  // s8x4 per swizzled slot
 layout(binding=3) StructuredBuffer<uint2> rotations;  // f16x4 (w,x,y,z)
 layout(binding=4) StructuredBuffer<uint2> scaling_raw;  // log f16x3 + pad
 layout(binding=5) StructuredBuffer<uint> opacity_raw;  // f16, 2 splats per uint
+#elif LFS_SHN_F16
+layout(binding=1) StructuredBuffer<float> sh0;  // 1*3 fp32 DC
+// shN is uniforms.shN_address (PhysicalStorageBuffer64); binding 2 is unused.
+layout(binding=3) StructuredBuffer<float4> rotations;  // 4
+layout(binding=4) StructuredBuffer<float> scaling_raw;  // 3
+layout(binding=5) StructuredBuffer<float> opacity_raw;  // 1
+#elif LFS_SHN_Q16
+layout(binding=1) StructuredBuffer<float> sh0;  // 1*3 fp32 DC
+// shN is uniforms.shN_address (PhysicalStorageBuffer64); binding 2 is unused.
+layout(binding=3) StructuredBuffer<float4> rotations;  // 4
+layout(binding=4) StructuredBuffer<float> scaling_raw;  // 3
+layout(binding=5) StructuredBuffer<float> opacity_raw;  // 1
 #else
 layout(binding=1) StructuredBuffer<float> sh0;  // 1*3
 layout(binding=2) StructuredBuffer<float4> shN;  // rest-only 15*3
@@ -606,9 +799,8 @@ layout(binding=5) StructuredBuffer<float> opacity_raw;  // 1
 
 // Output buffers
 #if !LFS_PROJECTION_SURVIVORS
-// The macro chain derives coverage from the rect + ellipse; tiles_touched and
-// radii are legacy-chain outputs only and their bindings are absent in the
-// survivor variant.
+// The macro chain derives coverage from the rect + ellipse; tiles_touched is
+// a legacy-chain output only. Binding 8 (write-only radii) was retired.
 layout(binding=6) RWStructuredBuffer<int> out_tiles_touched;
 #endif
 #if USE_EMULATED_INT64
@@ -616,14 +808,11 @@ layout(binding=7) RWStructuredBuffer<int32_t> out_rect_tile_space;
 #else
 layout(binding=7) RWStructuredBuffer<int64_t> out_rect_tile_space;
 #endif
-#if !LFS_PROJECTION_SURVIVORS
-layout(binding=8) RWStructuredBuffer<int> out_radii;
-#endif
 layout(binding=9) RWStructuredBuffer<float2> out_xy_vs;
 layout(binding=10) RWStructuredBuffer<float> out_depths;
 layout(binding=11) RWStructuredBuffer<float4> out_inv_cov_vs;
 layout(binding=12) RWStructuredBuffer<float> out_rgb;
-layout(binding=13) RWStructuredBuffer<uint> out_overlay_flags;
+layout(binding=13) RWByteAddressBuffer out_overlay_flags;
 layout(binding=14) ByteAddressBuffer transform_indices;
 layout(binding=15) ByteAddressBuffer node_mask;
 layout(binding=16) StructuredBuffer<float4> overlay_params;
@@ -658,11 +847,90 @@ layout(binding=28) RWStructuredBuffer<int32_t> out_orig_ids;
 #endif
 #if LFS_QUANT_POOL
 // Per-page dequant frames (lod_pool_quant.hpp PageFrame), bound after every
-// variant-specific binding so the C++ buffer list just appends it last.
+// variant-specific binding except the deleted mask that follows it.
 #if LFS_PROJECTION_SURVIVORS
 layout(binding=29) StructuredBuffer<float4> page_frames;
 #else
 layout(binding=24) StructuredBuffer<float4> page_frames;
+#endif
+#endif
+#if LFS_SHN_Q16
+// Per-256-splat float2 (min,max) bounds for pad-dropped q16 SH rest.
+// Appended before the deleted-mask binding like page_frames.
+#if LFS_PROJECTION_SURVIVORS
+layout(binding=29) StructuredBuffer<float2> shN_bounds;
+#else
+layout(binding=24) StructuredBuffer<float2> shN_bounds;
+#endif
+#endif
+
+#if LFS_PROJECTION_SURVIVORS
+  #if LFS_QUANT_POOL || LFS_SHN_Q16
+layout(binding=30) ByteAddressBuffer deleted_mask;
+  #else
+layout(binding=29) ByteAddressBuffer deleted_mask;
+  #endif
+#else
+  #if LFS_QUANT_POOL || LFS_SHN_Q16
+layout(binding=25) ByteAddressBuffer deleted_mask;
+  #else
+layout(binding=24) ByteAddressBuffer deleted_mask;
+  #endif
+#endif
+
+#if LFS_CUSTOM_EFFECT
+extern struct LfsBoundEffect : _LfsEffects;
+
+// Context of the bound effect for one element, from the custom tail.
+LfsContext custom_context(uint binding, float4x4 object_to_world) {
+    const uint tail = OVERLAY_PARAM_COUNT;
+    const float4 timing = overlay_params[tail + LFS_VK_CUSTOM_TIMING_SLOT];
+    const uint view = tail + LFS_VK_CUSTOM_WORLD_TO_VIEW_SLOT;
+    LfsContext ctx;
+    ctx.time = timing.x;
+    ctx.progress = timing.y;
+    ctx.softness = timing.z;
+    ctx.radius = timing.w;
+    ctx.boundsMin = overlay_params[tail + LFS_VK_CUSTOM_BOUNDS_MIN_SLOT].xyz;
+    ctx.boundsMax = overlay_params[tail + LFS_VK_CUSTOM_BOUNDS_MAX_SLOT].xyz;
+    ctx.center = overlay_params[tail + LFS_VK_CUSTOM_CENTER_SLOT].xyz;
+    ctx.objectToWorld = object_to_world;
+    ctx.worldToView = float4x4(overlay_params[view], overlay_params[view + 1u],
+                               overlay_params[view + 2u], overlay_params[view + 3u]);
+    ctx.cameraPosition = overlay_params[tail + LFS_VK_CUSTOM_CAMERA_POSITION_SLOT].xyz;
+    ctx.cameraIntrinsics = overlay_params[tail + LFS_VK_CUSTOM_INTRINSICS_SLOT];
+    ctx.distortionCoefficients = overlay_params[tail + LFS_VK_CUSTOM_DISTORTION_SLOT];
+    const uint4 image = asuint(overlay_params[tail + LFS_VK_CUSTOM_IMAGE_SLOT]);
+    ctx.imageSize = image.xy;
+    ctx.cameraModel = image.z;
+    const uint parameters = tail + LFS_VK_CUSTOM_HEADER_SLOTS + binding * LFS_VK_CUSTOM_PARAMETER_SLOTS;
+    for (uint i = 0u; i < LFS_VK_CUSTOM_PARAMETER_SLOTS; ++i)
+        ctx.values[i] = overlay_params[parameters + i];
+    return ctx;
+}
+
+// The effect of the published program set `binding` runs.
+uint custom_effect(uint binding) {
+    const uint tail = OVERLAY_PARAM_COUNT;
+    const uint bindings = asuint(overlay_params[tail + LFS_VK_CUSTOM_HEADER_SLOT]).y;
+    const uint effects = tail + LFS_VK_CUSTOM_HEADER_SLOTS + bindings * LFS_VK_CUSTOM_PARAMETER_SLOTS;
+    return asuint(overlay_params[effects + binding / 4u])[binding % 4u];
+}
+
+[ForceInline]
+bool custom_element_finite(LfsElement e) {
+    return all(isfinite(e.position)) && all(isfinite(e.scale)) && all(isfinite(e.rotation)) &&
+           all(isfinite(e.color)) && isfinite(e.opacity);
+}
+
+#if LFS_3DGUT_PROJECTION
+// Geometry for the custom 3DGUT raster (custom_effect_layout.inc), bound after
+// the deleted mask.
+  #if LFS_QUANT_POOL || LFS_SHN_Q16
+layout(binding=26) RWStructuredBuffer<float4> out_custom_geometry;
+  #else
+layout(binding=25) RWStructuredBuffer<float4> out_custom_geometry;
+  #endif
 #endif
 #endif
 
@@ -670,9 +938,8 @@ layout(binding=24) StructuredBuffer<float4> page_frames;
 // Legacy N-wide variant only: the survivor-list variant never clears, because
 // rejected splats simply do not append a compact slot.
 [ForceInline]
-void clear_forward_projection_output(uint out_idx, uint overlay_flags) {
-    out_overlay_flags[out_idx] = overlay_flags;
-    out_radii[out_idx] = 0;
+void clear_forward_projection_output(uint out_idx, uint overlay_flags, uint lod_enabled) {
+    write_overlay_byte(out_overlay_flags, out_idx, overlay_flags, lod_enabled);
     out_tiles_touched[out_idx] = 0;
   #if USE_EMULATED_INT64
     out_rect_tile_space[2*out_idx+0] = 0;
@@ -724,7 +991,7 @@ void main(
     uint3 dispatchThreadID : SV_DispatchThreadID,
     uniform Uniforms uniforms
 ) {
-    const uint active_sh = uniforms.active_sh;
+    uint active_sh = uniforms.active_sh;
     const uint model_transform_count = uniforms.step;
     const uint image_height = uniforms.image_height;
     const uint image_width = uniforms.image_width;
@@ -761,7 +1028,7 @@ void main(
         if ((uniforms.lod_enabled & 32u) != 0u) {
             const uint valid = min(lod_counts[0], uniforms.lod_count);
             if (render_idx >= valid) {
-                clear_forward_projection_output(out_idx, 0u);
+                clear_forward_projection_output(out_idx, 0u, uniforms.lod_enabled);
                 return;
             }
         }
@@ -769,7 +1036,7 @@ void main(
         g_idx = lod_indices[render_idx];
         if (g_idx == 0xffffffffu || g_idx >= uniforms.model_num_splats) {
           #if EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD && !LFS_PROJECTION_SURVIVORS
-            clear_forward_projection_output(out_idx, 0u);
+            clear_forward_projection_output(out_idx, 0u, uniforms.lod_enabled);
           #endif
             return;
         }
@@ -777,6 +1044,15 @@ void main(
             ? lod_logical_indices[render_idx]
             : g_idx;
     }
+
+  #if EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD
+    if ((uniforms.lod_enabled & 128u) != 0u && read_byte(deleted_mask, g_idx) != 0u) {
+      #if !LFS_PROJECTION_SURVIVORS
+        clear_forward_projection_output(out_idx, 0u, uniforms.lod_enabled);
+      #endif
+        return;
+    }
+  #endif
 
   #if EXPORT_MODE == EXPORT_MODE_VULKAN_BACKWARD
     // no overlap
@@ -817,6 +1093,22 @@ void main(
         active_sh,
         uniforms.shN_layout_slots
       );
+    #elif LFS_SHN_Q16
+    Gaussian_3D gauss = load_gaussian_split(
+        g_idx, xyz_ws, sh0, uniforms.shN_address, shN_bounds, rotations,
+        scaling_raw, opacity_raw,
+        uniforms.lod_enabled,
+        active_sh,
+        uniforms.shN_layout_slots
+      );
+    #elif LFS_SHN_F16
+    Gaussian_3D gauss = load_gaussian_split(
+        g_idx, xyz_ws, sh0, uniforms.shN_address, rotations,
+        scaling_raw, opacity_raw,
+        uniforms.lod_enabled,
+        active_sh,
+        uniforms.shN_layout_slots
+      );
     #else
     Gaussian_3D gauss = load_gaussian_split(
         g_idx, xyz_ws, sh0, shN, rotations,
@@ -826,9 +1118,11 @@ void main(
         uniforms.shN_layout_slots
       );
     #endif
+#if !LFS_REVEAL
     if (lod_active && (uniforms.lod_enabled & 16u) != 0u) {
         gauss.opacities *= clamp(lod_weights[render_idx], 0.0f, 1.0f);
     }
+#endif
   #else
     #if EXPORT_MODE == EXPORT_MODE_VULKAN_BACKWARD && !EARLY_RETURN_ON_ZERO_GRAD
     Gaussian_3D gauss = load_zero_gaussian();
@@ -849,13 +1143,21 @@ void main(
     uint overlay_flags = active_state.overlay_flags;
     uint model_transform_base = active_state.model_transform_base;
     bool model_transform_enabled = active_state.model_transform_enabled;
+    // Coefficients retain their full storage layout. The fourth transform row
+    // carries a per-node evaluation cap, avoiding loss of inactive source SH.
+    if (model_transform_enabled) {
+        float node_sh_code = model_transforms[model_transform_base + 3u].x;
+        if (node_sh_code >= 1.0f && node_sh_code <= 4.0f) {
+            active_sh = min(active_sh, uint(node_sh_code) - 1u);
+        }
+    }
     float3 mean_ws = active_state.mean_ws;
 
     if (!active_state.active) {
       #if LFS_PROJECTION_SURVIVORS
         return;
       #else
-        clear_forward_projection_output(out_idx, overlay_flags);
+        clear_forward_projection_output(out_idx, overlay_flags, uniforms.lod_enabled);
         return;
       #endif
     }
@@ -863,31 +1165,191 @@ void main(
 
     const bool spark_rad_opacity_path = (uniforms.lod_enabled & 4u) != 0u;
 
+#if EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD
+    if (uniforms.splat_render_profile == 1u && !spark_rad_opacity_path) {
+        gauss.rotations = lfsPortalCompactRotation(gauss.rotations);
+        gauss.scales = lfsPortalCompactScales(gauss.scales);
+        gauss.opacities = lfsPortalCompactOpacity(gauss.opacities);
+    }
+#if LFS_CUSTOM_EFFECT && LFS_3DGUT_PROJECTION
+    const float4 gut_source_rotation = gauss.rotations;
+    const float3 gut_source_scale = gauss.scales;
+    const float gut_source_opacity = gauss.opacities;
+#endif
+#if LFS_REVEAL
+    float4 reveal = overlay_params[OVERLAY_PARAM_REVEAL];
+    float reveal_color = 1.0f;
+    float reveal_color_add = 0.0f;
+    float reveal_color_multiplier = 1.0f;
+    float3 reveal_edge_rgb = float3(0.0f);
+    float reveal_grayscale = 0.0f;
+    if (overlay_enabled(reveal.x)) {
+        float4 bounds = overlay_params[OVERLAY_PARAM_REVEAL_EFFECT_BOUNDS];
+        LfsRevealEffect effect = lfs_reveal_effect(mean_ws, gauss.scales, reveal, bounds);
+        if (effect.scale_mix <= 0.0001f && effect.seed_scale <= 0.0001f) {
+          #if LFS_PROJECTION_SURVIVORS
+            return;
+          #else
+            clear_forward_projection_output(out_idx, overlay_flags, uniforms.lod_enabled);
+            return;
+          #endif
+        }
+        gauss.opacities = lerp(0.3f, gauss.opacities, effect.color_mix) * effect.opacity_multiplier + effect.color_add;
+        gauss.scales = gauss.scales * effect.scale_mix + effect.seed_scale;
+        float4 q = gauss.rotations;
+        float c = cos(effect.spin*0.5f), s = sin(effect.spin*0.5f);
+        gauss.rotations = float4(c*q.x-s*q.z, c*q.y+s*q.w, c*q.z+s*q.x, c*q.w-s*q.y);
+        reveal_color = effect.color_mix;
+        reveal_color_multiplier = effect.opacity_multiplier;
+        reveal_color_add = effect.color_add;
+        reveal_edge_rgb = effect.edge_rgb;
+        reveal_grayscale = effect.grayscale;
+        if (int(round(bounds.x)) == 11 && reveal.w < 1.0f) {
+            // The light follows the viewing position.
+            float4x3 view = transpose(cam.world_view_transform);
+            float3 eye = -mul(float3x3(view), view[3]);
+            float range = max(length(float2(bounds.w, max(abs(reveal.y), abs(reveal.z)))), 0.0001f);
+            float fade = saturate((length(mean_ws - eye) - range * 0.1f) / (range * 0.02f));
+            reveal_grayscale = fade * (1.0f - smoothstep(0.9f, 1.0f, reveal.w));
+        }
+        mean_ws = effect.position;
+    }
+#if LFS_CUSTOM_EFFECT
+    // One evaluation of the binding chain after the built-in geometry and color
+    // stages. SH is evaluated before the chain and its color is final: a moved
+    // element keeps the view-dependent color of its position before the
+    // chain. Projection normalizes the rotation as it does stored ones.
+    const uint4 custom = custom_chain(overlay_params, active_state.node_idx);
+    const bool custom_bound = custom_chain_bound(custom);
+    float3 custom_rgb = float3(0.0f);
+  #if LFS_3DGUT_PROJECTION
+    bool custom_moved = false;
+    bool custom_reshaped = false;
+    bool custom_faded = false;
+  #endif
+    if (custom_bound) {
+        LFS_SOURCE_VIEW_DIRECTION(mean_ws, cam, model_transforms, model_transform_base, model_transform_enabled)
+        custom_rgb = compute_color_from_sh_coeffs(gauss.sh_coeffs, dir, active_sh);
+        LFS_REVEAL_SHADE(custom_rgb, reveal_color, reveal_color_multiplier, reveal_color_add,
+                         reveal_grayscale, reveal_edge_rgb)
+        const LfsElement element = {mean_ws, gauss.scales, gauss.rotations, custom_rgb, gauss.opacities,
+                                    float3(0.0f), logical_idx, custom.w, 0u};
+        const float4x4 object_to_world = model_transform_enabled
+            ? float4x4(model_transforms[model_transform_base], model_transforms[model_transform_base + 1u],
+                       model_transforms[model_transform_base + 2u], float4(0.0f, 0.0f, 0.0f, 1.0f))
+            : float4x4(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                       0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+        LfsElement result = element;
+        for (uint i = 0u; i < 3u; ++i) {
+            if (custom[i] == LFS_VK_CUSTOM_NONE)
+                continue;
+            LfsBoundEffect bound;
+            result = bound.apply(custom_effect(custom[i]), result, custom_context(custom[i], object_to_world));
+            // Host metadata is read-only.
+            result.normal = element.normal;
+            result.index = element.index;
+            result.objectId = element.objectId;
+            result.kind = element.kind;
+        }
+        if (!custom_element_finite(result)) {
+          #if LFS_PROJECTION_SURVIVORS
+            return;
+          #else
+            clear_forward_projection_output(out_idx, overlay_flags, uniforms.lod_enabled);
+            return;
+          #endif
+        }
+        // Scales are positive and bounded like loaded ones.
+        result.scale = min(abs(result.scale), float3(exp(MAX_RAW_SCALE)));
+        result.opacity = max(result.opacity, 0.0f);
+      #if LFS_3DGUT_PROJECTION
+        custom_moved = any(result.position != element.position);
+        custom_reshaped = any(result.scale != element.scale) || any(result.rotation != element.rotation);
+        custom_faded = result.opacity != element.opacity;
+      #endif
+        mean_ws = result.position;
+        gauss.scales = result.scale;
+        gauss.rotations = result.rotation;
+        gauss.opacities = result.opacity;
+        custom_rgb = result.color;
+    }
+  #if LFS_3DGUT_PROJECTION
+    // The custom raster's geometry: the legacy raster's built-in reconstruction
+    // from the source attributes, with what the effect changed taken from it.
+    float3 gut_center = active_state.mean_ws;
+    float3x3 gut_rows = gut_inverse_scale_rotation(gut_source_rotation, gut_source_scale);
+    float gut_opacity = gut_source_opacity;
+    if (overlay_enabled(reveal.x)) {
+        float3 row_scales = 1.0f / max(float3(length(gut_rows[0]), length(gut_rows[1]), length(gut_rows[2])), 1e-8f);
+        float4 bounds = overlay_params[OVERLAY_PARAM_REVEAL_EFFECT_BOUNDS];
+        LFS_REVEAL_GUT(gut_center, gut_rows, gut_opacity, row_scales, reveal, bounds)
+    }
+    if (custom_moved)
+        gut_center = mean_ws;
+    if (custom_reshaped)
+        gut_rows = gut_inverse_scale_rotation(gauss.rotations, gauss.scales);
+    if (custom_faded)
+        gut_opacity = gauss.opacities;
+    float3x3 inv_linear;
+    if (model_transform_enabled &&
+        inverse_3x3(linear_transform_rows(model_transforms, model_transform_base), inv_linear))
+        gut_rows = mul(gut_rows, inv_linear);
+  #endif
+#endif
+    if (lod_active && (uniforms.lod_enabled & 16u) != 0u)
+        gauss.opacities *= clamp(lod_weights[render_idx], 0.0f, 1.0f);
+#endif // LFS_REVEAL
+#endif
+
     // projection (differentiable)
   #if EXPORT_MODE != EXPORT_MODE_VULKAN_BACKWARD
     // forward
+    // Project in the source viewport's pixel units so fixed dilation and the
+    // 512-pixel covariance cap do not shrink splats in high-resolution exports.
+    // Rescale the footprint before binning into the full-resolution tile grid.
+    const float rasterization_scale = uniforms.rasterization_scale > 0.0f
+        ? uniforms.rasterization_scale : 1.0f;
+    Camera projection_cam = cam;
+    if (rasterization_scale != 1.0f) {
+        projection_cam.fx /= rasterization_scale;
+        projection_cam.fy /= rasterization_scale;
+        projection_cam.cx /= rasterization_scale;
+        projection_cam.cy /= rasterization_scale;
+        projection_cam.W = max(1, int(round(float(cam.W) / rasterization_scale)));
+        projection_cam.H = max(1, int(round(float(cam.H) / rasterization_scale)));
+    }
   #if LFS_3DGUT_PROJECTION
     Splat_2D_Vertex splat = project_gaussian_to_camera_gut(
         gauss,
-        cam,
+        projection_cam,
         active_sh,
         mean_ws,
         model_transforms,
         model_transform_base,
         model_transform_enabled,
-        (uniforms.mip_filter & 1u) != 0u);
+        // Portal GUT keeps its 0.3 dilation and raw opacity when AA is enabled.
+        (uniforms.mip_filter & 1u) != 0u &&
+            (uniforms.splat_render_profile != 1u || spark_rad_opacity_path));
   #else
     Splat_2D_Vertex splat = project_gaussian_to_camera_model(
         gauss,
-        cam,
+        projection_cam,
         active_sh,
         mean_ws,
         model_transforms,
         model_transform_base,
         model_transform_enabled,
         (uniforms.mip_filter & 1u) != 0u,
-        spark_rad_opacity_path);
+        spark_rad_opacity_path,
+        uniforms.splat_render_profile == 1u && !spark_rad_opacity_path);
   #endif
+    if (rasterization_scale != 1.0f) {
+        const float variance_scale = rasterization_scale * rasterization_scale;
+        splat.xyz_vs.xy = (splat.xyz_vs.xy + 0.5f) * rasterization_scale - 0.5f;
+        splat.cov_vs *= variance_scale;
+        splat.inv_cov_vs_opac.xyz /= variance_scale;
+        splat.det *= variance_scale * variance_scale;
+    }
   #else
     // backward
     float2 v_out_xy_vs = is_zero_grad ? float2(0) : v_output_xy_vs[g_idx];
@@ -911,19 +1373,35 @@ void main(
 
     // radii, bounds, number of tiles
 #if EXPORT_MODE != EXPORT_MODE_VULKAN_BACKWARD
-    splat.xyz_vs.xy -= float2(uniforms.render_origin_x, uniforms.render_origin_y);
+    if (!full_frame_binning(uniforms)) {
+        splat.xyz_vs.xy -= float2(uniforms.render_origin_x, uniforms.render_origin_y);
+    }
 
+    float opacity_threshold = ALPHA_THRESHOLD;
+#if EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD
+    if (uniforms.splat_render_profile == 1u && !spark_rad_opacity_path)
+        opacity_threshold = 1.0f / 255.0f;
+#endif
     if (splat.xyz_vs.z <= NEAR_CLIP ||
-        splat.inv_cov_vs_opac.w <= ALPHA_THRESHOLD ||
+        splat.inv_cov_vs_opac.w <= opacity_threshold ||
         splat.det <= 0.0
     ) {
         #if EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD && !LFS_PROJECTION_SURVIVORS
-            clear_forward_projection_output(out_idx, overlay_flags);
+            clear_forward_projection_output(out_idx, overlay_flags, uniforms.lod_enabled);
         #endif
         return;
     }
 
     Splat_2D_Vertex splat_dist = splat;
+#if LFS_3DGUT_PROJECTION && EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD
+    if (uniforms.splat_render_profile == 1u && !spark_rad_opacity_path) {
+        // An ellipse with twice the billboard covariance contains its four
+        // corners. Keep the raw covariance for the exact fragment bound.
+        splat_dist.inv_cov_vs_opac.xyz = portal_gut_bin_inverse(splat.inv_cov_vs_opac.xyz, cam.W, cam.H);
+        splat_dist.cov_vs = compute_inverse(splat_dist.inv_cov_vs_opac.xyz);
+        splat_dist.det = compute_det(splat_dist.cov_vs);
+    }
+#endif
 
     float radius = splat_radius(splat_dist.cov_vs.xyz, splat_dist.det);
     bool equirectangular_camera = is_equirectangular_camera(cam);
@@ -931,22 +1409,34 @@ void main(
   #if TILE_CULLING_MODE == 0
     float2 radii = float2(radius);
   #else
+  #if LFS_3DGUT_PROJECTION && EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD
+    float extend = spark_rad_opacity_path
+        ? sqrt(2.0f * power_threshold_for_spark_rad_opacity(gauss.opacities))
+        : extend_from_opacity(gauss.opacities);
+  #else
     float extend = no_diff extend_from_opacity(gauss.opacities);
+  #endif
     float2 radii = sqrt(max(splat_dist.cov_vs.xz, float2(0.0f))) * extend;
   #endif
     if (equirectangular_camera) {
-        radii.x = min(radii.x, float(image_width));
-        radii.y = min(radii.y, 0.49f * float(image_height));
+        radii.x = min(radii.x, float(camera_width));
+        radii.y = min(radii.y, 0.49f * float(camera_height));
     }
 
+    // GUT keeps a local tile grid, but crops the full-image rectangle only
+    // after choosing its ellipse scan axis. Both count and emission use it.
+    const bool banded_gut = full_frame_binning(uniforms) && is_gut_projection_mode(uniforms.camera_model);
+    const uint bin_grid_width = banded_gut ? (camera_width + TILE_WIDTH - 1u) / TILE_WIDTH : grid_width;
+    const uint bin_grid_height = banded_gut ? (camera_height + TILE_HEIGHT - 1u) / TILE_HEIGHT : grid_height;
     rectangle rect_tile_space = equirectangular_camera
-        ? get_wrapped_rectangle_tile_space(splat_dist.xyz_vs.xy, radii, grid_height, grid_width)
-        : get_rectangle_tile_space(splat_dist.xyz_vs.xy, radii, grid_height, grid_width);
+        ? get_wrapped_rectangle_tile_space(splat_dist.xyz_vs.xy, radii, bin_grid_height, bin_grid_width)
+        : get_rectangle_tile_space(splat_dist.xyz_vs.xy, radii, bin_grid_height, bin_grid_width);
+    const rectangle render_rect = banded_gut ? clip_to_render_grid(rect_tile_space, uniforms) : rect_tile_space;
 
-    int32_t n_tiles = int32_t(rect_tile_space.max_x - rect_tile_space.min_x) * int32_t(rect_tile_space.max_y - rect_tile_space.min_y);
+    int32_t n_tiles = int32_t(render_rect.max_x - render_rect.min_x) * int32_t(render_rect.max_y - render_rect.min_y);
     if (n_tiles == 0) {
         #if EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD && !LFS_PROJECTION_SURVIVORS
-            clear_forward_projection_output(out_idx, overlay_flags);
+            clear_forward_projection_output(out_idx, overlay_flags, uniforms.lod_enabled);
         #endif
         return;
     }
@@ -955,7 +1445,8 @@ void main(
     if (!equirectangular_camera) {
         n_tiles = no_diff count_ellipse_grid_overlaps(
             splat_dist.xyz_vs.xy, splat_dist.inv_cov_vs_opac.xyz/(extend*extend),
-            rect_tile_space
+            render_rect,
+            rect_tile_space.max_y - rect_tile_space.min_y <= rect_tile_space.max_x - rect_tile_space.min_x
         );
     }
   #endif
@@ -996,8 +1487,6 @@ void main(
     out_sort_ids[out_idx] = int32_t(out_idx);
     out_orig_ids[out_idx] = int32_t(logical_idx);
 #else
-    // out_radii[g_idx] = (uint32_t)radius;  // inria
-    out_radii[out_idx] = (uint32_t)ceil(max(radii.x, radii.y));  // gsplat, only used in densification
     out_tiles_touched[out_idx] = n_tiles;
   #if USE_EMULATED_INT64
     out_rect_tile_space[2*out_idx+0] = (int32_t)rect_tile_space.min_x | ((int32_t)rect_tile_space.min_y << 16);
@@ -1007,7 +1496,7 @@ void main(
   #endif
 
     if (n_tiles == 0) {
-        out_overlay_flags[out_idx] = overlay_flags;
+        write_overlay_byte(out_overlay_flags, out_idx, overlay_flags, uniforms.lod_enabled);
         return;
     }
 
@@ -1027,16 +1516,43 @@ void main(
 
 #if EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD
 
+#if LFS_CUSTOM_EFFECT
+    // Unbound elements take SH here, after the visibility tests, as legacy
+    // projection does. Its own color is unused in custom hosts.
+    if (!custom_bound) {
+        LFS_SOURCE_VIEW_DIRECTION(mean_ws, cam, model_transforms, model_transform_base, model_transform_enabled)
+        custom_rgb = compute_color_from_sh_coeffs(gauss.sh_coeffs, dir, active_sh);
+        LFS_REVEAL_SHADE(custom_rgb, reveal_color, reveal_color_multiplier, reveal_color_add,
+                         reveal_grayscale, reveal_edge_rgb)
+    }
+    splat.rgb = custom_rgb;
+  #if LFS_3DGUT_PROJECTION
+    const uint geometry = out_idx * LFS_VK_CUSTOM_GEOMETRY_FLOAT4S;
+    out_custom_geometry[geometry] = float4(gut_center, gut_opacity);
+    out_custom_geometry[geometry + 1u] = float4(gut_rows[0], 0.0f);
+    out_custom_geometry[geometry + 2u] = float4(gut_rows[1], 0.0f);
+    out_custom_geometry[geometry + 3u] = float4(gut_rows[2], 0.0f);
+  #endif
+#elif LFS_REVEAL
+    LFS_REVEAL_SHADE(splat.rgb, reveal_color, reveal_color_multiplier, reveal_color_add,
+                     reveal_grayscale, reveal_edge_rgb)
+#endif
     if ((uniforms.lod_enabled & 2u) != 0u) {
         const float3 debug_rgb = lod_debug_color(lod_levels[render_idx]);
         splat.rgb *= debug_rgb;
     }
 
     out_xy_vs[out_idx] = splat.xyz_vs.xy;
-    out_depths[out_idx] = splat.xyz_vs.z;
+    out_depths[out_idx] = splat.xyz_vs.z - uniforms.depth_offset;
     out_inv_cov_vs[out_idx] = splat.inv_cov_vs_opac;
+    if (uniforms.splat_render_profile == 1u && !spark_rad_opacity_path) {
+        splat.rgb = lfsPortalCompactColor(splat.rgb);
+    }
+    if (uniforms.splat_render_profile == 1u && uniforms.color_tonemapping != 0u) {
+        splat.rgb = lfsDisplaySplat(splat.rgb, uniforms.color_tonemapping, uniforms.color_exposure);
+    }
     write_t3_float3(splat.rgb, out_idx, out_rgb);
-    out_overlay_flags[out_idx] = overlay_flags;
+    write_overlay_byte(out_overlay_flags, out_idx, overlay_flags, uniforms.lod_enabled);
 
 #elif EXPORT_MODE == EXPORT_MODE_VULKAN_BACKWARD
 

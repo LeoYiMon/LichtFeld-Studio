@@ -8,6 +8,7 @@
 #include "core/error_codes.hpp"
 #include "core/failure_report.hpp"
 #include "core/logger.hpp"
+#include "core/memory_pressure.hpp"
 
 #include <algorithm>
 #include <array>
@@ -587,9 +588,12 @@ namespace lfs::core {
 
     unsigned diagnostic_modes() noexcept {
         static const unsigned modes = [] {
+            const auto sync_debug_value = environment::value("LFS_CUDA_SYNC_DEBUG");
+            const auto vk_validation_fatal_value = environment::value("LFS_VK_VALIDATION_FATAL");
             const ParsedDiagnosticModes parsed = parse_diagnostic_modes(
-                environment::value("LFS_CUDA_SYNC_DEBUG"),
-                environment::value("LFS_VK_VALIDATION_FATAL"));
+                sync_debug_value ? std::optional<std::string_view>{*sync_debug_value} : std::nullopt,
+                vk_validation_fatal_value ? std::optional<std::string_view>{*vk_validation_fatal_value}
+                                          : std::nullopt);
             try {
                 if (parsed.legacy_alias_present) {
                     std::fprintf(
@@ -811,6 +815,24 @@ namespace lfs::core {
         emit_cuda_failure_report(
             completion.effective_error, state, expression, message, location,
             completion.post_sync_error, completion.post_peek_error, true);
+        // Running out of VRAM is recoverable: training retries or skips work on
+        // a typed allocation failure. The error is consumed so the next launch
+        // check does not report it again.
+        if (completion.effective_error == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            int device = 0;
+            if (cudaGetDevice(&device) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            throw MemoryAllocationError(AllocationFailure{
+                .domain = MemoryDomain::CudaDevice,
+                .device = device,
+                .stream = state.stream,
+                .label = "cuda.check",
+                .operation = "cuda.call",
+                .native_error = cudaErrorMemoryAllocation,
+            });
+        }
         throw std::runtime_error(std::format(
             "CUDA call failed: {} at {}:{}", expression, location.file_name(), location.line()));
     }

@@ -6,6 +6,8 @@
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/path_utils.hpp"
+#include "core/training_progress_json.hpp"
+#include "shaders/shader_api.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,7 +26,12 @@ namespace lfs::app {
         SubscriptionQueue,
     };
 
-    inline constexpr std::array<std::string_view, 22> kMcpRuntimeEventTypes = {
+    inline constexpr std::array<std::string_view, 26> kMcpRuntimeEventTypes = {
+        "shader.compile.started",
+        "shader.compile.completed",
+        "shader.compile.failed",
+        "shader.bindings.changed",
+        "shader.applied",
         "editor.started",
         "editor.completed",
         "scene.loaded",
@@ -39,7 +46,6 @@ namespace lfs::app {
         "dataset.load_started",
         "dataset.load_progress",
         "dataset.load_completed",
-        "checkpoint.saved",
         "export.completed",
         "export.failed",
         "video_export.completed",
@@ -49,7 +55,12 @@ namespace lfs::app {
         "disk_space.save_failed",
     };
 
-    inline constexpr std::array<std::string_view, 28> kMcpSubscriptionEventTypes = {
+    inline constexpr std::array<std::string_view, 32> kMcpSubscriptionEventTypes = {
+        "shader.compile.started",
+        "shader.compile.completed",
+        "shader.compile.failed",
+        "shader.bindings.changed",
+        "shader.applied",
         "editor.started",
         "editor.completed",
         "scene.loaded",
@@ -69,7 +80,6 @@ namespace lfs::app {
         "dataset.load_progress",
         "dataset.load_completed",
         "render.frame",
-        "checkpoint.saved",
         "keyframes.changed",
         "export.completed",
         "export.failed",
@@ -86,6 +96,8 @@ namespace lfs::app {
             return "ply";
         case core::ExportFormat::SOG:
             return "sog";
+        case core::ExportFormat::SSOG:
+            return "ssog";
         case core::ExportFormat::SPZ:
             return "spz";
         case core::ExportFormat::HTML_VIEWER:
@@ -98,6 +110,17 @@ namespace lfs::app {
             return "rad";
         case core::ExportFormat::COLMAP:
             return "colmap";
+        case core::ExportFormat::TRIGSBIN:
+            return "trigsbin";
+        case core::ExportFormat::ASOG:
+            return "asog";
+        case core::ExportFormat::GLB:
+            return "glb";
+        case core::ExportFormat::GALLERY_SCENE:
+        case core::ExportFormat::GALLERY_SOG:
+        case core::ExportFormat::GALLERY_SSOG:
+        case core::ExportFormat::GALLERY_SPZ:
+            return "licht";
         }
         return "unknown";
     }
@@ -128,6 +151,10 @@ namespace lfs::app {
                                      const McpEventStreamKind kind,
                                      PublishFn&& publish) {
         auto publisher = std::make_shared<std::decay_t<PublishFn>>(std::forward<PublishFn>(publish));
+        handlers.subscribe<vis::shaders::ShaderEvent>([publisher](const auto& event) {
+            std::invoke(*publisher, std::string(vis::shaders::shaderEventName(event.kind)),
+                        vis::shaders::shaderEvent(event));
+        });
         auto register_handler = [&handlers, publisher]<typename Event, typename Builder>(
                                     std::string_view type,
                                     Builder&& builder) {
@@ -173,12 +200,7 @@ namespace lfs::app {
             return nlohmann::json{{"total_iterations", event.total_iterations}};
         });
         register_handler.template operator()<core::events::state::TrainingProgress>("training.progress", [](const auto& event) {
-            return nlohmann::json{
-                {"iteration", event.iteration},
-                {"loss", event.loss},
-                {"num_gaussians", static_cast<int64_t>(event.num_gaussians)},
-                {"is_refining", event.is_refining},
-            };
+            return nlohmann::json(event);
         });
         register_handler.template operator()<core::events::state::TrainingPaused>("training.paused", [](const auto& event) {
             return nlohmann::json{{"iteration", event.iteration}};
@@ -230,12 +252,6 @@ namespace lfs::app {
             }
             return payload;
         });
-        register_handler.template operator()<core::events::state::CheckpointSaved>("checkpoint.saved", [](const auto& event) {
-            return nlohmann::json{
-                {"iteration", event.iteration},
-                {"path", core::path_to_utf8(event.path)},
-            };
-        });
         register_handler.template operator()<core::events::state::ExportCompleted>("export.completed", [](const auto& event) {
             return nlohmann::json{
                 {"path", core::path_to_utf8(event.path)},
@@ -276,7 +292,6 @@ namespace lfs::app {
                 {"required_bytes", static_cast<int64_t>(event.required_bytes)},
                 {"available_bytes", static_cast<int64_t>(event.available_bytes)},
                 {"is_disk_space_error", event.is_disk_space_error},
-                {"is_checkpoint", event.is_checkpoint},
             };
         });
 
@@ -290,6 +305,7 @@ namespace lfs::app {
         register_handler.template operator()<core::events::state::PLYAdded>("scene.node_added", [](const auto& event) {
             return nlohmann::json{
                 {"name", event.name},
+                {"uuid", event.uuid.to_string()},
                 {"node_gaussians", static_cast<int64_t>(event.node_gaussians)},
                 {"total_gaussians", static_cast<int64_t>(event.total_gaussians)},
                 {"is_visible", event.is_visible},
@@ -301,6 +317,7 @@ namespace lfs::app {
         register_handler.template operator()<core::events::state::PLYRemoved>("scene.node_removed", [](const auto& event) {
             return nlohmann::json{
                 {"name", event.name},
+                {"uuid", event.uuid.to_string()},
                 {"children_kept", event.children_kept},
                 {"parent_of_removed", event.parent_of_removed},
             };

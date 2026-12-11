@@ -6,15 +6,18 @@
 
 #include "geometry/euclidean_transform.hpp"
 #include "rendering/frame_contract.hpp"
+#include "rendering/rasterizer/vulkan/src/gt_loss_heatmap.h"
 #include "rendering/render_constants.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace lfs::vis {
 
@@ -34,7 +37,7 @@ namespace lfs::vis {
 
     enum class SplitViewMode {
         Disabled,
-        PLYComparison,
+        NodeComparison,
         GTComparison,
         IndependentDual
     };
@@ -43,7 +46,25 @@ namespace lfs::vis {
         RGB = 0,
         Normal = 1,
         Depth = 2,
+        Loss = 3,
     };
+
+    [[nodiscard]] inline bool gtComparisonUsesRGBReference(
+        const GTComparisonMode mode) noexcept {
+        return mode == GTComparisonMode::RGB ||
+               mode == GTComparisonMode::Loss;
+    }
+
+    [[nodiscard]] inline bool gtComparisonShowsLoss(
+        const GTComparisonMode mode) noexcept {
+        return mode == GTComparisonMode::Loss;
+    }
+
+    [[nodiscard]] inline glm::vec3 gtLossHeatmapColor(
+        const glm::vec3& ground_truth,
+        const glm::vec3& rendered) noexcept {
+        return lfs::rendering::lfsGtLossHeatmapColor(ground_truth, rendered);
+    }
 
     enum class SplitViewPanelId : uint8_t {
         Left = 0,
@@ -53,6 +74,7 @@ namespace lfs::vis {
     enum class EnvironmentBackgroundMode {
         SolidColor = 0,
         Equirectangular = 1,
+        Skysphere = 2,
     };
 
     inline constexpr std::string_view kDefaultEnvironmentMapPath =
@@ -63,11 +85,42 @@ namespace lfs::vis {
     }
 
     [[nodiscard]] inline bool splitViewUsesComparisonPanels(const SplitViewMode mode) {
-        return mode == SplitViewMode::PLYComparison || mode == SplitViewMode::GTComparison;
+        return mode == SplitViewMode::NodeComparison || mode == SplitViewMode::GTComparison;
     }
 
-    [[nodiscard]] inline bool splitViewUsesPLYComparison(const SplitViewMode mode) {
-        return mode == SplitViewMode::PLYComparison;
+    [[nodiscard]] inline bool splitViewUsesNodeComparison(const SplitViewMode mode) {
+        return mode == SplitViewMode::NodeComparison;
+    }
+
+    // Ordered pair of comparable node indices for a node-comparison offset.
+    // The sequence walks unique unordered pairs (0,1), (0,2), ..., (n-2,n-1).
+    [[nodiscard]] inline std::optional<std::pair<size_t, size_t>>
+    nodeComparisonPairForOffset(const size_t node_count, const size_t offset) {
+        if (node_count < 2) {
+            return std::nullopt;
+        }
+
+        size_t remaining = offset % ((node_count * (node_count - 1)) / 2);
+        for (size_t left = 0; left + 1 < node_count; ++left) {
+            const size_t row_count = node_count - left - 1;
+            if (remaining < row_count) {
+                return std::pair<size_t, size_t>{left, left + 1 + remaining};
+            }
+            remaining -= row_count;
+        }
+
+        return std::nullopt;
+    }
+
+    // Select a validation pair containing the provisional node without changing
+    // the stored comparison offset. Keep the displayed left model when possible.
+    [[nodiscard]] inline size_t nodeComparisonImportOffset(size_t count, size_t offset, size_t provisional) {
+        const auto displayed = nodeComparisonPairForOffset(count, offset);
+        if (!displayed || provisional >= count || displayed->first == provisional || displayed->second == provisional)
+            return offset;
+        const size_t left = std::min(displayed->first, provisional);
+        const size_t right = std::max(displayed->first, provisional);
+        return left * (2 * count - left - 1) / 2 + right - left - 1;
     }
 
     [[nodiscard]] inline bool splitViewUsesGTComparison(const SplitViewMode mode) {
@@ -76,6 +129,19 @@ namespace lfs::vis {
 
     [[nodiscard]] inline bool splitViewUsesIndependentPanels(const SplitViewMode mode) {
         return mode == SplitViewMode::IndependentDual;
+    }
+
+    [[nodiscard]] inline float effectiveSceneRenderScale(
+        const float base_scale,
+        const float upscaler_scale,
+        const bool reconstruction_enabled) {
+        const float base = std::isfinite(base_scale) ? std::clamp(base_scale, 0.25f, 1.0f) : 1.0f;
+        if (!reconstruction_enabled)
+            return base;
+        const float reconstruction = std::isfinite(upscaler_scale)
+                                         ? std::clamp(upscaler_scale, 0.25f, 1.0f)
+                                         : 1.0f;
+        return std::clamp(base * reconstruction, 0.25f, 1.0f);
     }
 
     struct SplitViewPanelLayout {
@@ -118,6 +184,71 @@ namespace lfs::vis {
              .end_position = 1.0f},
         }};
     };
+
+    struct NodeComparisonPanelLayout {
+        SplitViewPanelLayout panel;
+        // Maps full-viewport UVs into the panel render target. The render target
+        // includes a margin around the cached splitter position.
+        glm::vec2 texcoord_scale{1.0f, 1.0f};
+        glm::vec2 texcoord_offset{0.0f, 0.0f};
+    };
+
+    inline constexpr float NODE_COMPARISON_SPLITTER_MARGIN_FRACTION = 0.125f;
+
+    [[nodiscard]] inline std::array<NodeComparisonPanelLayout, 2>
+    makeNodeComparisonPanelLayouts(const int total_width, const float split_position) {
+        const int divider_x = splitViewDividerPixel(total_width, split_position);
+        const int margin = std::clamp(
+            static_cast<int>(std::lround(static_cast<float>(std::max(total_width, 0)) *
+                                         NODE_COMPARISON_SPLITTER_MARGIN_FRACTION)),
+            0,
+            std::max(total_width, 0));
+        const int left_render_width = std::min(total_width, divider_x + margin);
+        const int right_render_x = std::max(0, divider_x - margin);
+        const int right_render_width = std::max(total_width - right_render_x, 0);
+        const auto normalized = [total_width](const int x) {
+            return total_width > 0 ? static_cast<float>(x) / static_cast<float>(total_width) : 0.0f;
+        };
+        const auto scale = [total_width](const int width) {
+            return width > 0 ? static_cast<float>(total_width) / static_cast<float>(width) : 1.0f;
+        };
+        return {{
+            {.panel = {.panel = SplitViewPanelId::Left,
+                       .x = 0,
+                       .width = std::max(left_render_width, 0),
+                       .start_position = 0.0f,
+                       .end_position = normalized(left_render_width)},
+             .texcoord_scale = {scale(left_render_width), 1.0f},
+             .texcoord_offset = {0.0f, 0.0f}},
+            {.panel = {.panel = SplitViewPanelId::Right,
+                       .x = right_render_x,
+                       .width = right_render_width,
+                       .start_position = normalized(right_render_x),
+                       .end_position = 1.0f},
+             .texcoord_scale = {scale(right_render_width), 1.0f},
+             .texcoord_offset = {-normalized(right_render_x) * scale(right_render_width), 0.0f}},
+        }};
+    }
+
+    [[nodiscard]] inline bool nodeComparisonSplitterWithinMargin(
+        const int total_width, const float cached_split_position, const float current_split_position) {
+        if (total_width <= 0) {
+            return false;
+        }
+        const int margin = static_cast<int>(std::lround(
+            static_cast<float>(total_width) * NODE_COMPARISON_SPLITTER_MARGIN_FRACTION));
+        return std::abs(static_cast<float>(splitViewDividerPixel(total_width, cached_split_position) -
+                                           splitViewDividerPixel(total_width, current_split_position))) <= margin;
+    }
+
+    // Normalized texture coordinates address pixel centers at (pixel + 0.5) / extent.
+    // Using extent - 1 here stretches clipped comparison panels by a different amount
+    // whenever their cached widths change, so a divider refresh appears to reframe them.
+    [[nodiscard]] inline float splitViewPixelCenterUv(
+        const int pixel, const int rect_origin, const int rect_extent) {
+        return (static_cast<float>(pixel - rect_origin) + 0.5f) /
+               static_cast<float>(std::max(rect_extent, 1));
+    }
 
     enum class SelectionPreviewMode {
         Centers,
@@ -181,6 +312,9 @@ namespace lfs::vis {
         bool mip_filter = false;
         int sh_degree = 3;
         float render_scale = 1.0f; // Viewer resolution scale (0.25-1.0), does not affect training
+        std::string scene_upscaler = "native";
+        std::string scene_upscaler_preset = "native";
+        float scene_upscaler_scale = 1.0f;
         CameraMetricsMode camera_metrics_mode = CameraMetricsMode::Off;
 
         // Crop box (data stored in scene graph CropBoxData, these are UI toggles only)
@@ -189,10 +323,17 @@ namespace lfs::vis {
         // Ellipsoid (data stored in scene graph EllipsoidData, these are UI toggles only)
         bool show_ellipsoid = false;
         bool use_ellipsoid = false;
-        bool desaturate_unselected = false;     // Desaturate unselected PLYs when one is selected
-        bool desaturate_cropping = false;       // Desaturate outside crop box/ellipsoid instead of hiding
-        bool hide_outside_depth_box = false;    // Hide gaussians outside the selection depth box
-        bool crop_filter_for_selection = false; // Use crop box/ellipsoid as selection filter
+        bool selection_outline = false;
+        float selection_outline_opacity = 1.0f;
+        float selection_outline_width = 2.0f;
+        float selection_outline_threshold = 0.5f;
+        bool selection_outline_holes = true;
+        glm::vec3 selection_outline_color{0.0f, 0.604f, 0.733f};
+        bool isolate_selected_gaussians = false; // Viewport preview only.
+        bool desaturate_unselected = false;      // Desaturate unselected PLYs when one is selected
+        bool desaturate_cropping = false;        // Desaturate outside crop box/ellipsoid instead of hiding
+        bool hide_outside_depth_box = false;     // Hide gaussians outside the selection depth box
+        bool crop_filter_for_selection = false;  // Use crop box/ellipsoid as selection filter
 
         // Appearance correction (PPISP)
         bool apply_appearance_correction = false;
@@ -200,6 +341,14 @@ namespace lfs::vis {
                                AUTO = 1 };
         PPISPMode ppisp_mode = PPISPMode::AUTO;
         PPISPOverrides ppisp_overrides;
+
+        // Display color: tone IDs match none, linear, filmic, hejl, aces, aces2, neutral.
+        float color_exposure = 1.0f;
+        int color_tonemapping = 0;
+        int splat_render_profile = 0; // 0: Studio, 1: standard portal
+        lfs::rendering::GaussianTransparencyMode transparency_mode =
+            lfs::rendering::GaussianTransparencyMode::AlphaBlend;
+        int stochastic_max_frames = lfs::rendering::DEFAULT_STOCHASTIC_REFINEMENT_FRAMES;
 
         // Background
         glm::vec3 background_color = glm::vec3(0.0f, 0.0f, 0.0f);
@@ -217,6 +366,7 @@ namespace lfs::vis {
         bool show_grid = true;
         int grid_plane = 1;
         float grid_opacity = 0.5f;
+        float collision_preview_opacity = 0.4f;
 
         // Point cloud
         bool point_cloud_mode = false;
@@ -230,6 +380,7 @@ namespace lfs::vis {
         // Camera frustums
         bool show_camera_frustums = false; // Master toggle for camera frustum rendering
         float camera_frustum_scale = 0.25f;
+        bool hide_disabled_camera_frustums = false;
         glm::vec3 train_camera_color = glm::vec3(1.0f, 1.0f, 1.0f);
         glm::vec3 eval_camera_color = glm::vec3(1.0f, 0.0f, 0.0f);
 
@@ -241,20 +392,25 @@ namespace lfs::vis {
         GTComparisonMode gt_comparison_mode = GTComparisonMode::RGB;
         float split_position = 0.5f;
         size_t split_view_offset = 0;
+        std::optional<int32_t> split_view_left_node_id;
+        std::optional<int32_t> split_view_right_node_id;
 
         lfs::rendering::GaussianRasterBackend raster_backend = lfs::rendering::GaussianRasterBackend::ThreeDgs;
         bool gut = false;
         bool equirectangular = false;
+        // Live projection override; persisted as optional VIEW state, excluded from render proxies.
+        std::optional<lfs::rendering::GaussianRasterBackend> raster_backend_before_equirectangular;
         bool orthographic = false;
         float ortho_scale = 100.0f; // Pixels per world unit (larger = more zoomed in)
         bool depth_view = false;
+        bool normal_view = false;
+        bool render_mode_controls_open = false;
         float depth_view_min = lfs::rendering::DEFAULT_DEPTH_VIEW_MIN;
         float depth_view_max = lfs::rendering::DEFAULT_DEPTH_VIEW_MAX;
         lfs::rendering::DepthVisualizationMode depth_visualization_mode =
             lfs::rendering::DepthVisualizationMode::Palette;
 
-        // Selection colors (RGB: committed=219,83,83 preview=0,222,76 center=0,154,187)
-        glm::vec3 selection_color_committed{0.859f, 0.325f, 0.325f};
+        // Selection colors (RGB: preview=0,222,76 center=0,154,187); committed splats use their group color
         glm::vec3 selection_color_preview{0.0f, 0.871f, 0.298f};
         glm::vec3 selection_color_center_marker{0.0f, 0.604f, 0.733f};
 
@@ -326,6 +482,7 @@ namespace lfs::vis {
         case GTComparisonMode::RGB:
         case GTComparisonMode::Normal:
         case GTComparisonMode::Depth:
+        case GTComparisonMode::Loss:
             break;
         default:
             settings.gt_comparison_mode = GTComparisonMode::RGB;
@@ -333,23 +490,65 @@ namespace lfs::vis {
         }
     }
 
-    inline void enforceProjectionBackend(RenderSettings& settings) {
+    inline void enforceProjectionBackend(RenderSettings& settings, const bool remember_backend = false) {
+        using Backend = lfs::rendering::GaussianRasterBackend;
+        auto& previous_backend = settings.raster_backend_before_equirectangular;
+        // Full settings restoration must use its saved backend, without a live override.
+        if (!remember_backend) {
+            previous_backend.reset();
+        }
         if (!settings.equirectangular) {
+            if (previous_backend) {
+                if (settings.raster_backend == Backend::ThreeDgut) {
+                    settings.raster_backend = *previous_backend;
+                }
+                settings.gut = lfs::rendering::isGutBackend(settings.raster_backend);
+                previous_backend.reset();
+            }
             return;
         }
-        settings.raster_backend = lfs::rendering::GaussianRasterBackend::ThreeDgut;
+        if (remember_backend && !previous_backend && settings.raster_backend != Backend::ThreeDgut) {
+            previous_backend = settings.raster_backend;
+        }
+        settings.raster_backend = Backend::ThreeDgut;
         settings.gut = true;
     }
 
-    [[nodiscard]] inline bool environmentBackgroundEnabled(const RenderSettings& settings) {
-        return settings.environment_mode == EnvironmentBackgroundMode::Equirectangular &&
-               !settings.environment_map_path.empty();
+    enum class ViewportDisplayMode {
+        RGB,
+        Depth,
+        Normal,
+    };
+
+    // Keep the legacy stored flags, resolving conflicting values in one place.
+    [[nodiscard]] inline ViewportDisplayMode viewportDisplayMode(const RenderSettings& settings) {
+        if (settings.depth_view)
+            return ViewportDisplayMode::Depth;
+        return settings.normal_view ? ViewportDisplayMode::Normal : ViewportDisplayMode::RGB;
+    }
+
+    [[nodiscard]] inline bool normalViewEnabled(const RenderSettings& settings) {
+        return viewportDisplayMode(settings) == ViewportDisplayMode::Normal &&
+               !splitViewUsesGTComparison(settings.split_view_mode);
+    }
+
+    [[nodiscard]] inline bool environmentBackgroundEnabled(
+        const RenderSettings& settings,
+        const bool has_learned_skybox = false) {
+        if (settings.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
+            return !settings.environment_map_path.empty();
+        }
+        if (settings.environment_mode == EnvironmentBackgroundMode::Skysphere) {
+            return has_learned_skybox;
+        }
+        return false;
     }
 
     [[nodiscard]] inline bool environmentBackgroundUsesTransparentViewerCompositing(
-        const RenderSettings& settings) {
-        return environmentBackgroundEnabled(settings) &&
-               !splitViewEnabled(settings.split_view_mode);
+        const RenderSettings& settings,
+        const bool has_learned_skybox = false) {
+        return environmentBackgroundEnabled(settings, has_learned_skybox) && !normalViewEnabled(settings) &&
+               !splitViewUsesGTComparison(settings.split_view_mode);
     }
 
     struct SplitViewInfo {
@@ -358,6 +557,8 @@ namespace lfs::vis {
         std::string detail_label;
         std::string left_name;
         std::string right_name;
+
+        [[nodiscard]] friend bool operator==(const SplitViewInfo&, const SplitViewInfo&) = default;
     };
 
     struct ViewportRegion {

@@ -43,8 +43,8 @@ namespace lfs::io {
             std::lock_guard lock(mutex_);
             loaders_.push_back(std::move(loader));
 
-            // Sort by priority (highest first)
-            std::ranges::sort(loaders_, [](const auto& a, const auto& b) {
+            // Sort by priority (highest first), preserving registration order on ties.
+            std::ranges::stable_sort(loaders_, [](const auto& a, const auto& b) {
                 return a->priority() > b->priority();
             });
         }
@@ -63,23 +63,6 @@ namespace lfs::io {
             });
 
             return it != loaders_.end() ? it->get() : nullptr;
-        }
-
-        /**
-         * @brief Find all loaders that can handle the given path
-         * @param path File or directory path
-         * @return Vector of loader pointers (may be empty)
-         */
-        std::vector<IDataLoader*> findAllLoaders(const std::filesystem::path& path) const {
-            std::lock_guard lock(mutex_);
-
-            std::vector<IDataLoader*> result;
-            for (const auto& loader : loaders_) {
-                if (loader->canLoad(path)) {
-                    result.push_back(loader.get());
-                }
-            }
-            return result;
         }
 
         /**

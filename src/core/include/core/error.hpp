@@ -9,7 +9,8 @@
        "adjacent host .cpp."
 #endif
 
-#if defined(_MSC_VER)
+// clang-cl reports the selected language mode in __cplusplus.
+#if defined(_MSC_VER) && !defined(__clang__)
 #if defined(_MSVC_LANG) && _MSVC_LANG < 202302L
 #error "core/error.hpp requires /std:c++23."
 #endif
@@ -189,12 +190,12 @@ namespace lfs {
         ErrorDomain domain;
         Severity severity = Severity::Error;
         Retryability retryability = Retryability::NotRetryable;
-        OperationId operation_id;
-        std::string user_message;
-        std::string detail;
+        OperationId operation_id = {};
+        std::string user_message = {};
+        std::string detail = {};
         core::SourceSite detection;
-        SmallFields fields;
-        std::optional<NativeError> native;
+        SmallFields fields = {};
+        std::optional<NativeError> native = {};
     };
 
     class Error;

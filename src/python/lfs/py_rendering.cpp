@@ -6,14 +6,18 @@
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
+#include "core/property_defaults.hpp"
 #include "core/property_registry.hpp"
+#include "core/provenance.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "io/loader.hpp"
+#include "py_error.hpp"
 #include "py_scene.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/coordinate_conventions.hpp"
@@ -22,6 +26,7 @@
 #include "rendering/rendering.hpp"
 #include "scene/scene_render_state.hpp"
 #include "visualizer/internal/viewport.hpp"
+#include "visualizer/ipc/render_settings_convert.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/post_work_utils.hpp"
 #include "visualizer/rendering/rendering_manager.hpp"
@@ -39,6 +44,7 @@
 #include <filesystem>
 #include <functional>
 #include <numbers>
+#include <optional>
 #include <variant>
 
 #include <glm/glm.hpp>
@@ -270,8 +276,8 @@ namespace lfs::python {
 
                 const auto asset_path = core::utf8_to_path(path);
                 std::error_code file_size_error;
-                if (std::filesystem::is_regular_file(asset_path, file_size_error)) {
-                    const auto file_size = std::filesystem::file_size(asset_path, file_size_error);
+                if (lfs::core::native_fs::is_regular_file(asset_path, file_size_error)) {
+                    const auto file_size = lfs::core::native_fs::file_size(asset_path, file_size_error);
                     if (!file_size_error && file_size > MAX_RENDERED_ASSET_PREVIEW_BYTES) {
                         LOG_DEBUG("Skipping rendered asset preview for '{}' ({} MB exceeds {} MB budget)",
                                   path,
@@ -280,7 +286,7 @@ namespace lfs::python {
                         return std::nullopt;
                     }
                 }
-                auto ext = asset_path.extension().string();
+                auto ext = lfs::core::path_to_utf8(asset_path.extension());
                 std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
                 if (ext == ".ckpt" || ext == ".resume") {
                     auto checkpoint_result = core::load_checkpoint_splat_data(
@@ -437,6 +443,32 @@ namespace lfs::python {
             return std::nullopt;
         }
 
+        // Runs `draw` on the viewer thread with the shaders the viewport binds:
+        // an export freezes them and throws when they cannot draw, a live render
+        // draws what the viewport would; see RenderingManager::drawWithShaders.
+        // `frame` describes what `draw` renders. `cancelled` when the viewer takes no work or drops it.
+        template <class Draw, class Drawn = std::invoke_result_t<Draw&>>
+        [[nodiscard]] Drawn drawWithViewportShaders(std::type_identity_t<Drawn> cancelled,
+                                                    const std::function<vis::RenderingManager::ExportFrame()>& frame,
+                                                    Draw draw, const bool exporting = false) {
+            auto* const viewer = get_visualizer();
+            auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
+            if (!rendering_manager)
+                return draw();
+            const auto shaded = [&]() -> Result<Drawn> { return draw(); };
+            if (viewer->isOnViewerThread())
+                return unwrap(rendering_manager->drawWithShaders(exporting, [](auto run) { return run(); }, shaded, frame));
+            if (!viewer->acceptsPostedWork())
+                return cancelled;
+            nb::gil_scoped_release release;
+            const auto post = [viewer, cancelled](auto run) {
+                return vis::post_work_and_wait(
+                    [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+                    std::move(run), [cancelled] { return Result<Drawn>(cancelled); });
+            };
+            return unwrap(rendering_manager->drawWithShaders(exporting, post, shaded, frame));
+        }
+
         [[nodiscard]] std::optional<core::Tensor> renderViewOnViewerThread(
             const glm::mat3& rotation,
             const glm::vec3& translation,
@@ -446,7 +478,8 @@ namespace lfs::python {
             const PreviewReadback readback,
             const std::optional<glm::vec3>& background_color_override,
             const std::optional<bool> orthographic_override = std::nullopt,
-            const std::optional<float> ortho_scale_override = std::nullopt) {
+            const std::optional<float> ortho_scale_override = std::nullopt,
+            const int reference_height = 0) {
             if (width <= 0 || height <= 0 || !std::isfinite(fov_degrees) || fov_degrees <= 0.0f) {
                 return std::nullopt;
             }
@@ -469,7 +502,8 @@ namespace lfs::python {
                     height,
                     background_color_override,
                     orthographic_override,
-                    ortho_scale_override);
+                    ortho_scale_override,
+                    reference_height);
             } else {
                 image = rendering_manager->renderPreviewImage(
                     scene_manager,
@@ -500,8 +534,10 @@ namespace lfs::python {
             const PreviewReadback readback,
             const std::optional<glm::vec3>& background_color_override,
             const std::optional<bool> orthographic_override = std::nullopt,
-            const std::optional<float> ortho_scale_override = std::nullopt) {
-            auto invoke_render = [&]() -> std::optional<core::Tensor> {
+            const std::optional<float> ortho_scale_override = std::nullopt,
+            const int reference_height = 0) {
+            const auto frame = [width, height] { return vis::RenderingManager::ExportFrame{.width = width, .height = height}; };
+            return drawWithViewportShaders(std::nullopt, frame, [&] {
                 return renderViewOnViewerThread(
                     rotation,
                     translation,
@@ -511,22 +547,9 @@ namespace lfs::python {
                     readback,
                     background_color_override,
                     orthographic_override,
-                    ortho_scale_override);
-            };
-
-            auto* const viewer = get_visualizer();
-            if (!viewer || viewer->isOnViewerThread()) {
-                return invoke_render();
-            }
-            if (!viewer->acceptsPostedWork()) {
-                return std::nullopt;
-            }
-
-            nb::gil_scoped_release release;
-            return vis::post_work_and_wait(
-                [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
-                invoke_render,
-                []() -> std::optional<core::Tensor> { return std::nullopt; });
+                    ortho_scale_override,
+                    reference_height);
+            });
         }
 
         [[nodiscard]] std::optional<std::pair<core::Tensor, core::Tensor>> renderViewAndDepthOnViewerThread(
@@ -575,24 +598,10 @@ namespace lfs::python {
             const int height,
             const float fov_degrees,
             const bool expected_depth) {
-            auto invoke_render = [&]() {
+            const auto frame = [width, height] { return vis::RenderingManager::ExportFrame{.width = width, .height = height, .depth = true}; };
+            return drawWithViewportShaders(std::nullopt, frame, [&] {
                 return renderViewAndDepthOnViewerThread(rotation, translation, width, height, fov_degrees, expected_depth);
-            };
-
-            auto* const viewer = get_visualizer();
-            if (!viewer || viewer->isOnViewerThread()) {
-                return invoke_render();
-            }
-            if (!viewer->acceptsPostedWork()) {
-                return std::nullopt;
-            }
-
-            nb::gil_scoped_release release;
-            using Result = std::optional<std::pair<core::Tensor, core::Tensor>>;
-            return vis::post_work_and_wait(
-                [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
-                invoke_render,
-                []() -> Result { return std::nullopt; });
+            });
         }
     } // namespace
 
@@ -622,7 +631,7 @@ namespace lfs::python {
             meta.name = name;
             meta.description = desc;
             meta.type = PropType::Color3;
-            meta.default_vec3 = default_val;
+            meta.default_value = default_val;
             meta.min_value = 0.0;
             meta.max_value = 1.0;
             meta.getter = [member](const PropertyObjectRef& ref) -> std::any {
@@ -642,7 +651,7 @@ namespace lfs::python {
             meta.name = name;
             meta.description = desc;
             meta.type = PropType::Bool;
-            meta.default_value = default_val ? 1.0 : 0.0;
+            meta.default_value = default_val;
             meta.getter = [member](const PropertyObjectRef& ref) -> std::any {
                 return static_cast<const Proxy*>(ref.ptr)->*member;
             };
@@ -671,15 +680,35 @@ namespace lfs::python {
             group.properties.push_back(std::move(meta));
         };
 
+        auto add_int = [&](int Proxy::*member, const std::string& id, const std::string& name,
+                           const std::string& desc, int default_value, int min_value, int max_value) {
+            PropertyMeta meta;
+            meta.id = id;
+            meta.name = name;
+            meta.description = desc;
+            meta.type = PropType::Int;
+            meta.default_value = static_cast<int64_t>(default_value);
+            meta.min_value = min_value;
+            meta.max_value = max_value;
+            meta.step = 1.0;
+            meta.getter = [member](const PropertyObjectRef& ref) -> std::any {
+                return static_cast<const Proxy*>(ref.ptr)->*member;
+            };
+            meta.setter = [member](PropertyObjectRef& ref, const std::any& value) {
+                static_cast<Proxy*>(ref.ptr)->*member = std::any_cast<int>(value);
+            };
+            group.properties.push_back(std::move(meta));
+        };
+
         auto add_int_enum = [&](int Proxy::*member, const std::string& id, const std::string& name,
-                                const std::string& desc, std::vector<EnumItem> items, int default_idx) {
+                                const std::string& desc, std::vector<EnumItem> items, int default_value) {
             PropertyMeta meta;
             meta.id = id;
             meta.name = name;
             meta.description = desc;
             meta.type = PropType::Enum;
             meta.enum_items = items;
-            meta.default_enum = default_idx;
+            meta.default_value = static_cast<int64_t>(default_value);
             meta.getter = [member, items](const PropertyObjectRef& ref) -> std::any {
                 int val = static_cast<const Proxy*>(ref.ptr)->*member;
                 for (const auto& item : items) {
@@ -713,7 +742,7 @@ namespace lfs::python {
             meta.name = name;
             meta.description = desc;
             meta.type = PropType::String;
-            meta.default_string = default_val;
+            meta.default_value = default_val;
             meta.getter = [member](const PropertyObjectRef& ref) -> std::any {
                 return static_cast<const Proxy*>(ref.ptr)->*member;
             };
@@ -723,10 +752,20 @@ namespace lfs::python {
             group.properties.push_back(std::move(meta));
         };
 
+        add_float(&Proxy::color_exposure, "color_exposure", "Splat exposure", "Splat brightness multiplier", 1.0, 0.1, 8.0);
+        add_int_enum(&Proxy::color_tonemapping, "color_tonemapping", "Tone mapping", "Splat display tone mapping",
+                     {{"None", "none", 0}, {"Linear", "linear", 1}, {"Filmic", "filmic", 2}, {"Hejl", "hejl", 3}, {"ACES", "aces", 4}, {"ACES 2", "aces2", 5}, {"Neutral", "neutral", 6}}, 0);
+        add_int_enum(&Proxy::splat_render_profile, "splat_render_profile", "Splat rendering profile",
+                     "Preserve the source scene rendering when importing from the gallery",
+                     {{"Studio", "studio", 0}, {"Standard portal", "standard", 1}}, 0);
+
         // Background
         add_color3(&Proxy::background_color, "background_color", "Color", "Viewport background color", {0.0, 0.0, 0.0});
         add_int_enum(&Proxy::environment_mode, "environment_mode", "Environment", "Viewport background mode",
-                     {{"Solid Color", "SOLID_COLOR", 0}, {"Equirectangular HDRI", "EQUIRECTANGULAR", 1}}, 0);
+                     {{"Solid Color", "SOLID_COLOR", 0},
+                      {"Equirectangular HDRI", "EQUIRECTANGULAR", 1},
+                      {"Skysphere", "SKYSPHERE", 2}},
+                     0);
         add_string(&Proxy::environment_map_path, "environment_map_path", "Preset",
                    "Relative asset path or absolute HDRI path for the environment background",
                    std::string(vis::kDefaultEnvironmentMapPath));
@@ -746,6 +785,7 @@ namespace lfs::python {
         add_bool(&Proxy::show_grid, "show_grid", "Show Grid", "Display grid in viewport", true);
         add_int_enum(&Proxy::grid_plane, "grid_plane", "Plane", "Grid orientation",
                      {{"YZ (Right)", "0", 0}, {"XZ (Top)", "1", 1}, {"XY (Front)", "2", 2}}, 1);
+        add_float(&Proxy::collision_preview_opacity, "collision_preview_opacity", "Collision Opacity", "Collision preview face opacity; edges remain stronger", 0.4, 0.0, 1.0);
         add_float(&Proxy::grid_opacity, "grid_opacity", "Grid Opacity", "Grid transparency", 0.5, 0.0, 1.0);
 
         // Camera Frustums
@@ -753,21 +793,30 @@ namespace lfs::python {
                  "Show camera frustum wireframes", false);
         add_float(&Proxy::camera_frustum_scale, "camera_frustum_scale", "Scale", "Camera frustum display scale", 0.25,
                   0.01, 10.0);
+        add_bool(&Proxy::hide_disabled_camera_frustums, "hide_disabled_camera_frustums", "Hide Disabled Cameras",
+                 "Hide disabled camera frustums", false);
 
         // Point Cloud Mode
         add_bool(&Proxy::point_cloud_mode, "point_cloud_mode", "Point Cloud Mode",
                  "Render as point cloud instead of splats", false);
-        add_float(&Proxy::voxel_size, "voxel_size", "Point Size", "Point size in point cloud mode", 0.01, 0.001, 0.1);
+        add_float(&Proxy::voxel_size, "voxel_size", "Point Size", "Point size in point cloud mode", 0.01, 0.0002, 0.1);
 
         // Selection Colors
-        add_color3(&Proxy::selection_color_committed, "selection_color_committed", "Committed",
-                   "Committed selection color", {0.859, 0.325, 0.325});
         add_color3(&Proxy::selection_color_preview, "selection_color_preview", "Preview", "Preview selection color",
                    {0.0, 0.871, 0.298});
         add_color3(&Proxy::selection_color_center_marker, "selection_color_center_marker", "Center Marker",
                    "Selection center marker color", {0.0, 0.604, 0.733});
 
         // Desaturation
+        add_color3(&Proxy::selection_outline_color, "selection_outline_color", "Outline color", "Selected object outline color", {0.0, 0.604, 0.733});
+        add_bool(&Proxy::selection_outline_holes, "selection_outline_holes", "Interior contours", "Include contours of fully enclosed holes", true);
+        add_float(&Proxy::selection_outline_opacity, "selection_outline_opacity", "Opacity", "Outline appearance", 1.0, 0, 1);
+        add_float(&Proxy::selection_outline_width, "selection_outline_width", "Width", "Outline appearance", 2.0, 1, 12);
+        add_float(&Proxy::selection_outline_threshold, "selection_outline_threshold", "Threshold", "Outline appearance", 0.5, 0.05, 0.95);
+        add_bool(&Proxy::selection_outline, "selection_outline", "Selection Outline",
+                 "Outline selected splat objects using precise per-pixel rendering", false);
+        add_bool(&Proxy::isolate_selected_gaussians, Proxy::ISOLATION_PROPERTY, "Isolate Selected Gaussians",
+                 "Preview only the selected Gaussians in the viewport", false);
         add_bool(&Proxy::desaturate_unselected, "desaturate_unselected", "Desaturate Unselected",
                  "Desaturate unselected PLYs when one is selected", false);
         add_bool(&Proxy::desaturate_cropping, "desaturate_cropping", "Desaturate Cropping",
@@ -785,8 +834,27 @@ namespace lfs::python {
                      {{"3DGS", "3dgs", 2},
                       {"3DGUT", "3dgut", 3}},
                      2);
+        add_int_enum(&Proxy::transparency_mode, "transparency_mode", "Transparency", "3DGS transparency mode",
+                     {{"Alpha blend", "alpha_blend", 0},
+                      {"Stochastic", "stochastic", 1},
+                      {"SteadySplats", "steady_splats", 2}},
+                     0);
+        add_int(&Proxy::stochastic_max_frames, "stochastic_max_frames", "Refinement Frames",
+                "Maximum new samples after the view or scene changes",
+                lfs::rendering::DEFAULT_STOCHASTIC_REFINEMENT_FRAMES, 1, 1024);
         add_bool(&Proxy::mip_filter, "mip_filter", "Mip Filter", "Enable mip-map filtering", false);
         add_float(&Proxy::render_scale, "render_scale", "Render Scale", "Render resolution scale", 1.0, 0.25, 1.0);
+        add_string(&Proxy::scene_upscaler,
+                   "scene_upscaler",
+                   "Scene Reconstruction",
+                   "Stable scene reconstruction backend identifier",
+                   "native");
+        add_string(&Proxy::scene_upscaler_preset,
+                   "scene_upscaler_preset",
+                   "Scene Reconstruction Preset",
+                   "Backend-specific scene reconstruction quality preset",
+                   "native");
+        add_bool(&Proxy::normal_view, "normal_view", "Normals View", "Render camera-space surface normals", false);
         add_float(&Proxy::depth_view_min, "depth_view_min", "Depth Near", "Depth-map visualization near range",
                   lfs::rendering::DEFAULT_DEPTH_VIEW_MIN, 0.0, lfs::rendering::MAX_DEPTH_VIEW_DISTANCE);
         add_float(&Proxy::depth_view_max, "depth_view_max", "Depth Far", "Depth-map visualization far range",
@@ -797,7 +865,7 @@ namespace lfs::python {
                      {{"Color", "palette", 0}, {"Gray", "gray", 1}}, 0);
         add_int_enum(&Proxy::gt_comparison_mode, "gt_comparison_mode", "GT Compare",
                      "Ground-truth comparison payload",
-                     {{"RGB", "rgb", 0}, {"Normal", "normal", 1}, {"Depth", "depth", 2}}, 0);
+                     {{"RGB", "rgb", 0}, {"Normal", "normal", 1}, {"Depth", "depth", 2}, {"Loss", "loss", 3}}, 0);
         add_int_enum(&Proxy::camera_metrics_mode, "camera_metrics_mode", "Camera Metrics",
                      "Compute metrics when jumping to a source camera",
                      {{"Off", "OFF", 0}, {"PSNR", "PSNR", 1}, {"PSNR + SSIM", "PSNR_SSIM", 2}}, 0);
@@ -859,7 +927,7 @@ namespace lfs::python {
             meta.name = name;
             meta.description = desc;
             meta.type = PropType::Bool;
-            meta.default_value = def ? 1.0 : 0.0;
+            meta.default_value = def;
             meta.getter = [member](const PropertyObjectRef& ref) -> std::any {
                 return static_cast<const Proxy*>(ref.ptr)->ppisp.*member;
             };
@@ -905,7 +973,7 @@ namespace lfs::python {
                       {"1024", "1024", 1024},
                       {"2048", "2048", 2048},
                       {"4096", "4096", 4096}},
-                     2);
+                     2048);
 
         PropertyRegistry::instance().register_group(std::move(group));
     }
@@ -914,7 +982,47 @@ namespace lfs::python {
         : settings_(std::move(settings)),
           prop_(&settings_, "render_settings") {}
 
+    nb::dict PyRenderSettings::prop_info(const std::string& name) const {
+        auto info = prop_.prop_info(name);
+        const auto meta = core::prop::PropertyRegistry::instance().get_property("render_settings", name);
+        if (meta && meta->type == core::prop::PropType::Enum) {
+            // Descriptors and label resets share the value-based enum contract.
+            // Never offer a raw numeric default to a string-valued control.
+            const auto identifier = core::prop::enum_default_identifier(*meta);
+            info["builtin_default"] = identifier ? nb::cast(*identifier) : nb::none();
+            if (identifier)
+                info["default_identifier"] = *identifier;
+        } else if (meta && meta->getter) {
+            // Resolve scalar/color defaults through the same getter as the
+            // live value, preserving proxy conversions and canonical defaults.
+            auto defaults = vis::to_proxy(vis::RenderSettings{});
+            const auto ref = core::prop::PropertyObjectRef::cpp(&defaults);
+            info["builtin_default"] = any_to_python(meta->getter(ref), meta->type);
+        }
+        return info;
+    }
+
     void PyRenderSettings::set(const std::string& name, nb::object value) {
+        set_impl(name, std::move(value), true);
+    }
+
+    void PyRenderSettings::_set_without_session_dirty(
+        const std::string& name, nb::object value) {
+        set_impl(name, std::move(value), false);
+    }
+
+    void PyRenderSettings::set_impl(
+        const std::string& name, nb::object value,
+        const bool mark_session_dirty) {
+        std::optional<std::any> previous_value;
+        if (mark_session_dirty && !vis::RenderSettingsProxy::isViewportOnly(name)) {
+            previous_value = prop_.get_value(name);
+        }
+        if (!vis::RenderSettingsProxy::isViewportOnly(name)) {
+            // Other property writes must preserve the live selection preview.
+            if (const auto current = vis::get_render_settings())
+                settings_.isolate_selected_gaussians = current->isolate_selected_gaussians;
+        }
         prop_.setattr(name, value);
         if (name == "raster_backend") {
             const auto backend = static_cast<rendering::GaussianRasterBackend>(settings_.raster_backend);
@@ -923,7 +1031,26 @@ namespace lfs::python {
             settings_.gut = rendering::isGutBackend(
                 static_cast<rendering::GaussianRasterBackend>(settings_.raster_backend));
         }
-        vis::update_render_settings(settings_);
+        try {
+            vis::update_render_settings(settings_);
+        } catch (...) {
+            if (const auto applied = vis::get_render_settings()) {
+                settings_ = *applied;
+            }
+            throw;
+        }
+        // update_render_settings may normalize dependent properties (for
+        // example the preset when switching scene reconstruction backends).
+        // Keep this Python proxy in lockstep with that applied state so the
+        // next property assignment cannot restore a stale, cross-backend
+        // preset.
+        if (const auto applied = vis::get_render_settings()) {
+            settings_ = *applied;
+        }
+        if (previous_value &&
+            !prop_.values_equal(name, *previous_value, prop_.get_value(name))) {
+            markProjectSessionChapterCommitted("VIEW");
+        }
         request_redraw();
     }
 
@@ -947,9 +1074,9 @@ namespace lfs::python {
             case core::prop::PropType::Float: {
                 nb::object cls = props_module.attr("FloatProperty");
                 prop_obj = cls(
-                    nb::arg("default") = static_cast<float>(meta.default_value),
-                    nb::arg("min") = static_cast<float>(meta.min_value),
-                    nb::arg("max") = static_cast<float>(meta.max_value),
+                    nb::arg("default") = static_cast<float>(std::get<double>(meta.default_value.value())),
+                    nb::arg("min") = static_cast<float>(meta.min_value.value()),
+                    nb::arg("max") = static_cast<float>(meta.max_value.value()),
                     nb::arg("step") = static_cast<float>(meta.step),
                     nb::arg("name") = meta.name,
                     nb::arg("description") = meta.description);
@@ -958,9 +1085,9 @@ namespace lfs::python {
             case core::prop::PropType::Int: {
                 nb::object cls = props_module.attr("IntProperty");
                 prop_obj = cls(
-                    nb::arg("default") = static_cast<int>(meta.default_value),
-                    nb::arg("min") = static_cast<int>(meta.min_value),
-                    nb::arg("max") = static_cast<int>(meta.max_value),
+                    nb::arg("default") = static_cast<int>(std::get<int64_t>(meta.default_value.value())),
+                    nb::arg("min") = static_cast<int>(meta.min_value.value()),
+                    nb::arg("max") = static_cast<int>(meta.max_value.value()),
                     nb::arg("step") = static_cast<int>(meta.step),
                     nb::arg("name") = meta.name,
                     nb::arg("description") = meta.description);
@@ -969,7 +1096,7 @@ namespace lfs::python {
             case core::prop::PropType::Bool: {
                 nb::object cls = props_module.attr("BoolProperty");
                 prop_obj = cls(
-                    nb::arg("default") = meta.default_value != 0.0,
+                    nb::arg("default") = std::get<bool>(meta.default_value.value()),
                     nb::arg("name") = meta.name,
                     nb::arg("description") = meta.description);
                 break;
@@ -977,7 +1104,7 @@ namespace lfs::python {
             case core::prop::PropType::String: {
                 nb::object cls = props_module.attr("StringProperty");
                 prop_obj = cls(
-                    nb::arg("default") = meta.default_string,
+                    nb::arg("default") = std::get<std::string>(meta.default_value.value()),
                     nb::arg("name") = meta.name,
                     nb::arg("description") = meta.description);
                 break;
@@ -985,17 +1112,15 @@ namespace lfs::python {
             case core::prop::PropType::Enum: {
                 nb::object cls = props_module.attr("EnumProperty");
                 nb::list items;
-                std::string default_id;
-                for (size_t i = 0; i < meta.enum_items.size(); ++i) {
-                    const auto& item = meta.enum_items[i];
+                const auto default_id = core::prop::enum_default_identifier(meta);
+                if (!default_id)
+                    continue;
+                for (const auto& item : meta.enum_items) {
                     items.append(nb::make_tuple(item.identifier, item.name, ""));
-                    if (static_cast<int>(i) == meta.default_enum) {
-                        default_id = item.identifier;
-                    }
                 }
                 prop_obj = cls(
                     nb::arg("items") = items,
-                    nb::arg("default") = default_id,
+                    nb::arg("default") = *default_id,
                     nb::arg("name") = meta.name,
                     nb::arg("description") = meta.description);
                 break;
@@ -1004,14 +1129,15 @@ namespace lfs::python {
             case core::prop::PropType::Color3: {
                 nb::object cls = props_module.attr("FloatVectorProperty");
                 std::string subtype = (meta.type == core::prop::PropType::Color3) ? "COLOR" : "";
+                const auto& default_value = std::get<std::array<double, 3>>(meta.default_value.value());
                 prop_obj = cls(
                     nb::arg("default") = nb::make_tuple(
-                        static_cast<float>(meta.default_vec3[0]),
-                        static_cast<float>(meta.default_vec3[1]),
-                        static_cast<float>(meta.default_vec3[2])),
+                        static_cast<float>(default_value[0]),
+                        static_cast<float>(default_value[1]),
+                        static_cast<float>(default_value[2])),
                     nb::arg("size") = 3,
-                    nb::arg("min") = static_cast<float>(meta.min_value),
-                    nb::arg("max") = static_cast<float>(meta.max_value),
+                    nb::arg("min") = static_cast<float>(meta.min_value.value()),
+                    nb::arg("max") = static_cast<float>(meta.max_value.value()),
                     nb::arg("subtype") = subtype,
                     nb::arg("name") = meta.name,
                     nb::arg("description") = meta.description);
@@ -1047,7 +1173,7 @@ namespace lfs::python {
         [[nodiscard]] std::string normalizeExportImageFormat(std::string format,
                                                              const std::filesystem::path& path) {
             if (format.empty()) {
-                format = path.extension().string();
+                format = lfs::core::path_to_utf8(path.extension());
             }
             if (!format.empty() && format.front() == '.') {
                 format.erase(format.begin());
@@ -1069,7 +1195,7 @@ namespace lfs::python {
                 throw std::invalid_argument("export path is empty");
             }
 
-            auto ext = path.extension().string();
+            auto ext = lfs::core::path_to_utf8(path.extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
@@ -1097,23 +1223,15 @@ namespace lfs::python {
             return rotation;
         }
 
-        [[nodiscard]] std::optional<float> scaledViewInfoOrthoScale(const vis::ViewInfo& view_info,
-                                                                    const int target_height) {
+        [[nodiscard]] std::optional<float> viewInfoOrthoScale(const vis::ViewInfo& view_info) {
             if (!view_info.orthographic) {
                 return std::nullopt;
             }
-            if (view_info.height <= 0 || target_height <= 0 ||
-                !std::isfinite(view_info.ortho_scale) || view_info.ortho_scale <= 0.0f) {
+            if (!std::isfinite(view_info.ortho_scale) || view_info.ortho_scale <= 0.0f) {
                 return std::nullopt;
             }
 
-            const double scale = static_cast<double>(view_info.ortho_scale) *
-                                 static_cast<double>(target_height) /
-                                 static_cast<double>(view_info.height);
-            if (!std::isfinite(scale) || scale <= 0.0) {
-                return std::nullopt;
-            }
-            return static_cast<float>(scale);
+            return view_info.ortho_scale;
         }
 
         [[nodiscard]] core::Tensor toU8Hwc(core::Tensor image) {
@@ -1135,153 +1253,58 @@ namespace lfs::python {
             return image;
         }
 
-        [[nodiscard]] core::Tensor renderCurrentViewRgb8(const vis::ViewInfo& view_info,
-                                                         const int width,
-                                                         const int height,
-                                                         const std::optional<glm::vec3>& background_color_override) {
-            auto image = renderViewThreadSafe(
-                viewInfoRotationMatrix(view_info),
-                glm::vec3{view_info.translation[0], view_info.translation[1], view_info.translation[2]},
-                width,
-                height,
-                view_info.fov,
-                PreviewReadback::UInt8Rgb,
-                background_color_override,
-                view_info.orthographic,
-                scaledViewInfoOrthoScale(view_info, height));
-            if (!image || !image->is_valid()) {
-                throw std::runtime_error("viewport export render failed");
-            }
-            return toU8Hwc(std::move(*image));
-        }
-
-        using ExportImageResult = std::expected<core::Tensor, std::string>;
-
-        [[nodiscard]] ExportImageResult runExportOnViewerThread(
-            std::function<ExportImageResult()> invoke_render) {
-            auto* const viewer = get_visualizer();
-            if (!viewer || viewer->isOnViewerThread()) {
-                return invoke_render();
-            }
-            if (!viewer->acceptsPostedWork()) {
-                return std::unexpected("viewer is not accepting export work");
-            }
-
-            nb::gil_scoped_release release;
-            return vis::post_work_and_wait(
-                [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
-                std::move(invoke_render),
-                []() -> ExportImageResult {
-                    return std::unexpected("viewport export was cancelled");
-                });
-        }
-
-        [[nodiscard]] core::Tensor renderCurrentViewExport(const vis::ViewInfo& view_info,
-                                                           const int width,
-                                                           const int height,
-                                                           const vis::ExportPostProcessMode mode) {
-            auto result = runExportOnViewerThread([&view_info, width, height, mode]() -> ExportImageResult {
+        // Throws when the shaders the viewport binds cannot draw it.
+        [[nodiscard]] Result<core::Tensor> renderCurrentViewExport(const vis::ViewInfo& view_info,
+                                                                   const int width,
+                                                                   const int height,
+                                                                   const vis::ExportPostProcessMode mode) {
+            const vis::RenderingManager::ExportImageRequest request{
+                .rotation = viewInfoRotationMatrix(view_info),
+                .translation = {view_info.translation[0],
+                                view_info.translation[1],
+                                view_info.translation[2]},
+                .focal_length_mm = lfs::rendering::vFovToFocalLength(view_info.fov),
+                .width = width,
+                .height = height,
+                .reference_height = view_info.height,
+                .orthographic_override = view_info.orthographic,
+                .ortho_scale_override = viewInfoOrthoScale(view_info),
+                .mode = mode,
+            };
+            const auto render = [&request, mode]() -> Result<core::Tensor> {
                 auto* const viewer = get_visualizer();
                 auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
                 auto* const scene_manager = viewer ? viewer->getSceneManager() : nullptr;
                 if (!rendering_manager || !scene_manager) {
-                    return std::unexpected("no active viewer is available");
+                    return make_error(ErrorInit{
+                        .code = ErrorCode::Unavailable,
+                        .domain = ErrorDomain::Rendering,
+                        .user_message = "no active viewer is available",
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    });
                 }
-                const vis::RenderingManager::ExportImageRequest request{
-                    .rotation = viewInfoRotationMatrix(view_info),
-                    .translation = {view_info.translation[0],
-                                    view_info.translation[1],
-                                    view_info.translation[2]},
-                    .focal_length_mm = lfs::rendering::vFovToFocalLength(view_info.fov),
-                    .width = width,
-                    .height = height,
-                    .orthographic_override = view_info.orthographic,
-                    .ortho_scale_override = scaledViewInfoOrthoScale(view_info, height),
-                    .mode = mode,
-                };
-                return rendering_manager->renderExportImage(scene_manager, request);
-            });
-            if (!result) {
-                throw std::runtime_error("viewport export failed: " + result.error());
-            }
-            return std::move(*result);
-        }
-
-        // Post-process for images assembled outside renderExportImage (the BW2A
-        // transparent fallback): applies the same PPISP correction path.
-        [[nodiscard]] core::Tensor applyExportPostProcessThreadSafe(core::Tensor image,
-                                                                    const vis::ExportPostProcessMode mode) {
-            auto result = runExportOnViewerThread(
-                [image = std::move(image), mode]() mutable -> ExportImageResult {
-                    auto* const viewer = get_visualizer();
-                    auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
-                    auto* const scene_manager = viewer ? viewer->getSceneManager() : nullptr;
-                    if (!rendering_manager || !scene_manager) {
-                        return std::unexpected("no active viewer is available");
-                    }
-                    const auto view_info = viewInfoForPanelArg("main");
-                    const vis::ExportPostProcessView view{
-                        .rotation = view_info ? viewInfoRotationMatrix(*view_info) : glm::mat3{1.0f},
-                        .focal_length_mm =
-                            view_info ? lfs::rendering::vFovToFocalLength(view_info->fov) : 0.0f,
-                        .equirectangular_view = rendering_manager->getSettings().equirectangular,
-                        .controller_predict_size =
-                            view_info ? glm::ivec2{view_info->width, view_info->height} : glm::ivec2{0, 0},
-                    };
-                    return vis::applyExportPostProcess(std::move(image),
-                                                       scene_manager,
-                                                       rendering_manager->getSettings(),
-                                                       rendering_manager->getCurrentCameraId(),
-                                                       mode,
-                                                       view);
-                });
-            if (!result) {
-                throw std::runtime_error("viewport export post-process failed: " + result.error());
-            }
-            return std::move(*result);
-        }
-
-        [[nodiscard]] core::Tensor recoverAlphaRgba(core::Tensor black_rgb, core::Tensor white_rgb) {
-            black_rgb = toU8Hwc(std::move(black_rgb));
-            white_rgb = toU8Hwc(std::move(white_rgb));
-
-            if (black_rgb.shape() != white_rgb.shape() || black_rgb.shape()[2] < 3) {
-                throw std::runtime_error("transparent viewport export expected matching RGB images");
-            }
-
-            const auto height = black_rgb.shape()[0];
-            const auto width = black_rgb.shape()[1];
-            auto rgba = core::Tensor::empty({height, width, std::size_t{4}},
-                                            core::Device::CPU,
-                                            core::DataType::UInt8);
-
-            const auto* const black = black_rgb.ptr<uint8_t>();
-            const auto* const white = white_rgb.ptr<uint8_t>();
-            auto* const out = rgba.ptr<uint8_t>();
-            const auto pixel_count = height * width;
-            const auto src_channels = black_rgb.shape()[2];
-
-            for (std::size_t i = 0; i < pixel_count; ++i) {
-                const auto src = i * src_channels;
-                const auto dst = i * std::size_t{4};
-                const float delta =
-                    (static_cast<float>(white[src]) - static_cast<float>(black[src]) +
-                     static_cast<float>(white[src + 1]) - static_cast<float>(black[src + 1]) +
-                     static_cast<float>(white[src + 2]) - static_cast<float>(black[src + 2])) /
-                    (3.0f * 255.0f);
-                const float alpha = std::clamp(1.0f - delta, 0.0f, 1.0f);
-                for (std::size_t channel = 0; channel < 3; ++channel) {
-                    const float recovered = alpha > 1.0e-6f
-                                                ? static_cast<float>(black[src + channel]) / alpha
-                                                : 0.0f;
-                    out[dst + channel] = static_cast<uint8_t>(
-                        std::lround(std::clamp(recovered, 0.0f, 255.0f)));
+                auto direct = rendering_manager->renderExportImage(scene_manager, request);
+                if (!direct && mode == vis::ExportPostProcessMode::Transparent) {
+                    LOG_DEBUG("transparent viewport export direct RGBA render failed, falling back to BW2A: {}", direct.error());
+                    return rendering_manager->renderTransparentExportFallback(scene_manager, request);
                 }
-                out[dst + 3] = static_cast<uint8_t>(
-                    std::lround(std::clamp(alpha * 255.0f, 0.0f, 255.0f)));
-            }
-
-            return rgba;
+                return from_legacy_expected(std::move(direct), LegacyErrorContext{
+                                                                   .code = ErrorCode::FailedPrecondition,
+                                                                   .domain = ErrorDomain::Rendering,
+                                                                   .operation = "Render viewport export",
+                                                                   .source = LFS_SOURCE_SITE_CURRENT()});
+            };
+            // Called with shaders bound, on the viewer thread that runs the viewport export.
+            const auto frame = [&request] {
+                auto* const viewer = get_visualizer();
+                return viewer->getRenderingManager()->exportImageFrame(viewer->getSceneManager(), request);
+            };
+            return drawWithViewportShaders(make_error(ErrorInit{
+                                               .code = ErrorCode::Cancelled,
+                                               .domain = ErrorDomain::Rendering,
+                                               .user_message = "viewport export was cancelled",
+                                               .detection = LFS_SOURCE_SITE_CURRENT()}),
+                                           frame, render, true);
         }
     } // namespace
 
@@ -1556,7 +1579,8 @@ namespace lfs::python {
                                    int width,
                                    int height,
                                    const bool transparent,
-                                   const int jpeg_quality) {
+                                   const int jpeg_quality,
+                                   const bool include_provenance) {
         auto output_path = core::utf8_to_path(path);
         const auto normalized_format = normalizeExportImageFormat(format, output_path);
         if (transparent && normalized_format != "png") {
@@ -1574,8 +1598,13 @@ namespace lfs::python {
         int target_width = width;
         int target_height = height;
 
+        const auto render_settings = vis::get_render_settings();
+        const bool split_view =
+            render_settings && render_settings->split_view_mode != static_cast<int>(vis::SplitViewMode::Disabled);
+
         core::Tensor image;
-        if (!transparent && target_width <= 0 && target_height <= 0) {
+        // Only the live viewport composes split-view panels; every other export renders the scene.
+        if (!transparent && target_width <= 0 && target_height <= 0 && split_view) {
             auto captured = viewportRenderImageHwc(captureViewportRenderThreadSafe(), true);
             if (!captured || !captured->is_valid()) {
                 throw std::runtime_error("viewport capture failed");
@@ -1601,43 +1630,30 @@ namespace lfs::python {
             target_width = std::max(1, target_width);
             target_height = std::max(1, target_height);
 
-            if (transparent) {
-                try {
-                    image = renderCurrentViewExport(
-                        *view_info, target_width, target_height, vis::ExportPostProcessMode::Transparent);
-                } catch (const std::exception& e) {
-                    LOG_DEBUG("transparent viewport export direct RGBA render failed, falling back to BW2A: {}", e.what());
-                    auto black = renderCurrentViewRgb8(
-                        *view_info,
-                        target_width,
-                        target_height,
-                        std::optional<glm::vec3>{glm::vec3{0.0f}});
-                    auto white = renderCurrentViewRgb8(
-                        *view_info,
-                        target_width,
-                        target_height,
-                        std::optional<glm::vec3>{glm::vec3{1.0f}});
-                    image = applyExportPostProcessThreadSafe(
-                        recoverAlphaRgba(std::move(black), std::move(white)),
-                        vis::ExportPostProcessMode::Transparent);
-                }
-            } else {
-                const auto render_settings = vis::get_render_settings();
-                const bool export_hdr_environment =
-                    render_settings &&
-                    render_settings->environment_mode ==
-                        static_cast<int>(vis::EnvironmentBackgroundMode::Equirectangular) &&
-                    !render_settings->environment_map_path.empty();
-                image = renderCurrentViewExport(
-                    *view_info,
-                    target_width,
-                    target_height,
-                    export_hdr_environment ? vis::ExportPostProcessMode::EnvironmentComposite
-                                           : vis::ExportPostProcessMode::Opaque);
-            }
+            auto* const viewer = get_visualizer();
+            const auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
+            const bool export_hdr_environment =
+                render_settings &&
+                render_settings->environment_mode ==
+                    static_cast<int>(vis::EnvironmentBackgroundMode::Equirectangular) &&
+                !render_settings->environment_map_path.empty();
+            const bool export_skybox_environment =
+                render_settings &&
+                render_settings->environment_mode ==
+                    static_cast<int>(vis::EnvironmentBackgroundMode::Skysphere) &&
+                rendering_manager && rendering_manager->hasLearnedSkybox();
+            const bool export_environment = export_hdr_environment || export_skybox_environment;
+            image = unwrap(renderCurrentViewExport(
+                *view_info, target_width, target_height,
+                transparent          ? vis::ExportPostProcessMode::Transparent
+                : export_environment ? vis::ExportPostProcessMode::EnvironmentComposite
+                                     : vis::ExportPostProcessMode::Opaque));
         }
 
-        core::save_image_u8(output_path, image, jpeg_quality);
+        const auto comment = core::provenance_to_json(
+            include_provenance ? core::make_provenance_stamp()
+                               : core::make_minimal_provenance_stamp());
+        core::save_image_u8(output_path, image, jpeg_quality, comment);
 
         nb::dict result;
         result["path"] = core::path_to_utf8(output_path);
@@ -1742,6 +1758,7 @@ namespace lfs::python {
               nb::arg("height") = 0,
               nb::arg("transparent") = false,
               nb::arg("jpeg_quality") = 95,
+              nb::arg("include_provenance") = true,
               R"doc(
 Export the active viewport image to PNG or JPEG.
 
@@ -1752,6 +1769,7 @@ Args:
     height: Target height in pixels. If both dimensions are zero, captures the current viewport.
     transparent: For PNG only, export straight RGBA from the preview renderer.
     jpeg_quality: JPEG compression quality in [1, 100].
+    include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
 
 Returns:
     Dict with path, width, height, channels, format, and transparent.
@@ -1825,6 +1843,44 @@ Args:
 
 Returns:
     CPU uint8 Tensor [H, W, 3] RGB image, or None if no active visualizer scene is available
+)doc");
+
+        m.def("render_lightfield_view_u8", [](const PyTensor& rotation, const PyTensor& translation, int width, int height, float fov, float shift_x, float near_distance, float far_distance) -> std::optional<PyTensor> {
+            const auto r = tensorToVisualizerRotation(rotation);
+            const auto t = tensorToVisualizerTranslation(translation);
+            if (!r || !t)
+                return std::nullopt;
+            const auto frame = [width, height] { return vis::RenderingManager::ExportFrame{.width = width, .height = height}; };
+            auto image = drawWithViewportShaders(std::nullopt, frame, [&]() -> std::optional<core::Tensor> {
+                auto* viewer = get_visualizer();
+                auto* rm = viewer ? viewer->getRenderingManager() : nullptr;
+                if (!rm)
+                    return std::nullopt;
+                auto image = rm->renderLightFieldViewRgb8(viewer->getSceneManager(), *r, *t,
+                    width, height, fov, shift_x, near_distance, far_distance);
+                return image ? std::optional<core::Tensor>(*image) : std::nullopt;
+            });
+            return image ? std::optional<PyTensor>(PyTensor(std::move(*image), true)) : std::nullopt; }, nb::arg("rotation"), nb::arg("translation"), nb::arg("width"), nb::arg("height"), nb::arg("fov") = DEFAULT_FOV, nb::arg("shift_x") = 0.0f, nb::arg("near_distance") = 0.0f, nb::arg("far_distance") = 100000.0f,
+              R"doc(
+Render a parallel off-axis perspective view for light-field quilts.
+
+rotation is a [3, 3] camera-to-world rotation and translation is a [3] world
+position, using the visualizer camera convention. fov is vertical degrees
+(default: 60).
+shift_x offsets the principal point horizontally in pixels; positive values
+move the principal point right. near_distance and far_distance clip Gaussian
+centers by camera-space forward distance, not the tails of individual splats.
+
+Selection highlights are hidden. Projection, clipping, splat scale and editor
+visualization overrides are local to this render; the viewport settings and
+model are not changed. Other current render settings, such as background and
+appearance, are retained. Rendering is dispatched to the viewer thread when
+necessary.
+
+Returns a CPU uint8 Tensor [H, W, 3] RGB image, or None when there is no renderable
+scene, arguments are invalid, or rendering fails. Width and height must be
+1-2048, fov must be 1-120, shift_x must be finite, and clipping distances must
+be finite with 0 <= near_distance < far_distance.
 )doc");
 
         m.def("compute_screen_positions", &compute_screen_positions, nb::arg("rotation"), nb::arg("translation"),
@@ -1923,6 +1979,8 @@ Args:
             .def_prop_ro("__property_group__", &PyRenderSettings::property_group)
             .def("get", &PyRenderSettings::get, nb::arg("name"), "Get property value by name")
             .def("set", &PyRenderSettings::set, nb::arg("name"), nb::arg("value"), "Set property value by name")
+            .def("_set_without_session_dirty", &PyRenderSettings::_set_without_session_dirty,
+                 nb::arg("name"), nb::arg("value"))
             .def("prop_info", &PyRenderSettings::prop_info, nb::arg("name"))
             .def("get_all_properties", &PyRenderSettings::get_all_properties,
                  "Get all property descriptors as Python Property objects")

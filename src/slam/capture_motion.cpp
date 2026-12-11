@@ -1,0 +1,420 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "capture_motion.hpp"
+#include "recording_metadata.hpp"
+#include "rig_frontend.hpp"
+#include "vi_mcap.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numbers>
+
+namespace lfs::slam {
+    namespace {
+        constexpr double kDegToRad = std::numbers::pi / 180.0;
+
+        double quantile(std::vector<double> values, double fraction) {
+            const size_t index = std::min(values.size() - 1, static_cast<size_t>(fraction * (values.size() - 1)));
+            std::nth_element(values.begin(), values.begin() + index, values.end());
+            return values[index];
+        }
+
+        Eigen::Vector3d estimateStationaryGyroBias(const std::vector<ViImuSample>& imu) {
+            // Require genuine stationary windows (low gyro & accel variance and specific-force norm
+            // near standard gravity) so slow continuous motion is never absorbed into startup bias.
+            constexpr size_t kWindow = 25;
+            constexpr double kGravity = 9.80665;
+            if (imu.size() < 50)
+                return Eigen::Vector3d::Zero();
+            Eigen::Vector3d bg_sum = Eigen::Vector3d::Zero();
+            size_t stationary_count = 0;
+            for (size_t start = 0; start + kWindow <= imu.size(); start += kWindow) {
+                Eigen::Vector3d w_sum = Eigen::Vector3d::Zero();
+                Eigen::Vector3d a_sum = Eigen::Vector3d::Zero();
+                bool ok = true;
+                for (size_t i = 0; i < kWindow; ++i) {
+                    const auto& raw = imu[start + i];
+                    if (i > 0) {
+                        const double dt = double(raw.timestamp_ns - imu[start + i - 1].timestamp_ns) * 1e-9;
+                        if (!(dt > 0.0 && dt <= 0.05)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    const Eigen::Vector3d w(raw.gyro_radps[0], raw.gyro_radps[1], raw.gyro_radps[2]);
+                    const Eigen::Vector3d a(raw.accel_mps2[0], raw.accel_mps2[1], raw.accel_mps2[2]);
+                    if (!w.allFinite() || !a.allFinite()) {
+                        ok = false;
+                        break;
+                    }
+                    w_sum += w;
+                    a_sum += a;
+                }
+                if (!ok)
+                    continue;
+                const Eigen::Vector3d w_mean = w_sum / double(kWindow);
+                const Eigen::Vector3d a_mean = a_sum / double(kWindow);
+                if (w_mean.norm() >= 0.05 || std::abs(a_mean.norm() - kGravity) >= 0.35)
+                    continue;
+                double w_var = 0.0;
+                double a_var = 0.0;
+                for (size_t i = 0; i < kWindow; ++i) {
+                    const auto& raw = imu[start + i];
+                    const Eigen::Vector3d w(raw.gyro_radps[0], raw.gyro_radps[1], raw.gyro_radps[2]);
+                    const Eigen::Vector3d a(raw.accel_mps2[0], raw.accel_mps2[1], raw.accel_mps2[2]);
+                    w_var += (w - w_mean).squaredNorm();
+                    a_var += (a - a_mean).squaredNorm();
+                }
+                const double w_std = std::sqrt(w_var / double(kWindow));
+                const double a_std = std::sqrt(a_var / double(kWindow));
+                if (w_std < 0.015 && a_std < 0.25) {
+                    bg_sum += w_sum;
+                    stationary_count += kWindow;
+                }
+            }
+            return stationary_count >= 50 ? Eigen::Vector3d(bg_sum / double(stationary_count))
+                                          : Eigen::Vector3d::Zero();
+        }
+
+        std::shared_ptr<const engine::ImuMeasurements> buildViMcapImuMeasurements(
+            const ViMcapMetadata& vi,
+            const rig::RigFrontendOptions& rig,
+            const double time_offset) {
+            if (!vi.cameras[0].has_extrinsics || vi.imu.size() < 20)
+                return nullptr;
+            const Eigen::Vector3d bg = estimateStationaryGyroBias(vi.imu);
+
+            const double origin_s = double(vi.start_time_ns) * 1e-9;
+            std::vector<engine::ImuSample> samples;
+            samples.reserve(vi.imu.size());
+            std::vector<double> dts, gyro_diffs, accel_diffs;
+            dts.reserve(vi.imu.size());
+            for (const auto& raw : vi.imu) {
+                engine::ImuSample s;
+                s.time = (double(raw.timestamp_ns) * 1e-9 - origin_s) + time_offset;
+                s.angular_velocity = Eigen::Vector3d(raw.gyro_radps[0], raw.gyro_radps[1], raw.gyro_radps[2]) - bg;
+                s.acceleration = Eigen::Vector3d(raw.accel_mps2[0], raw.accel_mps2[1], raw.accel_mps2[2]);
+                if (!std::isfinite(s.time) || !s.angular_velocity.allFinite() || !s.acceleration.allFinite())
+                    continue;
+                if (!samples.empty() && s.time <= samples.back().time)
+                    continue;
+                if (!samples.empty()) {
+                    const double dt = s.time - samples.back().time;
+                    if (dt > 1e-6 && dt < 0.25)
+                        dts.push_back(dt);
+                    if (dt < 0.025) {
+                        for (int axis = 0; axis < 3; ++axis) {
+                            gyro_diffs.push_back(std::abs(s.angular_velocity[axis] - samples.back().angular_velocity[axis]));
+                            accel_diffs.push_back(std::abs(s.acceleration[axis] - samples.back().acceleration[axis]));
+                        }
+                    }
+                }
+                samples.push_back(s);
+            }
+            if (samples.size() < 20 || gyro_diffs.empty())
+                return nullptr;
+            const double median_dt = dts.empty() ? 0.01 : quantile(std::move(dts), 0.5);
+            const double max_gap = std::clamp(2.5 * median_dt, 0.025, 0.049);
+            const double gyro_noise = std::max(0.01 * kDegToRad, quantile(std::move(gyro_diffs), 0.5) / 0.9538725524);
+            const double accel_noise = std::max(0.01, quantile(std::move(accel_diffs), 0.5) / 0.9538725524);
+            Eigen::Matrix3d R_c0_imu;
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    R_c0_imu(r, c) = vi.cameras[0].R_cam_imu[size_t(3 * r + c)];
+            const Eigen::Vector3d t_c0_imu(
+                vi.cameras[0].t_cam_imu[0], vi.cameras[0].t_cam_imu[1], vi.cameras[0].t_cam_imu[2]);
+            const Eigen::Vector3d t_rig_imu = rig.cameras[0].R_sr.transpose() * (t_c0_imu - rig.cameras[0].t_sr);
+            return std::make_shared<engine::ImuMeasurements>(
+                std::move(samples),
+                rig.cameras[0].R_sr.transpose() * R_c0_imu,
+                gyro_noise, accel_noise, max_gap,
+                "Calibrated visual-inertial MCAP IMU",
+                t_rig_imu,
+                true);
+        }
+
+        std::shared_ptr<const engine::ImuMeasurements> buildInsta360ImuMeasurements(
+            const InsvMetadata& capture,
+            const rig::RigFrontendOptions& rig,
+            const double time_offset) {
+            if (!capture.maker || capture.maker->camera_type != "Antigravity A1" ||
+                capture.maker->is_raw_gyro != true || !capture.maker->first_frame_timestamp_raw ||
+                !capture.imu.timestamp_units_verified_by_public_parser || !capture.imu.scale_units_verified_by_public_parser ||
+                !capture.imu.accelerometer_range_g || !capture.imu.gyroscope_range_deg_per_second ||
+                capture.imu.samples.size() < 2)
+                return nullptr;
+
+            std::vector<engine::ImuSample> samples;
+            samples.reserve(capture.imu.samples.size());
+            const double first_frame = *capture.maker->first_frame_timestamp_raw * 1e-6;
+            std::vector<double> dts, gyro_differences, acceleration_differences;
+            for (const auto& raw : capture.imu.samples) {
+                engine::ImuSample sample;
+                sample.time = (raw.timestamp_seconds - first_frame) + time_offset;
+                for (int axis = 0; axis < 3; ++axis) {
+                    sample.angular_velocity[axis] = raw.gyroscope_deg_per_second[axis] * kDegToRad;
+                    sample.acceleration[axis] = raw.accelerometer_g[axis] * 9.80665;
+                }
+                if (!samples.empty()) {
+                    const double dt = sample.time - samples.back().time;
+                    if (dt > 1e-6 && dt < 0.25)
+                        dts.push_back(dt);
+                    if (dt < 0.002) {
+                        for (int axis = 0; axis < 3; ++axis) {
+                            gyro_differences.push_back(std::abs(sample.angular_velocity[axis] - samples.back().angular_velocity[axis]));
+                            acceleration_differences.push_back(std::abs(sample.acceleration[axis] - samples.back().acceleration[axis]));
+                        }
+                    }
+                }
+                samples.push_back(sample);
+            }
+            if (gyro_differences.empty())
+                return nullptr;
+            const double median_dt = dts.empty() ? 0.001 : quantile(std::move(dts), 0.5);
+            const double max_gap = std::clamp(2.5 * median_dt, 0.01, 0.049);
+            const double gyro_noise = std::max(0.01 * kDegToRad, quantile(std::move(gyro_differences), 0.5) / 0.9538725524);
+            const double acceleration_noise = std::max(0.01, quantile(std::move(acceleration_differences), 0.5) / 0.9538725524);
+            Eigen::Matrix3d lens_from_imu;
+            lens_from_imu << 1, 0, 0,
+                0, 0, 1,
+                0, -1, 0;
+            return std::make_shared<engine::ImuMeasurements>(
+                std::move(samples),
+                rig.cameras[0].R_sr.transpose() * lens_from_imu,
+                gyro_noise, acceleration_noise, max_gap,
+                "A1 raw IMU; first_frame_timestamp_us; lens0=[X,Z,-Y]");
+        }
+    } // namespace
+
+    CaptureMotion::CaptureMotion(bool enabled, const RecordingMetadata* metadata, const rig::RigFrontendOptions* rig)
+        : requested_(enabled) {
+        if (!enabled) {
+            source_status_ = "Capture motion disabled";
+            return;
+        }
+        if (!rig) {
+            source_status_ = "Waiting for supported DJI attitude";
+            return;
+        }
+        source_status_ = "No qualified raw IMU profile for this camera";
+        if (metadata && metadata->vi_mcap) {
+            if (auto imu = buildViMcapImuMeasurements(*metadata->vi_mcap, *rig, 0.0)) {
+                source_ = std::move(imu);
+                calibrated_vi_ = true;
+                qualified_ = true;
+                qualified_at_ = 0.0;
+                source_status_ = "Calibrated visual-inertial gyroscope active";
+                return;
+            }
+        }
+        if (metadata && metadata->insta360) {
+            if (auto imu = buildInsta360ImuMeasurements(*metadata->insta360, *rig, 0.0)) {
+                source_ = std::move(imu);
+                source_status_ = "Checking raw gyro axes and timing against visual motion";
+            }
+        }
+    }
+
+    void CaptureMotion::resetForClip(double time_offset, const RecordingMetadata* metadata,
+                                     const rig::RigFrontendOptions* rig) {
+        anchor_.reset();
+        anchor_rotation_ = Eigen::Matrix3d::Identity();
+        if (!requested_)
+            return;
+        if (!rig)
+            return;
+        source_.reset();
+        qualified_ = false;
+        errors_.clear();
+        duration_ = 0.0;
+        rotation_ = 0.0;
+        rotation_square_ = 0.0;
+        error_square_ = 0.0;
+        median_error_ = 0.0;
+        p95_error_ = 0.0;
+        qualified_at_ = -1.0;
+        rejected_intervals_ = 0;
+        source_status_ = "No qualified raw IMU profile for this camera";
+        calibrated_vi_ = false;
+        if (metadata && metadata->vi_mcap) {
+            if (auto imu = buildViMcapImuMeasurements(*metadata->vi_mcap, *rig, time_offset)) {
+                source_ = std::move(imu);
+                calibrated_vi_ = true;
+                qualified_ = true;
+                qualified_at_ = time_offset;
+                source_status_ = "Calibrated visual-inertial gyroscope active";
+                return;
+            }
+        }
+        if (metadata && metadata->insta360) {
+            if (auto imu = buildInsta360ImuMeasurements(*metadata->insta360, *rig, time_offset)) {
+                source_ = std::move(imu);
+                source_status_ = "Checking raw gyro axes and timing against visual motion";
+            }
+        }
+    }
+
+    engine::FrameMotion CaptureMotion::frame(double time, const std::optional<glm::dquat>& attitude,
+                                             const std::optional<glm::dvec3>& position_enu,
+                                             bool attitude_is_gimbal,
+                                             bool attitude_is_stabilized) const {
+        engine::FrameMotion motion;
+        motion.timestamp = time;
+        if (!requested_)
+            return motion;
+        motion.source = source_;
+        motion.rotation_enabled = qualified_ && !attitude_is_stabilized;
+        motion.attitude_is_gimbal = attitude_is_gimbal;
+        motion.attitude_is_stabilized = attitude_is_stabilized;
+        if (!source_ && attitude) {
+            const auto& q = *attitude;
+            const Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
+            if (rotation.coeffs().allFinite() && std::abs(rotation.norm() - 1.0) < 1e-3)
+                motion.world_from_camera_attitude = rotation.toRotationMatrix();
+        }
+        if (position_enu && std::isfinite(position_enu->x) &&
+            std::isfinite(position_enu->y) && std::isfinite(position_enu->z)) {
+            motion.position_enu = Eigen::Vector3d(position_enu->x, position_enu->y, position_enu->z);
+        }
+        return motion;
+    }
+
+    void CaptureMotion::observe(const engine::FrameMotion& motion,
+                                const Eigen::Matrix3d& visual, bool tracked) {
+        if (!requested_ || qualified_)
+            return;
+        if (motion.attitude_is_stabilized) {
+            source_status_ = "DJI stabilization active; attitude used for coarse calibration only";
+            anchor_.reset();
+            return;
+        }
+        if (!tracked || (!motion.source && !motion.world_from_camera_attitude)) {
+            anchor_.reset();
+            return;
+        }
+        if (!anchor_) {
+            anchor_ = motion;
+            anchor_rotation_ = visual;
+            return;
+        }
+        const double dt = motion.timestamp - anchor_->timestamp;
+        if (dt < 0.2)
+            return;
+        const auto interval = engine::integrateRelativeRotation(*anchor_, motion);
+        if (interval && dt <= 1.0) {
+            const Eigen::Matrix3d observed = visual * anchor_rotation_.transpose();
+            const double error = Eigen::AngleAxisd(interval->current_from_previous.transpose() * observed).angle();
+            const double angle = Eigen::AngleAxisd(interval->current_from_previous).angle();
+            errors_.push_back(error);
+            duration_ += dt;
+            rotation_ += angle;
+            rotation_square_ += angle * angle;
+            error_square_ += error * error;
+            const size_t min_intervals = motion.attitude_is_gimbal ? 15u : 25u;
+            const double min_duration = motion.attitude_is_gimbal ? 3.0 : 5.0;
+            const double min_rotation = (motion.attitude_is_gimbal ? 8.0 : 10.0) * kDegToRad;
+            const double max_median = (motion.attitude_is_gimbal ? 0.75 : 0.15) * kDegToRad;
+            const double max_p95 = (motion.attitude_is_gimbal ? 2.0 : 0.5) * kDegToRad;
+            const double max_ratio_sq = motion.attitude_is_gimbal ? 0.20 : 0.1225;
+            if (errors_.size() >= min_intervals && duration_ >= min_duration && rotation_ >= min_rotation) {
+                median_error_ = quantile(errors_, 0.5);
+                p95_error_ = quantile(errors_, 0.95);
+                qualified_ = median_error_ < max_median && p95_error_ < max_p95 &&
+                             error_square_ < max_ratio_sq * rotation_square_;
+                if (qualified_)
+                    qualified_at_ = motion.timestamp;
+                else
+                    source_status_ = "Sensor rotation disagrees with visual motion; fusion remains disabled";
+            }
+        } else {
+            ++rejected_intervals_;
+        }
+        anchor_ = motion;
+        anchor_rotation_ = visual;
+    }
+
+    size_t CaptureMotion::samplesThrough(double time) const {
+        return source_ ? source_->sampleCountThrough(time) : 0;
+    }
+
+    std::optional<Eigen::Vector3d> CaptureMotion::imageUp(double time) const {
+        if (!source_ || !std::isfinite(time))
+            return {};
+        const auto& samples = source_->samples;
+        const auto end = std::upper_bound(samples.begin(), samples.end(), time,
+                                          [](double t, const auto& sample) { return t < sample.time; });
+        const auto begin = std::lower_bound(samples.begin(), end, time - 1.0,
+                                            [](const auto& sample, double t) { return sample.time < t; });
+        if (end - begin < 20 || time - (end - 1)->time > source_->max_gap)
+            return {};
+        std::array<std::vector<double>, 3> force;
+        for (auto& axis : force)
+            axis.reserve(static_cast<size_t>(end - begin));
+        Eigen::Matrix3d current_from_sample = Eigen::Matrix3d::Identity();
+        auto next = end;
+        for (auto it = end; it != begin;) {
+            --it;
+            const double dt = next == end ? time - it->time : next->time - it->time;
+            if (dt < 0.0 || dt > source_->max_gap)
+                return {};
+            const Eigen::Vector3d omega =
+                next == end ? it->angular_velocity : Eigen::Vector3d(0.5 * (it->angular_velocity + next->angular_velocity));
+            const double angle = omega.norm() * dt;
+            if (angle > 0.0)
+                current_from_sample = current_from_sample * Eigen::AngleAxisd(-angle, omega.normalized()).toRotationMatrix();
+            const Eigen::Vector3d value = current_from_sample * it->acceleration;
+            for (int j = 0; j < 3; ++j)
+                force[j].push_back(value[j]);
+            next = it;
+        }
+        Eigen::Vector3d up;
+        for (int j = 0; j < 3; ++j) {
+            auto& values = force[j];
+            const auto half = values.size() / 2;
+            std::nth_element(values.begin(), values.begin() + half, values.end());
+            up[j] = values[half];
+            if (values.size() % 2 == 0)
+                up[j] = 0.5 * (up[j] + *std::max_element(values.begin(), values.begin() + half));
+        }
+        const double magnitude = up.norm();
+        if (!up.allFinite() || magnitude < 0.5 * 9.80665 || magnitude > 1.5 * 9.80665)
+            return {};
+        return Eigen::Vector3d(source_->rig_from_imu * (up / magnitude));
+    }
+
+    std::string CaptureMotion::status() const {
+        if (!qualified_)
+            return source_status_;
+        if (source_)
+            return "Gyroscope rotation prior active";
+        return "DJI attitude rotation active; translation remains visual";
+    }
+
+    nlohmann::json CaptureMotion::diagnostics() const {
+        nlohmann::json result{
+            {"requested", requested_},
+            {"rotation_qualified", qualified_},
+            {"qualified_at_seconds", qualified_at_},
+            {"status", status()},
+            {"qualification_source", "unfused visual rotations from this capture"},
+            {"qualification_intervals", errors_.size()},
+            {"qualification_seconds", duration_},
+            {"qualification_rotation_degrees", rotation_ / kDegToRad},
+            {"qualification_median_error_degrees", median_error_ / kDegToRad},
+            {"qualification_p95_error_degrees", p95_error_ / kDegToRad},
+            {"rejected_intervals", rejected_intervals_},
+            {"accelerometer_position_fusion", false},
+            {"metric_scale_verified", false},
+            {"imu_camera_translation_verified", false},
+            {"unknown_quaternion_block_used", false}};
+        if (source_) {
+            result["provenance"] = source_->provenance;
+            result["raw_imu_samples"] = source_->samples.size();
+            result["video_clock_seconds"] = {source_->samples.front().time, source_->samples.back().time};
+            result["gyro_sample_noise_rad_s"] = source_->gyro_noise;
+            result["acceleration_sample_noise_m_s2"] = source_->accel_noise;
+        }
+        return result;
+    }
+} // namespace lfs::slam

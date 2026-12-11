@@ -3,20 +3,28 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "preprocessing/preprocess.hpp"
+#include "core/native_fs.hpp"
+#include "lens_lookup.hpp"
 
+#include "core/camera.hpp"
+#include "core/cuda_error.hpp"
+#include "core/environment.hpp"
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
+#include "core/nn/models/moge.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/tensor.hpp"
+#include "core/user_paths.hpp"
 #include "depth_anchor_cache.hpp"
+
+#include "io/atomic_output.hpp"
+#include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
+#include <cuda_runtime.h>
 
 #include "indicators.hpp"
-#include <OpenImageIO/imagebuf.h>
-#include <OpenImageIO/imagebufalgo.h>
-#include <OpenImageIO/imageio.h>
 #include <curl/curl.h>
-#include <onnxruntime_cxx_api.h>
 #include <openssl/evp.h>
 
 #ifdef _WIN32
@@ -34,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -43,6 +52,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <semaphore>
 #include <sstream>
@@ -52,19 +62,51 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
-namespace fs = std::filesystem;
+namespace fs = lfs::core::native_fs;
 
 namespace {
 
-    constexpr std::string_view kDefaultModelFile = "moge-2-vitb-normal.onnx";
-    constexpr std::string_view kDefaultModelUrl =
-        "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-moge2-v1/moge-2-vitb-normal.onnx";
-    constexpr std::string_view kFallbackModelUrl =
-        "https://huggingface.co/Ruicheng/moge-2-vitb-normal-onnx/resolve/main/model.onnx";
-    constexpr std::string_view kDefaultModelSha256 =
-        "bbf14e07a30f11e69d36ab861590123f5598ababcbc8946a063eb4a966f35a21";
+    constexpr std::string_view kMogeModelFile = lfs::core::nn::models::kMogeProductionArchive;
+    constexpr std::string_view kMogeModelUrl = lfs::core::nn::models::kMogeProductionUrl;
+    constexpr std::string_view kMogeModelSha256 = lfs::core::nn::models::kMogeProductionSha256;
+    constexpr std::string_view kLpipsModelFile = "lpips-vgg16-v0.1.lfw";
+    constexpr std::string_view kLpipsModelUrl =
+        "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-lpips-v1/lpips-vgg16-v0.1.lfw";
+    constexpr std::string_view kLpipsModelSha256 =
+        "ea2f01796fbcf9950f9454f19b42e45568f166d879ec141ec100b9897a8cc769";
+
+    constexpr std::string_view kSam2ModelFile = "sam2.1-hiera-base-plus-video.lfw";
+    constexpr std::string_view kSam2ModelUrl =
+        "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-sam2-video-v1/sam2.1-hiera-base-plus-video.lfw";
+    constexpr std::string_view kSam2ModelSha256 =
+        "b4a981065f3d64fe98cd882f28e5bd3a076b39f5f0c696c7885dbe404bc18fed";
+
+    constexpr std::string_view kLlmDetModelFile = "llmdet-tiny-v1.lfw";
+    constexpr std::string_view kLlmDetModelUrl =
+        "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-llmdet-tiny-v1/llmdet-tiny-v1.lfw";
+    constexpr std::string_view kLlmDetModelHash =
+        "713ec6c01b1ee41fd5c1823e0e372146213e5a2a103ca00651a9cf41805645c4";
+
+    using lfs::preprocessing::CachedModel;
+    using lfs::preprocessing::ModelDescriptor;
+    using lfs::preprocessing::ModelPreparationCallback;
+    using lfs::preprocessing::ModelPreparationPhase;
+    constexpr std::array kModelCatalog = {
+        ModelDescriptor{CachedModel::Sam2, "SAM 2.1 Hiera Base+", "preferences.models.masking", kSam2ModelFile, kSam2ModelUrl, kSam2ModelSha256},
+        ModelDescriptor{CachedModel::Moge3, "MoGe-3 ViT-L", "preferences.models.depth", kMogeModelFile, kMogeModelUrl, kMogeModelSha256},
+        ModelDescriptor{CachedModel::Lpips, "LPIPS VGG16 v0.1", "preferences.models.quality", kLpipsModelFile, kLpipsModelUrl, kLpipsModelSha256},
+        ModelDescriptor{CachedModel::LlmDet, "LLMDet Tiny", "preferences.models.semantic", kLlmDetModelFile, kLlmDetModelUrl, kLlmDetModelHash},
+    };
+
+    const ModelDescriptor& model_descriptor(const CachedModel id) {
+        const auto index = static_cast<std::size_t>(id);
+        if (index >= kModelCatalog.size())
+            throw std::invalid_argument("Unknown cached model");
+        return kModelCatalog[index];
+    }
 
     bool stdout_is_tty() {
 #ifdef _WIN32
@@ -115,7 +157,7 @@ namespace {
         std::vector<float> xyz_hwc;
     };
 
-    struct OrtOutputs {
+    struct HeadMaps {
         SpatialMap mask;
         VectorMap points;
         VectorMap normals;
@@ -133,49 +175,14 @@ namespace {
     }
 
     bool is_image_file(const fs::path& path) {
-        const auto ext = lower_copy(path.extension().string());
+        const auto ext = lower_copy(lfs::core::path_to_utf8(path.extension()));
         return ext == ".jpg" || ext == ".jpeg" || ext == ".png" ||
                ext == ".bmp" || ext == ".tif" || ext == ".tiff" ||
                ext == ".webp";
     }
 
-    fs::path home_directory() {
-#ifdef _WIN32
-        if (const char* profile = std::getenv("USERPROFILE"); profile && profile[0])
-            return fs::path(profile);
-        const char* drive = std::getenv("HOMEDRIVE");
-        const char* homepath = std::getenv("HOMEPATH");
-        if (drive && drive[0] && homepath && homepath[0])
-            return fs::path(std::string(drive) + homepath);
-#else
-        if (const char* home = std::getenv("HOME"); home && home[0])
-            return fs::path(home);
-#endif
-        return fs::temp_directory_path();
-    }
-
-    fs::path default_model_path() {
-        return home_directory() / ".lichtfeld" / "onnx" / std::string(kDefaultModelFile);
-    }
-
-    fs::path legacy_model_path() {
-        fs::path root;
-#ifdef _WIN32
-        if (const char* local = std::getenv("LOCALAPPDATA"); local && local[0])
-            root = fs::path(local) / "LichtFeld";
-        else if (const char* temp = std::getenv("TEMP"); temp && temp[0])
-            root = fs::path(temp) / "LichtFeld";
-        else
-            root = fs::temp_directory_path() / "LichtFeld";
-#else
-        if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0])
-            root = fs::path(xdg) / "lichtfeld";
-        else if (const char* home = std::getenv("HOME"); home && home[0])
-            root = fs::path(home) / ".cache" / "lichtfeld";
-        else
-            root = fs::temp_directory_path() / "lichtfeld";
-#endif
-        return root / "models" / "Ruicheng" / "moge-2-vitb-normal-onnx" / "model.onnx";
+    const char* backend_name(lfs::core::param::InferenceBackend) {
+        return "native";
     }
 
     class DownloadIntegrityError : public std::runtime_error {
@@ -183,8 +190,18 @@ namespace {
         using std::runtime_error::runtime_error;
     };
 
-    std::string sha256_file(const fs::path& path) {
-        std::ifstream input(path, std::ios::binary);
+    class DownloadCancelled final : public std::runtime_error {
+    public:
+        DownloadCancelled() : std::runtime_error("Model download cancelled") {}
+    };
+
+    void check_download_cancelled(const std::function<bool()>& cancel_requested) {
+        if (cancel_requested && cancel_requested())
+            throw DownloadCancelled();
+    }
+
+    std::string sha256_file(const fs::path& path, const std::function<bool()>& cancel_requested, const ModelPreparationCallback& progress) {
+        std::ifstream input(lfs::core::native_fs::native_path(path), std::ios::binary);
         if (!input)
             throw std::runtime_error("Could not open " + path_to_string(path) + " for hashing");
 
@@ -194,12 +211,20 @@ namespace {
         if (EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
             throw std::runtime_error("EVP_DigestInit_ex failed");
 
+        const auto total = progress ? fs::file_size(path) : 0;
+        std::uintmax_t done = 0;
+        if (progress)
+            progress(ModelPreparationPhase::Verifying, done, total);
         std::vector<char> buffer(1 << 20);
         while (input) {
+            check_download_cancelled(cancel_requested);
             input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
             const auto count = input.gcount();
             if (count > 0 && EVP_DigestUpdate(ctx.get(), buffer.data(), static_cast<std::size_t>(count)) != 1)
                 throw std::runtime_error("EVP_DigestUpdate failed");
+            done += static_cast<std::uintmax_t>(count);
+            if (progress && count > 0)
+                progress(ModelPreparationPhase::Verifying, done, total);
         }
 
         std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
@@ -216,48 +241,18 @@ namespace {
         return out.str();
     }
 
-    void remove_file_if_exists(const fs::path& path) {
-        std::error_code ec;
-        fs::remove(path, ec);
-    }
-
     void require_sha256(const fs::path& path,
                         std::string_view expected_hash,
-                        std::string_view label) {
-        const auto hash = sha256_file(path);
+                        std::string_view label,
+                        const std::function<bool()>& cancel_requested = {},
+                        const ModelPreparationCallback& progress = {}) {
+        const auto hash = sha256_file(path, cancel_requested, progress);
         if (hash == expected_hash)
             return;
 
         throw DownloadIntegrityError(std::string(label) + " SHA-256 mismatch for " +
                                      path_to_string(path) + ": expected " +
                                      std::string(expected_hash) + ", got " + hash);
-    }
-
-    void replace_file(const fs::path& source, const fs::path& destination) {
-        std::error_code ec;
-        fs::rename(source, destination, ec);
-        if (!ec)
-            return;
-
-        std::error_code exists_ec;
-        if (fs::exists(destination, exists_ec)) {
-            ec.clear();
-            fs::remove(destination, ec);
-            if (ec) {
-                remove_file_if_exists(source);
-                throw std::runtime_error("Could not replace " + path_to_string(destination) +
-                                         ": " + ec.message());
-            }
-
-            ec.clear();
-            fs::rename(source, destination, ec);
-        }
-
-        if (ec) {
-            remove_file_if_exists(source);
-            throw std::runtime_error("Could not move verified download to " +
-                                     path_to_string(destination) + ": " + ec.message());
-        }
     }
 
     size_t curl_write(void* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -269,57 +264,89 @@ namespace {
 
     struct DownloadProgress {
         std::unique_ptr<indicators::ProgressBar> bar;
+        std::function<bool()> cancel_requested;
+        std::exception_ptr failure;
+        ModelPreparationCallback report;
         int last_percent = -1;
         int next_plain_print = 10;
     };
 
     int curl_progress(void* userdata, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
         auto* progress = static_cast<DownloadProgress*>(userdata);
-        if (dltotal <= 0)
+        try {
+            check_download_cancelled(progress->cancel_requested);
+            if (dltotal <= 0)
+                return 0;
+            const int percent = static_cast<int>(dlnow * 100 / dltotal);
+            if (percent == progress->last_percent)
+                return 0;
+            progress->last_percent = percent;
+            if (progress->report)
+                progress->report(ModelPreparationPhase::Downloading, static_cast<std::uintmax_t>(dlnow), static_cast<std::uintmax_t>(dltotal));
+            if (progress->bar) {
+                progress->bar->set_option(indicators::option::PostfixText(
+                    std::format("{}/{} MiB", dlnow >> 20, dltotal >> 20)));
+                progress->bar->set_progress(static_cast<size_t>(percent));
+            } else if (percent >= progress->next_plain_print) {
+                std::cout << "  " << percent << "% (" << (dlnow >> 20) << "/" << (dltotal >> 20) << " MiB)\n";
+                progress->next_plain_print = percent - percent % 10 + 10;
+            }
             return 0;
-        const int percent = static_cast<int>(dlnow * 100 / dltotal);
-        if (percent == progress->last_percent)
-            return 0;
-        progress->last_percent = percent;
-        if (progress->bar) {
-            progress->bar->set_option(indicators::option::PostfixText(
-                std::format("{}/{} MiB", dlnow >> 20, dltotal >> 20)));
-            progress->bar->set_progress(static_cast<size_t>(percent));
-        } else if (percent >= progress->next_plain_print) {
-            std::cout << "  " << percent << "% (" << (dlnow >> 20) << "/" << (dltotal >> 20) << " MiB)\n";
-            progress->next_plain_print = percent - percent % 10 + 10;
+        } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): never unwind through libcurl's C callback; rethrow after cleanup.
+            progress->failure = std::current_exception();
+            return 1;
         }
-        return 0;
     }
 
     void download_verified_file(std::string_view url,
                                 const fs::path& destination,
-                                std::string_view expected_hash) {
+                                std::string_view expected_hash,
+                                std::string_view label,
+                                const std::function<bool()>& cancel_requested = {},
+                                const ModelPreparationCallback& report = {}) {
+        check_download_cancelled(cancel_requested);
+        if (report)
+            report(ModelPreparationPhase::Downloading, 0, 0);
         fs::create_directories(destination.parent_path());
-        const fs::path tmp_path = destination.string() + ".tmp";
+        lfs::io::ScopedAtomicOutputFile download(destination);
+        const auto& tmp_path = download.temp_path();
 
-        std::ofstream output(tmp_path, std::ios::binary | std::ios::trunc);
+        std::ofstream output;
+        lfs::core::open_file_for_write(tmp_path, std::ios::binary | std::ios::trunc, output);
         if (!output)
             throw std::runtime_error("Could not open " + path_to_string(tmp_path) + " for writing");
 
-        curl_global_init(CURL_GLOBAL_DEFAULT);
-        CURL* curl = curl_easy_init();
-        if (!curl) {
-            curl_global_cleanup();
-            output.close();
-            remove_file_if_exists(tmp_path);
+        struct CurlGlobal {
+            CurlGlobal() {
+                if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+                    throw std::runtime_error("curl_global_init failed");
+            }
+            ~CurlGlobal() { curl_global_cleanup(); }
+        };
+        static CurlGlobal global;
+        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+        CURL* curl = handle.get();
+        if (!curl)
             throw std::runtime_error("curl_easy_init failed");
-        }
 
         const std::string url_string(url);
         curl_easy_setopt(curl, CURLOPT_URL, url_string.c_str());
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+        curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+        curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
         curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "LichtFeld-Studio/preprocess");
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &output);
 
         DownloadProgress progress;
+        progress.cancel_requested = cancel_requested;
+        progress.report = report;
         if (stdout_is_tty()) {
             progress.bar = std::make_unique<indicators::ProgressBar>();
             style_progress_bar(*progress.bar, "Downloading ");
@@ -329,167 +356,127 @@ namespace {
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &progress);
 
         const CURLcode result = curl_easy_perform(curl);
+        long response_code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response_code);
+        handle.reset();
+        output.close();
+        if (progress.failure)
+            std::rethrow_exception(progress.failure);
         if (progress.bar && !progress.bar->is_completed()) {
             progress.bar->mark_as_completed();
             std::cout << "\n";
         }
-        long response_code = 0;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response_code);
-        curl_easy_cleanup(curl);
-        curl_global_cleanup();
-        output.close();
-
-        if (result != CURLE_OK) {
-            remove_file_if_exists(tmp_path);
+        if (result != CURLE_OK)
             throw std::runtime_error("Download failed: " + std::string(curl_easy_strerror(result)));
-        }
-        if (response_code >= 400) {
-            remove_file_if_exists(tmp_path);
+        if (response_code >= 400)
             throw std::runtime_error("Download failed with HTTP " + std::to_string(response_code));
-        }
-
-        try {
-            require_sha256(tmp_path, expected_hash, "Downloaded model");
-        } catch (...) {
-            remove_file_if_exists(tmp_path);
-            throw;
-        }
-
-        replace_file(tmp_path, destination);
+        require_sha256(tmp_path, expected_hash, label, cancel_requested, report);
+        check_download_cancelled(cancel_requested);
+        if (const auto committed = download.commit(); !committed)
+            throw std::runtime_error(committed.error().message);
     }
 
-    fs::path ensure_default_model(bool no_download) {
-        const fs::path path = default_model_path();
-        if (fs::is_regular_file(path)) {
-            try {
-                require_sha256(path, kDefaultModelSha256, "Cached model");
-                return path;
-            } catch (const DownloadIntegrityError& e) {
-                if (no_download)
-                    throw;
+    fs::path cached_model_path(const std::string_view filename) {
+        if (const auto paths = lfs::core::UserPaths::resolve())
+            return paths->rootDir() / "onnx" / std::string(filename);
+        return fs::temp_directory_path() / ".lichtfeld" / "onnx" / std::string(filename);
+    }
 
-                std::cerr << e.what() << "\n";
-                remove_file_if_exists(path);
-                std::cerr << "Removed untrusted cached model; re-downloading "
-                          << path_to_string(path) << "\n";
-            }
-        } else {
-            const fs::path legacy = legacy_model_path();
-            if (fs::is_regular_file(legacy)) {
+    bool cached_weight_file_present(const fs::path& path) {
+        std::error_code error;
+        const auto status = fs::status(path, error);
+        if (error == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found)
+            return false;
+        if (error)
+            throw fs::filesystem_error("inspect model cache", path, error);
+        if (status.type() != fs::file_type::regular) {
+            throw lfs::Exception(lfs::make_error({
+                .code = lfs::ErrorCode::Unsupported,
+                .domain = lfs::ErrorDomain::Preprocess,
+                .user_message = "The cache entry is not a weight file",
+                .detail = path_to_string(path),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        return true;
+    }
+
+    lfs::Result<fs::path> ensure_cached_model(const std::string_view filename,
+                                              const std::string_view url,
+                                              const std::string_view expected_hash,
+                                              const bool allow_download,
+                                              const std::string_view label,
+                                              const std::function<bool()>& cancel_requested = {},
+                                              const ModelPreparationCallback& progress = {}) {
+        try {
+            check_download_cancelled(cancel_requested);
+            const fs::path path = cached_model_path(filename);
+            if (cached_weight_file_present(path)) {
                 try {
-                    require_sha256(legacy, kDefaultModelSha256, "Legacy cached model");
-                    fs::create_directories(path.parent_path());
-                    std::error_code ec;
-                    fs::rename(legacy, path, ec);
-                    if (ec)
-                        fs::copy_file(legacy, path, fs::copy_options::overwrite_existing);
-                    require_sha256(path, kDefaultModelSha256, "Cached model");
-                    std::cout << "Migrated cached model to " << path_to_string(path) << "\n";
+                    require_sha256(path, expected_hash, std::string("Cached ") + std::string(label), cancel_requested, progress);
+                    check_download_cancelled(cancel_requested);
                     return path;
                 } catch (const DownloadIntegrityError& e) {
+                    if (!allow_download)
+                        throw;
                     std::cerr << e.what() << "\n";
-                    std::cerr << "Ignoring untrusted legacy cached model at "
-                              << path_to_string(legacy) << "\n";
+                    fs::remove(path);
+                    std::cerr << "Removed untrusted cached " << label << "; re-downloading "
+                              << path_to_string(path) << "\n";
                 }
             }
-            if (no_download) {
-                throw std::runtime_error("Default model is not cached: " + path_to_string(path));
-            }
-        }
+            if (!allow_download)
+                throw std::runtime_error(std::string(label) + " is not cached: " + path_to_string(path));
 
-        std::cout << "Downloading MoGe-2 ViT-B normal model (MIT license, (c) Microsoft) to "
-                  << path_to_string(path) << "\n";
-        try {
-            download_verified_file(kDefaultModelUrl, path, kDefaultModelSha256);
-        } catch (const DownloadIntegrityError&) {
-            throw;
+            std::cout << "Downloading " << label << " weights to " << path_to_string(path) << "\n";
+            download_verified_file(url, path, expected_hash,
+                                   std::string("Downloaded ") + std::string(label), cancel_requested, progress);
+            std::cout << "Verified " << label << " SHA-256: " << expected_hash << "\n";
+            return path;
+        } catch (const lfs::Exception& e) {
+            return e.error();
         } catch (const std::exception& e) {
-            std::cerr << "Primary download failed (" << e.what() << "); retrying from "
-                      << kFallbackModelUrl << "\n";
-            download_verified_file(kFallbackModelUrl, path, kDefaultModelSha256);
+            // LFS-CENSUS-OK(empty-catch): converts the exception text to a returned Result error.
+            return lfs::Result<fs::path>(lfs::make_legacy_error(
+                e.what(),
+                lfs::LegacyErrorContext{
+                    .code = dynamic_cast<const DownloadCancelled*>(&e) ? lfs::ErrorCode::Cancelled : lfs::ErrorCode::Unavailable,
+                    .domain = lfs::ErrorDomain::Preprocess,
+                    .operation = "ensure_cached_model",
+                    .source = LFS_SOURCE_SITE_CURRENT(),
+                }));
         }
-        require_sha256(path, kDefaultModelSha256, "Cached model");
-        return path;
+    }
+
+    lfs::core::nn::WeightFile ensure_default_model(const bool no_download) {
+        auto result = lfs::preprocessing::prepare_cached_model(CachedModel::Moge3, !no_download);
+        if (!result)
+            throw lfs::Exception(result.error());
+        return std::move(*result);
     }
 
     Image load_image_rgb(const fs::path& path) {
-        auto input = OIIO::ImageInput::open(path_to_string(path));
-        if (!input)
-            throw std::runtime_error("Failed to open image: " + path_to_string(path) + ": " + OIIO::geterror());
-
-        const OIIO::ImageSpec spec = input->spec();
-        if (spec.width <= 0 || spec.height <= 0 || spec.nchannels <= 0)
-            throw std::runtime_error("Invalid image shape for " + path_to_string(path));
-
+        auto [pixels, width, height, channels] = lfs::core::load_image_float(path);
+        if (!pixels || width <= 0 || height <= 0 || channels <= 0)
+            throw std::runtime_error("Failed to load image: " + path_to_string(path));
         Image out;
-        out.width = spec.width;
-        out.height = spec.height;
+        out.width = width;
+        out.height = height;
         out.rgb_hwc.resize(static_cast<std::size_t>(out.width) * out.height * 3);
-
-        auto fill_rgb = [&](const auto& raw, float scale) {
-            for (int y = 0; y < out.height; ++y) {
-                for (int x = 0; x < out.width; ++x) {
-                    const std::size_t src = (static_cast<std::size_t>(y) * out.width + x) * spec.nchannels;
-                    const std::size_t dst = (static_cast<std::size_t>(y) * out.width + x) * 3;
-                    out.rgb_hwc[dst + 0] = static_cast<float>(raw[src + 0]) * scale;
-                    out.rgb_hwc[dst + 1] = static_cast<float>(spec.nchannels > 1 ? raw[src + 1] : raw[src + 0]) * scale;
-                    out.rgb_hwc[dst + 2] = static_cast<float>(spec.nchannels > 2 ? raw[src + 2] : raw[src + 0]) * scale;
-                }
-            }
-        };
-
-        const std::size_t raw_values = static_cast<std::size_t>(spec.width) * spec.height * spec.nchannels;
-        if (spec.format == OIIO::TypeDesc::UINT8) {
-            std::vector<std::uint8_t> raw(raw_values);
-            if (!input->read_image(0, 0, 0, spec.nchannels, OIIO::TypeDesc::UINT8, raw.data())) {
-                const auto error = input->geterror();
-                input->close();
-                throw std::runtime_error("Failed to read image: " + path_to_string(path) + ": " + error);
-            }
-            input->close();
-            fill_rgb(raw, 1.0f / 255.0f);
-            return out;
+        for (size_t pixel = 0, count = static_cast<size_t>(width) * height; pixel < count; ++pixel) {
+            const size_t source = pixel * channels;
+            const size_t destination = pixel * 3;
+            out.rgb_hwc[destination + 0] = pixels[source];
+            out.rgb_hwc[destination + 1] = channels > 1 ? pixels[source + 1] : pixels[source];
+            out.rgb_hwc[destination + 2] = channels > 2 ? pixels[source + 2] : pixels[source];
         }
-
-        if (spec.format == OIIO::TypeDesc::UINT16) {
-            std::vector<std::uint16_t> raw(raw_values);
-            if (!input->read_image(0, 0, 0, spec.nchannels, OIIO::TypeDesc::UINT16, raw.data())) {
-                const auto error = input->geterror();
-                input->close();
-                throw std::runtime_error("Failed to read image: " + path_to_string(path) + ": " + error);
-            }
-            input->close();
-            fill_rgb(raw, 1.0f / 65535.0f);
-            return out;
-        }
-
-        std::vector<float> raw(raw_values);
-        if (!input->read_image(0, 0, 0, spec.nchannels, OIIO::TypeDesc::FLOAT, raw.data())) {
-            const auto error = input->geterror();
-            input->close();
-            throw std::runtime_error("Failed to read image: " + path_to_string(path) + ": " + error);
-        }
-        input->close();
-
-        float max_channel = 0.0f;
-        for (int y = 0; y < out.height; ++y) {
-            for (int x = 0; x < out.width; ++x) {
-                const std::size_t src = (static_cast<std::size_t>(y) * out.width + x) * spec.nchannels;
-                const std::size_t dst = (static_cast<std::size_t>(y) * out.width + x) * 3;
-                out.rgb_hwc[dst + 0] = raw[src + 0];
-                out.rgb_hwc[dst + 1] = spec.nchannels > 1 ? raw[src + 1] : raw[src + 0];
-                out.rgb_hwc[dst + 2] = spec.nchannels > 2 ? raw[src + 2] : raw[src + 0];
-                max_channel = std::max({max_channel, out.rgb_hwc[dst + 0], out.rgb_hwc[dst + 1], out.rgb_hwc[dst + 2]});
-            }
-        }
-
-        const float scale = max_channel > 255.5f ? (1.0f / 65535.0f)
-                            : max_channel > 1.5f ? (1.0f / 255.0f)
+        const float max_channel = *std::max_element(out.rgb_hwc.begin(), out.rgb_hwc.end());
+        const float scale = max_channel > 255.5f ? 1.0f / 65535.0f
+                            : max_channel > 1.5f ? 1.0f / 255.0f
                                                  : 1.0f;
-        if (scale != 1.0f) {
-            for (float& channel : out.rgb_hwc)
-                channel = std::clamp(channel * scale, 0.0f, 1.0f);
-        }
+        for (float& channel : out.rgb_hwc)
+            channel = std::clamp(channel * scale, 0.0f, 1.0f);
+        lfs::core::free_image_float(pixels);
         return out;
     }
 
@@ -529,13 +516,8 @@ namespace {
         resized.height = new_height;
         resized.rgb_hwc.resize(static_cast<std::size_t>(new_width) * new_height * 3);
 
-        OIIO::ImageBuf src(OIIO::ImageSpec(image.width, image.height, 3, OIIO::TypeDesc::FLOAT),
-                           const_cast<float*>(image.rgb_hwc.data()));
-        OIIO::ImageBuf dst(OIIO::ImageSpec(new_width, new_height, 3, OIIO::TypeDesc::FLOAT),
-                           resized.rgb_hwc.data());
-        OIIO::ROI roi(0, new_width, 0, new_height, 0, 1, 0, 3);
-        if (!OIIO::ImageBufAlgo::resample(dst, src, true, roi, 0))
-            throw std::runtime_error("Image resize failed: " + dst.geterror());
+        lfs::core::resample_bilinear_f32(image.rgb_hwc.data(), image.width, image.height, 3,
+                                         resized.rgb_hwc.data(), new_width, new_height);
         return resized;
     }
 
@@ -559,15 +541,15 @@ namespace {
             throw std::runtime_error("Images directory does not exist: " + path_to_string(images_dir));
 
         std::vector<fs::path> images;
-        const auto add_if_image = [&images](const fs::directory_entry& entry) {
+        const auto add_if_image = [&images, &images_dir](const std::filesystem::directory_entry& entry) {
             if (entry.is_regular_file() && is_image_file(entry.path()))
-                images.push_back(entry.path());
+                images.push_back(lfs::core::native_fs::entry_path(images_dir, entry.path()));
         };
         if (recursive) {
-            for (fs::recursive_directory_iterator it(images_dir), end; it != end; ++it)
+            for (std::filesystem::recursive_directory_iterator it(lfs::core::native_fs::traversal_path(images_dir)), end; it != end; ++it)
                 add_if_image(*it);
         } else {
-            for (fs::directory_iterator it(images_dir), end; it != end; ++it)
+            for (std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(images_dir)), end; it != end; ++it)
                 add_if_image(*it);
         }
         std::sort(images.begin(), images.end());
@@ -585,7 +567,9 @@ namespace {
                              std::string_view folder,
                              const fs::path& image_path,
                              const fs::path& images_dir) {
-        fs::path rel = image_path.lexically_relative(images_dir);
+        fs::path rel = lfs::io::sidecar_relative_path_normalized(image_path, dataset_root, images_dir);
+        if (rel.empty())
+            rel = image_path.filename();
         rel.replace_extension(".png");
         return dataset_root / std::string(folder) / rel;
     }
@@ -598,260 +582,113 @@ namespace {
                    const std::vector<PixelT>& data,
                    int png_compression) {
         static_assert(std::is_same_v<PixelT, uint8_t> || std::is_same_v<PixelT, uint16_t>);
-        constexpr auto kFormat = std::is_same_v<PixelT, uint16_t> ? OIIO::TypeDesc::UINT16
-                                                                  : OIIO::TypeDesc::UINT8;
         if (channels < 1 || channels > 4)
             throw std::runtime_error("Internal error: invalid image channel count");
         if (data.size() != static_cast<std::size_t>(width) * height * channels)
             throw std::runtime_error("Internal error: image buffer has wrong size");
 
         fs::create_directories(path.parent_path());
-        auto output = OIIO::ImageOutput::create(path_to_string(path));
-        if (!output)
-            throw std::runtime_error("Failed to create image output: " + path_to_string(path));
-
-        OIIO::ImageSpec spec(width, height, channels, kFormat);
         const int compression = std::clamp(png_compression, 0, 9);
-        spec.attribute("png:compressionLevel", compression);
-        if (compression == 0) {
-            spec.attribute("compression", "none");
-        } else if (compression == 1) {
-            spec.attribute("compression", "pngfast");
-        }
-        if (!output->open(path_to_string(path), spec)) {
-            const auto error = output->geterror();
-            output->close();
-            throw std::runtime_error("Failed to open image output: " + path_to_string(path) + ": " + error);
-        }
-        if (!output->write_image(kFormat, data.data())) {
-            const auto error = output->geterror();
-            output->close();
-            throw std::runtime_error("Failed to write image output: " + path_to_string(path) + ": " + error);
-        }
-        output->close();
+        const int bit_depth = std::is_same_v<PixelT, uint16_t> ? 16 : 8;
+        if (!lfs::core::save_png(path, data.data(), width, height, channels, bit_depth, compression))
+            throw std::runtime_error("Failed to write image output: " + path_to_string(path));
     }
 
-    std::vector<std::string> get_input_names(Ort::Session& session) {
-        Ort::AllocatorWithDefaultOptions allocator;
-        std::vector<std::string> names;
-        const auto count = session.GetInputCount();
-        names.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            auto name = session.GetInputNameAllocated(i, allocator);
-            names.emplace_back(name.get());
-        }
-        return names;
-    }
-
-    std::vector<std::string> get_output_names(Ort::Session& session) {
-        Ort::AllocatorWithDefaultOptions allocator;
-        std::vector<std::string> names;
-        const auto count = session.GetOutputCount();
-        names.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            auto name = session.GetOutputNameAllocated(i, allocator);
-            names.emplace_back(name.get());
-        }
-        return names;
-    }
-
-    std::vector<int64_t> tensor_shape(const Ort::Value& value) {
-        return value.GetTensorTypeAndShapeInfo().GetShape();
-    }
-
-    std::size_t tensor_element_count(const Ort::Value& value) {
-        return value.GetTensorTypeAndShapeInfo().GetElementCount();
-    }
-
-    SpatialMap extract_mask(const Ort::Value& value, int fallback_width, int fallback_height) {
-        const auto shape = tensor_shape(value);
-        const auto count = tensor_element_count(value);
-        const float* data = value.GetTensorData<float>();
-
+    VectorMap tensor_to_vector3(const lfs::core::Tensor& tensor, int fallback_width,
+                                int fallback_height) {
+        auto cpu = tensor.to(lfs::core::DataType::Float32)
+                       .to(lfs::core::Device::CPU)
+                       .contiguous();
+        const auto shape = cpu.shape();
         int width = fallback_width;
         int height = fallback_height;
-
-        if (shape.size() == 2) {
-            height = static_cast<int>(shape[0]);
-            width = static_cast<int>(shape[1]);
-        } else if (shape.size() == 3) {
-            height = static_cast<int>(shape[shape.size() - 2]);
-            width = static_cast<int>(shape[shape.size() - 1]);
-        } else if (shape.size() == 4) {
-            if (shape[3] == 1) {
-                height = static_cast<int>(shape[1]);
-                width = static_cast<int>(shape[2]);
-            } else if (shape[1] == 1) {
-                height = static_cast<int>(shape[2]);
-                width = static_cast<int>(shape[3]);
-            }
-        }
-
-        const std::size_t expected = static_cast<std::size_t>(width) * height;
-        if (count < expected)
-            throw std::runtime_error("Mask output has fewer elements than expected");
-
-        SpatialMap mask;
-        mask.width = width;
-        mask.height = height;
-        mask.values.assign(data, data + expected);
-        return mask;
-    }
-
-    VectorMap extract_vector3(const Ort::Value& value,
-                              int fallback_width,
-                              int fallback_height,
-                              std::string_view label) {
-        const auto shape = tensor_shape(value);
-        const auto count = tensor_element_count(value);
-        const float* data = value.GetTensorData<float>();
-
-        int width = fallback_width;
-        int height = fallback_height;
-        bool chw = false;
-
-        if (shape.size() == 3 && shape[2] == 3) {
-            height = static_cast<int>(shape[0]);
-            width = static_cast<int>(shape[1]);
-        } else if (shape.size() == 4 && shape[3] == 3) {
+        if (shape.rank() == 4 && shape[3] == 3) {
             height = static_cast<int>(shape[1]);
             width = static_cast<int>(shape[2]);
-        } else if (shape.size() == 4 && shape[1] == 3) {
-            chw = true;
+        } else if (shape.rank() == 3 && shape[2] == 3) {
+            height = static_cast<int>(shape[0]);
+            width = static_cast<int>(shape[1]);
+        }
+        auto values = cpu.to_vector();
+        const std::size_t pixels = static_cast<std::size_t>(width) * height;
+        if (values.size() < pixels * 3)
+            throw std::runtime_error("Native normal/points tensor is smaller than expected");
+        values.resize(pixels * 3);
+        return VectorMap{.width = width, .height = height, .xyz_hwc = std::move(values)};
+    }
+
+    SpatialMap tensor_to_mask(const lfs::core::Tensor& tensor, int fallback_width,
+                              int fallback_height) {
+        auto cpu = tensor.to(lfs::core::DataType::Float32)
+                       .to(lfs::core::Device::CPU)
+                       .contiguous();
+        const auto shape = cpu.shape();
+        int width = fallback_width;
+        int height = fallback_height;
+        if (shape.rank() == 3) {
+            height = static_cast<int>(shape[shape.rank() - 2]);
+            width = static_cast<int>(shape[shape.rank() - 1]);
+        } else if (shape.rank() == 2) {
+            height = static_cast<int>(shape[0]);
+            width = static_cast<int>(shape[1]);
+        } else if (shape.rank() == 4) {
             height = static_cast<int>(shape[2]);
             width = static_cast<int>(shape[3]);
         }
-
-        const std::size_t pixels = static_cast<std::size_t>(width) * height;
-        if (count < pixels * 3)
-            throw std::runtime_error(std::string(label) + " output has fewer elements than expected");
-
-        VectorMap out;
-        out.width = width;
-        out.height = height;
-        out.xyz_hwc.resize(pixels * 3);
-
-        if (!chw) {
-            std::copy(data, data + pixels * 3, out.xyz_hwc.begin());
-        } else {
-            for (std::size_t i = 0; i < pixels; ++i) {
-                out.xyz_hwc[i * 3 + 0] = data[i];
-                out.xyz_hwc[i * 3 + 1] = data[pixels + i];
-                out.xyz_hwc[i * 3 + 2] = data[2 * pixels + i];
-            }
-        }
-        return out;
+        auto values = cpu.to_vector();
+        const std::size_t expected = static_cast<std::size_t>(width) * height;
+        if (values.size() < expected)
+            throw std::runtime_error("Native mask tensor is smaller than expected");
+        values.resize(expected);
+        return SpatialMap{.width = width, .height = height, .values = std::move(values)};
     }
 
-    Ort::SessionOptions make_session_options(int thread_count, bool use_cuda) {
-        Ort::SessionOptions session_options;
-        session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        session_options.SetIntraOpNumThreads(thread_count);
-        if (use_cuda) {
-            OrtCUDAProviderOptions cuda_options{};
-            cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
-            cuda_options.do_copy_in_default_stream = 1;
-            session_options.AppendExecutionProvider_CUDA(cuda_options);
-        }
-        return session_options;
-    }
-
-    class MogeOnnxSession {
+    class NativeMogeSession {
     public:
-        MogeOnnxSession(const fs::path& model_path, int thread_count, bool force_cpu)
-            : env_(ORT_LOGGING_LEVEL_WARNING, "LichtFeld-Studio-preprocess") {
-#ifdef _WIN32
-            const auto model_string = model_path.wstring();
-#else
-            const auto model_string = path_to_string(model_path);
-#endif
-            bool use_cuda = !force_cpu;
-            while (!session_) {
-                try {
-                    const auto session_options = make_session_options(thread_count, use_cuda);
-                    session_ = std::make_unique<Ort::Session>(env_, model_string.c_str(), session_options);
-                } catch (const Ort::Exception& e) {
-                    if (!use_cuda)
-                        throw;
-                    std::cerr << "CUDA execution provider unavailable, falling back to CPU: " << e.what() << "\n";
-                    use_cuda = false;
-                }
+        explicit NativeMogeSession(const fs::path& lfw_path, const lfs::core::nn::WeightFile* prepared) {
+            auto loaded = prepared ? lfs::core::nn::models::Moge::load(*prepared, lfs::core::Device::CUDA)
+                                   : lfs::core::nn::models::Moge::load(lfw_path, lfs::core::Device::CUDA);
+            if (!loaded)
+                throw std::runtime_error("Failed to load native MoGe-3 weights from " +
+                                         path_to_string(lfw_path) + ": " +
+                                         std::string(loaded.error().detail()));
+            model_ = std::move(*loaded);
+            int device = 0;
+            cudaDeviceProp properties{};
+            if (cudaGetDevice(&device) != cudaSuccess ||
+                cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
+                throw std::runtime_error("Failed to query native MoGe CUDA device");
             }
-            provider_ = use_cuda ? "CUDA" : "CPU";
-            input_names_ = get_input_names(*session_);
-            output_names_ = get_output_names(*session_);
-
-            bool has_image = false;
-            for (const auto& name : input_names_)
-                has_image = has_image || name == "image";
-            if (!has_image)
-                throw std::runtime_error("ONNX model has no 'image' input");
+            LOG_INFO("Depth/normal estimation: native MoGe-3 on CUDA device {} ({})", device, properties.name);
         }
 
-        OrtOutputs run(const Image& image, int64_t num_tokens) {
-            std::vector<float> chw = hwc_to_nchw(image);
-            std::array<int64_t, 4> image_shape = {1, 3, image.height, image.width};
-            std::vector<int64_t> scalar_shape;
-            Ort::MemoryInfo memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-
-            std::vector<Ort::Value> input_values;
-            input_values.reserve(input_names_.size());
-            for (const auto& name : input_names_) {
-                if (name == "image") {
-                    input_values.emplace_back(Ort::Value::CreateTensor<float>(
-                        memory_info, chw.data(), chw.size(), image_shape.data(), image_shape.size()));
-                } else if (name == "num_tokens") {
-                    input_values.emplace_back(Ort::Value::CreateTensor<int64_t>(
-                        memory_info, &num_tokens, 1, nullptr, scalar_shape.size()));
-                } else {
-                    throw std::runtime_error("Unsupported ONNX input: " + name);
-                }
+        HeadMaps run(const Image& image, int64_t num_tokens) {
+            auto chw = hwc_to_nchw(image);
+            const auto shape = lfs::core::TensorShape(std::vector<std::size_t>{
+                1, 3, static_cast<std::size_t>(image.height),
+                static_cast<std::size_t>(image.width)});
+            if (!input_.is_valid() || input_.dtype() != lfs::core::DataType::Float32 ||
+                input_.ndim() != 4 || input_.shape()[2] != static_cast<std::size_t>(image.height) ||
+                input_.shape()[3] != static_cast<std::size_t>(image.width)) {
+                input_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA,
+                                                  lfs::core::DataType::Float32);
             }
-
-            std::vector<const char*> input_name_ptrs;
-            input_name_ptrs.reserve(input_names_.size());
-            for (const auto& name : input_names_)
-                input_name_ptrs.push_back(name.c_str());
-
-            std::vector<const char*> output_name_ptrs;
-            output_name_ptrs.reserve(output_names_.size());
-            for (const auto& name : output_names_)
-                output_name_ptrs.push_back(name.c_str());
-
-            Ort::RunOptions run_options;
-            auto outputs = session_->Run(run_options,
-                                         input_name_ptrs.data(),
-                                         input_values.data(),
-                                         input_values.size(),
-                                         output_name_ptrs.data(),
-                                         output_name_ptrs.size());
-
-            std::unordered_map<std::string, std::size_t> output_index;
-            for (std::size_t i = 0; i < output_names_.size(); ++i)
-                output_index.emplace(output_names_[i], i);
-
-            auto get_output = [&](std::string_view name) -> const Ort::Value& {
-                const auto it = output_index.find(std::string(name));
-                if (it == output_index.end())
-                    throw std::runtime_error("ONNX model did not produce '" + std::string(name) + "'");
-                return outputs[it->second];
-            };
-
-            return OrtOutputs{
-                .mask = extract_mask(get_output("mask"), image.width, image.height),
-                .points = extract_vector3(get_output("points"), image.width, image.height, "points"),
-                .normals = extract_vector3(get_output("normal"), image.width, image.height, "normal"),
+            LFS_CUDA_CHECK(cudaMemcpyAsync(input_.data_ptr(), chw.data(), input_.bytes(),
+                                           cudaMemcpyHostToDevice, input_.stream()));
+            auto result = model_.forward(input_, num_tokens);
+            if (!result)
+                throw std::runtime_error("Native MoGe-3 forward failed: " +
+                                         std::string(result.error().detail()));
+            return HeadMaps{
+                .mask = tensor_to_mask(result->mask, image.width, image.height),
+                .points = tensor_to_vector3(result->points, image.width, image.height),
+                .normals = tensor_to_vector3(result->normal, image.width, image.height),
             };
         }
-
-        std::string_view provider() const { return provider_; }
 
     private:
-        Ort::Env env_;
-        std::unique_ptr<Ort::Session> session_;
-        std::vector<std::string> input_names_;
-        std::vector<std::string> output_names_;
-        std::string_view provider_;
+        lfs::core::nn::models::Moge model_;
+        lfs::core::Tensor input_;
     };
 
     template <typename PixelT>
@@ -988,7 +825,7 @@ namespace {
             }
             means = means.to(lfs::core::Device::CUDA);
 
-            const auto fingerprint = lfs::training::computeAnchorFingerprint(scene->cameras);
+            const auto fingerprint = lfs::training::computeAnchorFingerprint(means, scene->cameras);
 
             std::optional<indicators::ProgressBar> anchor_bar;
             lfs::training::DepthAnchorProgress progress;
@@ -1028,26 +865,117 @@ namespace {
         return output_requested && (overwrite || !fs::is_regular_file(output_path));
     }
 
-    struct PreprocessJob {
-        fs::path image_path;
-        fs::path depth_path;
-        fs::path normals_path;
-        bool write_depth = false;
-        bool write_normals = false;
-    };
-
-    struct PreprocessPlan {
-        fs::path dataset_root;
-        fs::path images_dir;
-        std::vector<fs::path> images;
-        std::vector<PreprocessJob> jobs;
-        std::size_t skipped = 0;
-    };
+    using lfs::preprocessing::PreprocessJob;
+    using lfs::preprocessing::PreprocessPlan;
 
     struct LoadedImage {
         Image original;
         Image inference;
     };
+
+    using LensSource = lfs::preprocessing::LensCamera;
+
+    // Side of the grid the face estimates are gathered onto before the maps are written.
+    constexpr int kLensGridSide = 1024;
+
+    std::string lens_key(const fs::path& path) {
+        std::error_code ec;
+        const auto canonical = fs::weakly_canonical(path, ec);
+        return path_to_string(ec ? path : canonical);
+    }
+
+    // Images whose camera is not a pinhole: a monocular estimator assumes one, so these are estimated on
+    // pinhole faces of the lens instead. A bare image folder has no cameras and maps to nothing.
+    std::unordered_map<std::string, LensSource> load_lens_sources(
+        const lfs::core::param::PreprocessParameters& params) {
+        std::unordered_map<std::string, LensSource> lenses;
+        try {
+            auto loader = lfs::io::Loader::create();
+            lfs::io::LoadOptions options;
+            options.images_folder = params.images_folder;
+            auto result = loader->load(params.dataset_path, options);
+            if (!result)
+                return lenses;
+            const auto* scene = std::get_if<lfs::io::LoadedScene>(&result->data);
+            if (!scene)
+                return lenses;
+            const auto root = fs::absolute(params.dataset_path).lexically_normal();
+            const auto folder = (root / params.images_folder).lexically_normal();
+            std::unordered_map<std::string, const lfs::core::Camera*> owners;
+            const auto claim = [&](const fs::path& path, const lfs::core::Camera* camera) {
+                auto [it, inserted] = owners.try_emplace(lens_key(path), camera);
+                if (!inserted && it->second && it->second != camera) {
+                    LOG_WARN("Multiple cameras match {}; estimating the raw image", it->first);
+                    it->second = nullptr;
+                }
+            };
+            for (const auto& cam : scene->cameras) {
+                if (!cam || cam->image_path().empty())
+                    continue;
+                claim(cam->image_path(), cam.get());
+                const auto image = fs::absolute(cam->image_path()).lexically_normal();
+                const auto in_folder = image.lexically_relative(folder);
+                const auto in_dataset = image.lexically_relative(root);
+                if ((!in_folder.empty() && *in_folder.begin() != "..") ||
+                    !in_dataset.has_parent_path() || *in_dataset.begin() == "..")
+                    continue;
+                const auto alternate = folder / in_dataset.lexically_relative(*in_dataset.begin());
+                std::error_code ec;
+                if (fs::is_regular_file(alternate, ec))
+                    claim(alternate, cam.get());
+            }
+            for (const auto& [key, cam] : owners) {
+                if (!cam)
+                    continue;
+                const auto model = cam->camera_model_type();
+                if (model == lfs::core::CameraModelType::PINHOLE || model == lfs::core::CameraModelType::ORTHO)
+                    continue;
+                auto lens = lfs::preprocessing::make_lens_camera(*cam);
+                // A lens with no face to estimate on would end the whole batch; its image is estimated as it is.
+                try {
+                    (void)lfs::preprocessing::plan_lens_faces(lens, 1);
+                } catch (const std::exception& e) {
+                    LOG_WARN("{}: {}; estimating the raw image", key, e.what());
+                    continue;
+                }
+                lenses.emplace(key, lens);
+            }
+        } catch (const std::exception& e) {
+            LOG_WARN("Lens cameras unavailable ({}); estimating on the raw images", e.what());
+        }
+        return lenses;
+    }
+
+    lfs::preprocessing::LensCamera lens_at(const LensSource& lens, const int width, const int height) {
+        const float sx = static_cast<float>(width) / static_cast<float>(lens.width);
+        const float sy = static_cast<float>(height) / static_cast<float>(lens.height);
+        return {
+            .projection = lens.projection,
+            .fx = lens.fx * sx,
+            .fy = lens.fy * sy,
+            .cx = lens.cx * sx,
+            .cy = lens.cy * sy,
+            .width = width,
+            .height = height,
+        };
+    }
+
+    // Ray distances go into the z of the point map, which build_depth_png writes.
+    HeadMaps lens_head_maps(const lfs::preprocessing::LensPriors& priors) {
+        const std::size_t pixels = static_cast<std::size_t>(priors.width) * priors.height;
+        HeadMaps maps{
+            .mask = {.width = priors.width, .height = priors.height, .values = std::vector<float>(pixels, 0.0f)},
+            .points = {.width = priors.width, .height = priors.height, .xyz_hwc = std::vector<float>(pixels * 3, 0.0f)},
+            .normals = {.width = priors.width, .height = priors.height, .xyz_hwc = priors.normal},
+        };
+        for (std::size_t p = 0; p < pixels; ++p) {
+            if (priors.distance[p] > 0.0f) {
+                maps.mask.values[p] = 1.0f;
+                maps.points.xyz_hwc[p * 3 + 2] = priors.distance[p];
+            }
+        }
+        return maps;
+    }
 
     constexpr std::ptrdiff_t kMaxPendingWrites = 4;
     constexpr std::size_t kPrefetchDepth = 3;
@@ -1084,43 +1012,30 @@ namespace {
         std::size_t total_;
     };
 
-    PreprocessPlan build_preprocess_plan(const lfs::core::param::PreprocessParameters& params) {
-        PreprocessPlan plan;
-        plan.dataset_root = fs::absolute(params.dataset_path);
-        plan.images_dir = plan.dataset_root / params.images_folder;
-
-        // Flat COLMAP exports keep the images next to the sparse model files. Scan the
-        // root non-recursively there so generated depth/normals outputs are never
-        // picked up as inputs on a rerun.
-        bool flat_layout = is_same_directory(plan.images_dir, plan.dataset_root);
-        if (!flat_layout && !fs::is_directory(plan.images_dir) &&
-            fs::is_directory(plan.dataset_root) &&
-            !collect_images(plan.dataset_root, false).empty()) {
-            std::cout << "Images folder '" << params.images_folder
-                      << "' not found; using images in the dataset root (flat layout)\n";
-            flat_layout = true;
+    std::vector<fs::path> resolve_explicit_images(const std::vector<fs::path>& image_paths) {
+        std::unordered_set<std::string> seen;
+        seen.reserve(image_paths.size());
+        std::vector<fs::path> images;
+        images.reserve(image_paths.size());
+        for (const auto& raw_path : image_paths) {
+            if (raw_path.empty())
+                continue;
+            std::error_code ec;
+            const fs::path abs = fs::absolute(raw_path, ec);
+            if (ec)
+                continue;
+            const fs::path abs_path = fs::display_path(abs).lexically_normal();
+            if (!fs::is_regular_file(abs_path, ec) || ec)
+                continue;
+            const fs::path canon = fs::weakly_canonical(abs_path, ec);
+            const std::string key = path_to_string(ec ? abs_path : canon);
+            if (seen.insert(key).second)
+                images.push_back(abs_path);
         }
-        if (flat_layout)
-            plan.images_dir = plan.dataset_root;
-
-        plan.images = collect_images(plan.images_dir, !flat_layout);
-        if (plan.images.empty())
-            throw std::runtime_error("No images found under " + path_to_string(plan.images_dir));
-
-        plan.jobs.reserve(plan.images.size());
-        for (const auto& image_path : plan.images) {
-            PreprocessJob job{
-                .image_path = image_path,
-                .depth_path = output_path_for(plan.dataset_root, "depth", image_path, plan.images_dir),
-                .normals_path = output_path_for(plan.dataset_root, "normals", image_path, plan.images_dir),
-            };
-            job.write_depth = should_write_output(needs_depth(params.mode), params.overwrite, job.depth_path);
-            job.write_normals = should_write_output(needs_normals(params.mode), params.overwrite, job.normals_path);
-            if (job.write_depth || job.write_normals)
-                plan.jobs.push_back(std::move(job));
-        }
-        plan.skipped = plan.images.size() - plan.jobs.size();
-        return plan;
+        if (images.empty())
+            throw std::runtime_error("None of the requested image_paths exist");
+        std::sort(images.begin(), images.end());
+        return images;
     }
 
     void print_plan_summary(const lfs::core::param::PreprocessParameters& params,
@@ -1131,15 +1046,58 @@ namespace {
         std::cout << "Images: " << plan.images.size() << " under " << path_to_string(plan.images_dir) << "\n";
         std::cout << "Threads: " << resolve_thread_count(params.threads) << "\n";
         std::cout << "PNG compression: " << params.png_compression << "\n";
+        std::cout << "Inference backend: " << backend_name(params.inference_backend) << "\n";
     }
 
     void process_dataset(const lfs::core::param::PreprocessParameters& params,
                          const fs::path& model_path,
-                         const PreprocessPlan& plan) {
-        print_plan_summary(params, plan, &model_path);
+                         const PreprocessPlan& plan,
+                         const lfs::preprocessing::PreprocessProgressCallback& progress,
+                         std::optional<lfs::core::nn::WeightFile> prepared) {
+        if (!progress)
+            print_plan_summary(params, plan, &model_path);
 
-        MogeOnnxSession session(model_path, resolve_thread_count(params.threads), params.force_cpu);
-        std::cout << "Execution provider: " << session.provider() << "\n";
+        int cuda_devices = 0;
+        if (cudaGetDeviceCount(&cuda_devices) != cudaSuccess || cuda_devices <= 0) {
+            throw std::runtime_error("Native MoGe-3 inference requires a CUDA device");
+        }
+
+        NativeMogeSession native_session(model_path, prepared ? &*prepared : nullptr);
+        prepared.reset();
+        if (!progress)
+            std::cout << "Weights: " << path_to_string(model_path) << "\n";
+
+        const auto run_inference = [&](const Image& image, int64_t num_tokens) {
+            return native_session.run(image, num_tokens);
+        };
+
+        const auto lenses = load_lens_sources(params);
+        if (!lenses.empty())
+            LOG_INFO("Depth/normal estimation: {} images with a non-pinhole lens are estimated on pinhole faces",
+                     lenses.size());
+        const auto estimate = [&](const PreprocessJob& job, const LoadedImage& loaded) -> HeadMaps {
+            const auto lens = lenses.find(lens_key(job.image_path));
+            if (lens == lenses.end())
+                return run_inference(loaded.inference, params.num_tokens);
+            const Image& original = loaded.original;
+            const double grid_scale =
+                std::min(1.0, static_cast<double>(kLensGridSide) / std::max(original.width, original.height));
+            const auto priors = lfs::preprocessing::estimate_lens_priors(
+                original.rgb_hwc, lens_at(lens->second, original.width, original.height),
+                lens_at(lens->second, std::max(1, static_cast<int>(std::lround(original.width * grid_scale))),
+                        std::max(1, static_cast<int>(std::lround(original.height * grid_scale)))),
+                round_to_patch_multiple(params.max_side),
+                [&](const std::vector<float>& face_rgb, const int size) {
+                    auto maps = run_inference(Image{.width = size, .height = size, .rgb_hwc = face_rgb},
+                                              params.num_tokens);
+                    return lfs::preprocessing::LensFaceOutputs{
+                        .points = std::move(maps.points.xyz_hwc),
+                        .normals = std::move(maps.normals.xyz_hwc),
+                        .mask = std::move(maps.mask.values),
+                    };
+                });
+            return lens_head_maps(priors);
+        };
 
         const auto load_job = [&params](const PreprocessJob& job) {
             LoadedImage loaded{.original = load_image_rgb(job.image_path)};
@@ -1151,7 +1109,7 @@ namespace {
         std::deque<std::future<void>> writes;
 
         std::optional<PreprocessProgressBar> bar;
-        if (stdout_is_tty() && !plan.jobs.empty())
+        if (!progress && stdout_is_tty() && !plan.jobs.empty())
             bar.emplace(plan.jobs.size());
 
         std::deque<std::future<LoadedImage>> pending_loads;
@@ -1166,19 +1124,26 @@ namespace {
 
         for (std::size_t i = 0; i < plan.jobs.size(); ++i) {
             const PreprocessJob& job = plan.jobs[i];
-            if (!bar)
-                std::cout << "[" << (i + 1) << "/" << plan.jobs.size() << "] " << path_to_string(job.image_path) << "\n";
+            if (!bar && !progress) {
+                std::cout << "[" << (i + 1) << "/" << plan.jobs.size() << "] "
+                          << path_to_string(job.image_path) << "\n";
+            }
 
             const LoadedImage loaded = pending_loads.front().get();
             pending_loads.pop_front();
             top_up_loads();
 
             const auto inference_start = std::chrono::steady_clock::now();
-            auto outputs = std::make_shared<const OrtOutputs>(session.run(loaded.inference, params.num_tokens));
+            auto outputs = std::make_shared<const HeadMaps>(estimate(job, loaded));
             const double inference_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inference_start).count();
+            const std::string image_filename = path_to_string(job.image_path.filename());
             if (bar)
-                bar->report(i + 1, job.image_path.filename().string(), inference_ms);
+                bar->report(i + 1, image_filename, inference_ms);
+            else if (!progress)
+                std::cout << "  inference " << inference_ms << " ms\n";
+            if (progress)
+                progress(i + 1, plan.jobs.size(), image_filename);
 
             while (!writes.empty() && writes.front().wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 writes.front().get();
@@ -1222,46 +1187,240 @@ namespace {
 
         if (bar)
             bar->complete();
-        std::cout << "Done. processed=" << plan.jobs.size() << " skipped=" << plan.skipped << "\n";
+        if (!progress)
+            std::cout << "Done. processed=" << plan.jobs.size() << " skipped=" << plan.skipped << "\n";
+    }
+
+    lfs::preprocessing::PreprocessRunResult execute_preprocess(
+        const lfs::core::param::PreprocessParameters& params,
+        const lfs::preprocessing::PreprocessProgressCallback& progress) {
+        lfs::preprocessing::PreprocessRunResult result;
+        try {
+            if (params.download_only) {
+                fs::path model_path = params.model_path;
+                if (model_path.empty()) {
+                    (void)ensure_default_model(params.no_download);
+                    model_path = cached_model_path(model_descriptor(CachedModel::Moge3).filename);
+                }
+                if (!progress)
+                    std::cout << "Cached model: " << path_to_string(model_path) << "\n";
+                return result;
+            }
+
+            const PreprocessPlan plan = lfs::preprocessing::build_preprocess_plan(params);
+            result.skipped = plan.skipped;
+            if (plan.jobs.empty()) {
+                if (!progress) {
+                    print_plan_summary(params, plan, nullptr);
+                    std::cout << "No outputs need preprocessing; model inference skipped.\n";
+                }
+                precompute_depth_anchors(params);
+                if (!progress)
+                    std::cout << "Done. processed=0 skipped=" << plan.skipped << "\n";
+                return result;
+            }
+
+            std::optional<lfs::core::nn::WeightFile> prepared_weights;
+            fs::path model_path = params.model_path;
+            if (model_path.empty()) {
+                prepared_weights = ensure_default_model(params.no_download);
+                model_path = cached_model_path(model_descriptor(CachedModel::Moge3).filename);
+            }
+
+            if (!prepared_weights && !fs::is_regular_file(model_path))
+                throw std::runtime_error("Model file does not exist: " + path_to_string(model_path));
+
+            process_dataset(params, model_path, plan, progress, std::move(prepared_weights));
+            result.processed = plan.jobs.size();
+            precompute_depth_anchors(params);
+            return result;
+        } catch (const std::exception& e) {
+            result.ok = false;
+            result.error = e.what();
+            return result;
+        }
     }
 
 } // namespace
 
 namespace lfs::preprocessing {
 
-    int run_preprocess(const lfs::core::param::PreprocessParameters& params) {
+    std::optional<LensCamera> lookup_lens_source(const core::param::PreprocessParameters& params,
+                                                 const fs::path& image_path) {
+        const auto lenses = load_lens_sources(params);
+        const auto it = lenses.find(lens_key(image_path));
+        return it == lenses.end() ? std::nullopt : std::optional{it->second};
+    }
+
+    std::span<const ModelDescriptor> model_catalog() { return kModelCatalog; }
+
+    lfs::Result<ModelCacheState> inspect_cached_model(const CachedModel model) {
         try {
-            if (params.download_only) {
-                fs::path model_path = params.model_path;
-                if (model_path.empty())
-                    model_path = ensure_default_model(params.no_download);
-                std::cout << "Cached model: " << path_to_string(model_path) << "\n";
-                return 0;
+            const auto& descriptor = model_descriptor(model);
+            ModelCacheState state;
+            state.path = cached_model_path(descriptor.filename);
+            auto operation = core::nn::WeightFile::source_operation(cached_model_path(descriptor.filename));
+            std::unique_lock lock(*operation, std::try_to_lock);
+            state.busy = !lock.owns_lock();
+            if (state.busy)
+                return state;
+            state.present = cached_weight_file_present(state.path);
+            if (state.present) {
+                state.bytes = fs::file_size(state.path);
             }
+            return state;
+        } catch (const lfs::Exception& error) {
+            return error.error();
+        } catch (const std::exception& error) {
+            return lfs::make_error({.code = lfs::ErrorCode::Unavailable,
+                                    .domain = lfs::ErrorDomain::Preprocess,
+                                    .user_message = "Cannot inspect model cache",
+                                    .detail = error.what(),
+                                    .detection = LFS_SOURCE_SITE_CURRENT()});
+        }
+    }
 
-            const PreprocessPlan plan = build_preprocess_plan(params);
-            if (plan.jobs.empty()) {
-                print_plan_summary(params, plan, nullptr);
-                std::cout << "No outputs need preprocessing; model inference skipped.\n";
-                precompute_depth_anchors(params);
-                std::cout << "Done. processed=0 skipped=" << plan.skipped << "\n";
-                return 0;
+    lfs::Result<core::nn::WeightFile> prepare_cached_model(
+        const CachedModel model, const bool allow_download, const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress, const ModelPreparationMode mode) {
+        try {
+            check_download_cancelled(cancel_requested);
+            const auto& descriptor = model_descriptor(model);
+            auto operation = core::nn::WeightFile::source_operation(cached_model_path(descriptor.filename));
+            if (progress)
+                progress(ModelPreparationPhase::Waiting, 0, 0);
+            std::unique_lock lock(*operation, std::defer_lock);
+            while (!lock.try_lock_for(std::chrono::milliseconds(50)))
+                check_download_cancelled(cancel_requested);
+            check_download_cancelled(cancel_requested);
+            auto result = ensure_cached_model(
+                descriptor.filename, descriptor.url, descriptor.sha256,
+                mode == ModelPreparationMode::Acquire && allow_download,
+                descriptor.name, cancel_requested, progress);
+            if (!result)
+                return result.error();
+            return core::nn::WeightFile::open(*result);
+        } catch (const lfs::Exception& error) {
+            return error.error();
+        } catch (const std::exception& error) {
+            return lfs::make_error({.code = dynamic_cast<const DownloadCancelled*>(&error) ? lfs::ErrorCode::Cancelled : lfs::ErrorCode::Unavailable,
+                                    .domain = lfs::ErrorDomain::Preprocess,
+                                    .user_message = "Cannot prepare model weights",
+                                    .detail = error.what(),
+                                    .detection = LFS_SOURCE_SITE_CURRENT()});
+        }
+    }
+
+    lfs::Result<bool> remove_cached_model(const CachedModel model) {
+        try {
+            const auto& descriptor = model_descriptor(model);
+            auto operation = core::nn::WeightFile::source_operation(cached_model_path(descriptor.filename));
+            std::unique_lock lock(*operation, std::try_to_lock);
+            if (!lock.owns_lock()) {
+                return lfs::make_error({.code = lfs::ErrorCode::FailedPrecondition,
+                                        .domain = lfs::ErrorDomain::Preprocess,
+                                        .user_message = "Model preparation is active",
+                                        .detail = std::string(descriptor.name),
+                                        .detection = LFS_SOURCE_SITE_CURRENT()});
             }
+            const auto path = cached_model_path(descriptor.filename);
+            if (!cached_weight_file_present(path))
+                return false;
+            return fs::remove(path);
+        } catch (const lfs::Exception& error) {
+            return error.error();
+        } catch (const std::exception& error) {
+            return lfs::make_error({.code = lfs::ErrorCode::Unavailable,
+                                    .domain = lfs::ErrorDomain::Preprocess,
+                                    .user_message = "Cannot remove cached model",
+                                    .detail = error.what(),
+                                    .detection = LFS_SOURCE_SITE_CURRENT()});
+        }
+    }
 
-            fs::path model_path = params.model_path;
-            if (model_path.empty())
-                model_path = ensure_default_model(params.no_download);
+    lfs::Result<core::nn::WeightFile> ensure_moge_weights(
+        const bool allow_download,
+        const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress) {
+        return prepare_cached_model(CachedModel::Moge3, allow_download, cancel_requested, progress);
+    }
 
-            if (!fs::is_regular_file(model_path))
-                throw std::runtime_error("Model file does not exist: " + path_to_string(model_path));
+    lfs::Result<core::nn::WeightFile> ensure_lpips_weights(const bool allow_download) {
+        return prepare_cached_model(CachedModel::Lpips, allow_download);
+    }
 
-            process_dataset(params, model_path, plan);
-            precompute_depth_anchors(params);
-            return 0;
-        } catch (const std::exception& e) {
-            std::cerr << "preprocess: " << e.what() << "\n";
+    lfs::Result<core::nn::WeightFile> ensure_sam2_weights(const bool allow_download, const std::function<bool()>& cancel_requested) {
+        return prepare_cached_model(CachedModel::Sam2, allow_download, cancel_requested);
+    }
+
+    lfs::Result<core::nn::WeightFile> ensure_llmdet_weights(const bool allow_download, const std::function<bool()>& cancel_requested) {
+        return prepare_cached_model(CachedModel::LlmDet, allow_download, cancel_requested);
+    }
+
+    PreprocessPlan build_preprocess_plan(const lfs::core::param::PreprocessParameters& params) {
+        PreprocessPlan plan;
+        plan.dataset_root = lfs::io::normalize_absolute_dir_path(params.dataset_path);
+        std::error_code ec;
+        if (fs::is_regular_file(plan.dataset_root, ec))
+            plan.dataset_root = lfs::io::normalize_dir_path(plan.dataset_root.parent_path());
+        plan.images_dir = lfs::io::normalize_dir_path(
+            plan.dataset_root / lfs::core::utf8_to_path(params.images_folder));
+
+        if (!params.image_paths.empty()) {
+            plan.images = resolve_explicit_images(params.image_paths);
+            if (!fs::is_directory(plan.images_dir))
+                plan.images_dir = plan.dataset_root;
+        } else {
+            // Flat COLMAP exports keep the images next to the sparse model files. Scan the
+            // root non-recursively there so generated depth/normals outputs are never
+            // picked up as inputs on a rerun.
+            bool flat_layout = is_same_directory(plan.images_dir, plan.dataset_root);
+            if (!flat_layout && !fs::is_directory(plan.images_dir) &&
+                fs::is_directory(plan.dataset_root) &&
+                !collect_images(plan.dataset_root, false).empty()) {
+                std::cout << "Images folder '" << params.images_folder
+                          << "' not found; using images in the dataset root (flat layout)\n";
+                flat_layout = true;
+            }
+            if (flat_layout)
+                plan.images_dir = plan.dataset_root;
+
+            plan.images = collect_images(plan.images_dir, !flat_layout);
+            if (plan.images.empty())
+                throw std::runtime_error("No images found under " + path_to_string(plan.images_dir));
+        }
+
+        plan.jobs.reserve(plan.images.size());
+        for (const auto& image_path : plan.images) {
+            PreprocessJob job{
+                .image_path = image_path,
+                .depth_path = output_path_for(plan.dataset_root, params.depth_folder, image_path, plan.images_dir),
+                .normals_path = output_path_for(plan.dataset_root, params.normals_folder, image_path, plan.images_dir),
+            };
+            job.write_depth = should_write_output(needs_depth(params.mode), params.overwrite, job.depth_path);
+            job.write_normals = should_write_output(needs_normals(params.mode), params.overwrite, job.normals_path);
+            if (job.write_depth || job.write_normals)
+                plan.jobs.push_back(std::move(job));
+        }
+        plan.skipped = plan.images.size() - plan.jobs.size();
+        return plan;
+    }
+
+    PreprocessRunResult run_preprocess_ex(const lfs::core::param::PreprocessParameters& params,
+                                          const PreprocessProgressCallback& progress) {
+        return execute_preprocess(params, progress);
+    }
+
+    int run_preprocess(const lfs::core::param::PreprocessParameters& params) {
+        // The standalone CLI bypasses training's logger setup.
+        if (!lfs::core::Logger::get().is_ready())
+            lfs::core::Logger::get().init();
+        const auto result = run_preprocess_ex(params, {});
+        if (!result.ok) {
+            std::cerr << "preprocess: " << result.error << "\n";
             return 1;
         }
+        return 0;
     }
 
 } // namespace lfs::preprocessing

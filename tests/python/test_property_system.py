@@ -37,7 +37,9 @@ class TestOptimizationParams:
         assert params.means_lr >= 0
 
         assert isinstance(params.shs_lr, float)
-        assert params.shs_lr >= 0
+        assert params.shs_lr >= 0 or (
+            params.strategy in {"mrnf", "mnrf", "lfs"} and params.shs_lr == -1.0
+        )
 
         assert isinstance(params.opacity_lr, float)
         assert params.opacity_lr >= 0
@@ -57,8 +59,35 @@ class TestOptimizationParams:
         assert isinstance(params.invert_masks, bool)
         assert isinstance(params.use_depth_loss, bool)
         assert isinstance(params.use_normal_loss, bool)
+        assert isinstance(params.normal_auto_generate, bool)
         assert isinstance(params.random, bool)
         assert isinstance(params.enable_sparsity, bool)
+
+    def test_eval_mask_properties_are_editable_and_absolute(
+        self, lf, tmp_path, monkeypatch
+    ):
+        """Catches a missing binding or a relative path escaping into saved params."""
+        mesh = tmp_path / "mask.obj"
+        mesh.write_text("v 0 0 1\n", encoding="utf-8")
+        params = lf.optimization_params()
+        original_path = params.eval_mask
+        original_report = params.eval_mask_report
+        original_eval = params.enable_eval
+        try:
+            monkeypatch.chdir(tmp_path)
+            # A mask is only valid with evaluation on.
+            params.enable_eval = True
+            params.eval_mask = "mask.obj"
+            params.eval_mask_report = "inverted,mask"
+            assert params.eval_mask == str(mesh.resolve())
+            assert params.eval_mask_report == "inverted,mask"
+            with pytest.raises(ValueError):
+                params.eval_mask_report = "inverted,background"
+            assert params.eval_mask_report == "inverted,mask"
+        finally:
+            params.eval_mask = original_path
+            params.eval_mask_report = original_report
+            params.enable_eval = original_eval
 
     def test_depth_loss_properties_are_editable(self, lf):
         """Depth loading/loss controls should be exposed through Python params."""
@@ -86,25 +115,41 @@ class TestOptimizationParams:
         params = lf.optimization_params()
 
         original_enabled = params.use_normal_loss
+        original_auto = params.normal_auto_generate
         original_weight = params.normal_loss_weight
         original_consistency = params.normal_consistency_weight
         original_flatten = params.normal_flatten_weight
+        original_start = params.normal_start_fraction
+        original_end = params.normal_end_fraction
+        original_space = params.normal_loss_space
 
         try:
             params.use_normal_loss = True
+            params.normal_auto_generate = False
             params.normal_loss_weight = 0.75
             params.normal_consistency_weight = 0.25
             params.normal_flatten_weight = 5.0
+            params.normal_start_fraction = 0.3
+            params.normal_end_fraction = 0.9
+            params.normal_loss_space = "world"
 
             assert params.use_normal_loss is True
+            assert params.normal_auto_generate is False
             assert params.normal_loss_weight == pytest.approx(0.75)
             assert params.normal_consistency_weight == pytest.approx(0.25)
             assert params.normal_flatten_weight == pytest.approx(5.0)
+            assert params.normal_start_fraction == pytest.approx(0.3)
+            assert params.normal_end_fraction == pytest.approx(0.9)
+            assert params.normal_loss_space == "world"
         finally:
             params.use_normal_loss = original_enabled
+            params.normal_auto_generate = original_auto
             params.normal_loss_weight = original_weight
             params.normal_consistency_weight = original_consistency
             params.normal_flatten_weight = original_flatten
+            params.normal_start_fraction = original_start
+            params.normal_end_fraction = original_end
+            params.normal_loss_space = original_space
 
     def test_get_string_property(self, lf):
         """Should be able to read strategy string property."""
@@ -113,6 +158,66 @@ class TestOptimizationParams:
         strategy = params.strategy
         assert isinstance(strategy, str)
         assert strategy in ("mcmc", "mrnf", "igs+")
+
+    def test_registry_strategy_setter_switches_the_strategy_defaults(self, lf):
+        """Generic registry writes must preserve strategy-slot semantics."""
+        params = lf.optimization_params()
+
+        try:
+            params.set_strategy("mrnf")
+            params.set("strategy", "igs+")
+
+            assert params.strategy == "igs+"
+            assert params.max_cap == 4_000_000
+            assert params.means_lr == pytest.approx(1.6e-5)
+            assert params.scaling_lr == pytest.approx(0.02)
+        finally:
+            params.set_strategy("mrnf")
+
+    def test_exposure_correction_default_follows_strategy_switch(self, lf):
+        params = lf.optimization_params()
+        original_strategy = params.strategy
+        original_values = {}
+        try:
+            for strategy in ("mcmc", "mrnf"):
+                params.set_strategy(strategy)
+                original_values[strategy] = params.use_exposure_correction
+
+            params.set_strategy("mcmc")
+            assert params.use_exposure_correction is False
+            params.set_strategy("mrnf")
+            assert params.use_exposure_correction is True
+        finally:
+            for strategy, value in original_values.items():
+                params.set_strategy(strategy)
+                params.use_exposure_correction = value
+            params.set_strategy(original_strategy)
+
+    def test_switching_to_igs_clears_stale_gut_from_its_preset(self, lf):
+        """A hidden GUT value must not survive re-entering the IGS+ preset."""
+        params = lf.optimization_params()
+        original_strategy = params.strategy
+        params.set_strategy("igs+")
+        original_igs_gut = params.gut
+        params.set_strategy("mrnf")
+        original_mrnf_gut = params.gut
+
+        try:
+            params.set_strategy("igs+")
+            params.gut = True
+            params.set_strategy("mrnf")
+            params.gut = False
+
+            params.set_strategy("igs+")
+
+            assert params.strategy == "igs+"
+            assert params.gut is False
+            assert params.validate() == ""
+        finally:
+            params.gut = original_igs_gut
+            params.set_strategy("mrnf")
+            params.gut = original_mrnf_gut
+            params.set_strategy(original_strategy)
 
     def test_properties_list(self, lf):
         """properties() should return list of property info dicts."""
@@ -179,6 +284,44 @@ class TestOptimizationParams:
         assert "live_update" in info
         assert info["live_update"] is True
 
+    def test_cropbox_lr_scale_property(self, lf):
+        """Crop-box damping should be exposed as a live bounded float."""
+        params = lf.optimization_params()
+        info = params.prop_info("cropbox_lr_scale")
+
+        assert info["name"] == "Rejected splat LR scale"
+        assert info["type"] == "float"
+        assert info["min"] == pytest.approx(0.0)
+        assert info["max"] == pytest.approx(1.0)
+        assert info["default"] == pytest.approx(0.1)
+        assert info["live_update"] is True
+
+        original = params.cropbox_lr_scale
+        try:
+            params.cropbox_lr_scale = 0.25
+            assert params.cropbox_lr_scale == pytest.approx(0.25)
+        finally:
+            params.cropbox_lr_scale = original
+
+    def test_cropbox_loss_weight_property(self, lf):
+        """Crop-box loss weighting should be exposed as a live bounded float."""
+        params = lf.optimization_params()
+        info = params.prop_info("cropbox_loss_weight")
+
+        assert info["name"] == "Outside ROI loss weight"
+        assert info["type"] == "float"
+        assert info["min"] == pytest.approx(0.0)
+        assert info["max"] == pytest.approx(1.0)
+        assert info["default"] == pytest.approx(0.1)
+        assert info["live_update"] is True
+
+        original = params.cropbox_loss_weight
+        try:
+            params.cropbox_loss_weight = 0.4
+            assert params.cropbox_loss_weight == pytest.approx(0.4)
+        finally:
+            params.cropbox_loss_weight = original
+
     def test_prop_info_needs_restart(self, lf):
         """prop_info should indicate needs_restart for certain properties."""
         params = lf.optimization_params()
@@ -217,6 +360,13 @@ class TestOptimizationParams:
 
         with pytest.raises(AttributeError):
             params.headless = True
+
+    def test_reset_readonly_raises(self, lf):
+        """Resetting readonly property should match set() semantics."""
+        params = lf.optimization_params()
+
+        with pytest.raises(RuntimeError, match="read-only"):
+            params.reset("headless")
 
     def test_apply_step_scaling_updates_mrnf_growth_horizon(self, lf):
         """apply_step_scaling() should scale MRNF's grow_until_iter alongside stop_refine."""
@@ -484,6 +634,50 @@ class TestPropertyCallbacks:
         # Unsubscribe by ID
         lf.unsubscribe_property_change(sub_id)
 
+    def test_every_attribute_write_notifies_subscribers(self, lf):
+        """The training panel follows script writes such as params.pose_opt = True only
+        through on_property_change, so every writable attribute must notify."""
+        params = lf.optimization_params()
+        cls = type(params)
+        checked = []
+        silent = []
+        for prop in params.properties():
+            prop_id = prop["id"]
+            attr = getattr(cls, prop_id, None)
+            info = params.prop_info(prop_id)
+            if not isinstance(attr, property) or attr.fset is None or info["readonly"]:
+                continue
+            old = getattr(params, prop_id)
+            if info["type"] == "bool":
+                new = not old
+            elif info["type"] == "enum" and not isinstance(old, str):
+                values = [item["value"] for item in info["items"] if item["value"] != old.value]
+                new = type(old)(values[0])
+            elif info["type"] in {"int", "size_t", "float"}:
+                step = info.get("step") or 1
+                new = old + step if old + step <= info.get("max", old + step) else old - step
+                new = type(old)(new)
+            else:
+                continue
+            seen = []
+            sub_id = lf.on_property_change(
+                f"optimization.{prop_id}", lambda old_val, new_val: seen.append(new_val)
+            )
+            try:
+                setattr(params, prop_id, new)
+            except (ValueError, RuntimeError):
+                continue  # rejected by validation: nothing changed
+            finally:
+                lf.unsubscribe_property_change(sub_id)
+            if getattr(params, prop_id) != old:
+                checked.append(prop_id)
+                if not seen:
+                    silent.append(prop_id)
+            setattr(params, prop_id, old)
+
+        assert "pose_opt" in checked
+        assert not silent, f"attribute writes without a change notification: {silent}"
+
 
 class TestUILayout:
     """Tests for PyUILayout methods (without an active panel draw context)."""
@@ -496,3 +690,17 @@ class TestUILayout:
         """UILayout class should exist in ui submodule."""
         assert hasattr(lf.ui, "UILayout")
         # Can't instantiate directly without an active panel draw context
+
+
+@pytest.mark.parametrize("prop, expected", [
+    ("raster_backend", "3dgs"),
+    ("mesh_shadow_resolution", "2048"),
+    ("grid_plane", "1"),
+])
+def test_render_label_defaults_match_native_enum_descriptors(lf, prop, expected):
+    settings = lf.get_render_settings()
+    if settings is None:
+        pytest.skip("Requires a rendering context")
+    info = settings.prop_info(prop)
+    descriptor = settings.get_all_properties()[prop]
+    assert info["default_identifier"] == info["builtin_default"] == descriptor.default == expected

@@ -1,3 +1,29 @@
+/*
+ * This bundle contains:
+ * - PlayCanvas Engine, Copyright (c) 2011-2024 PlayCanvas Ltd.
+ * - SuperSplat Viewer, Copyright (c) 2011-2026 PlayCanvas Ltd.
+ * - meshoptimizer, Copyright (c) 2016-2026 Arseny Kapoulkine
+ *
+ * Each is released under the MIT License:
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
 const TRACEID_GPU_TIMINGS = 'GpuTimings';
 
 const version$1 = '2.13.6';
@@ -99843,9 +99869,13 @@ const initUI = (global) => {
         'buttonContainer',
         'play', 'pause',
         'settings', 'settingsPanel',
-        'orbitCamera', 'flyCamera',
+        'screenshot', 'screenshotPanel', 'screenshotToast',
+        'screenshot1080p', 'screenshot2k', 'screenshot4k', 'screenshot8k',
+        'orbitCamera', 'flyCamera', 'orthoCamera',
         'hqCheck', 'hqOption', 'lqCheck', 'lqOption',
         'reset', 'frame',
+        'fovSlider', 'fovValue', 'fovReset',
+        'rotateSlider', 'rotateValue', 'zoomSlider', 'zoomValue', 'moveSlider', 'moveValue', 'sensReset',
         'loadingText', 'loadingBar',
         'joystickBase', 'joystick',
         'tooltip'
@@ -99966,6 +99996,7 @@ const initUI = (global) => {
             // close info panel on cancel
             dom.infoPanel.classList.add('hidden');
             dom.settingsPanel.classList.add('hidden');
+            closeScreenshotPanel();
             // close fullscreen on cancel
             if (state.isFullscreen) {
                 exitFullscreen();
@@ -99973,6 +100004,7 @@ const initUI = (global) => {
         }
         else if (event === 'interrupt') {
             dom.settingsPanel.classList.add('hidden');
+            closeScreenshotPanel();
         }
     });
     // fade ui controls after 5 seconds of inactivity
@@ -100069,6 +100101,7 @@ const initUI = (global) => {
     });
     dom.settings.addEventListener('click', () => {
         dom.settingsPanel.classList.toggle('hidden');
+        closeScreenshotPanel();
     });
     dom.orbitCamera.addEventListener('click', () => {
         state.cameraMode = 'orbit';
@@ -100076,11 +100109,505 @@ const initUI = (global) => {
     dom.flyCamera.addEventListener('click', () => {
         state.cameraMode = 'fly';
     });
+    dom.orthoCamera.addEventListener('click', () => {
+        const cameraComponent = global.camera.camera;
+        cameraComponent.projection = cameraComponent.projection === PROJECTION_ORTHOGRAPHIC
+            ? PROJECTION_PERSPECTIVE
+            : PROJECTION_ORTHOGRAPHIC;
+        dom.orthoCamera.classList[cameraComponent.projection === PROJECTION_ORTHOGRAPHIC ? 'add' : 'remove']('active');
+    });
+    // Export the current view as a JPG image at a user-chosen resolution.
+    // Renders frames at the target size (keeping the current aspect ratio and
+    // framing), grabs the canvas drawing buffer in 'frameend' before the
+    // browser composites it, then restores the regular canvas resolution.
+    // ---- overlay snapshot helpers ----------------------------------------
+    // The measurement/label overlays are SVG elements positioned in current CSS pixels by worldToScreen(). For a high-resolution capture we read their screen-space coordinates before the resolution changes and draw them onto the composite canvas with 2D commands. Drawing is fully synchronous, so it can run inside 'frameend' before the WebGL drawing buffer is cleared.
+    const numAttr = (element, name) => {
+        if (!element) return null;
+        const value = parseFloat(element.getAttribute(name));
+        return Number.isFinite(value) ? value : null;
+    };
+    // An overlay element counts as visible when it is neither display-hidden via the .hidden class nor marked visibility="hidden" (the tools use both mechanisms).
+    const elementVisible = (element) => !!element &&
+        element.getAttribute('visibility') !== 'hidden' &&
+        !element.classList.contains('hidden');
+
+    // Snapshot the measurement overlay's screen-space geometry. Returns null when nothing is visible to composite.
+    const readMeasureOverlay = () => {
+        const svg = document.getElementById('measureToolSvg');
+        if (!svg || svg.classList.contains('hidden')) return null;
+        // Panel rows are parallel to SVG groups (both in measurement order), so length values pair with lines by index.
+        const lengths = [];
+        const panel = document.getElementById('measurePanel');
+        if (panel && !panel.classList.contains('hidden')) {
+            for (const row of panel.querySelectorAll('.measureRow')) {
+                const input = row.querySelector('.measureLengthInput');
+                lengths.push(!row.classList.contains('hidden') && input ? input.value : '');
+            }
+        }
+        const measurements = [];
+        let visibleCount = 0;
+        for (let i = 0; i < svg.children.length; i++) {
+            const group = svg.children[i];
+            if (group.classList.contains('hidden')) continue;
+            const lineTop = group.querySelector('.measureLineTop');
+            let line = null;
+            if (elementVisible(lineTop)) {
+                const x1 = numAttr(lineTop, 'x1'), y1 = numAttr(lineTop, 'y1');
+                const x2 = numAttr(lineTop, 'x2'), y2 = numAttr(lineTop, 'y2');
+                if (x1 != null && y1 != null && x2 != null && y2 != null) {
+                    line = { x1, y1, x2, y2 };
+                }
+            }
+            const points = [];
+            for (const circle of group.querySelectorAll('.measurePoint')) {
+                if (!elementVisible(circle)) continue;
+                const cx = numAttr(circle, 'cx'), cy = numAttr(circle, 'cy');
+                if (cx != null && cy != null) points.push({ x: cx, y: cy });
+            }
+            measurements.push({ line, points, length: lengths[i] || '' });
+            if (line || points.length) visibleCount++;
+        }
+        return visibleCount ? { measurements } : null;
+    };
+
+    // Snapshot the label overlay's screen-space geometry (leader lines, point markers and text positions).
+    const readLabelOverlay = () => {
+        const svg = document.getElementById('labelToolSvg');
+        if (!svg || svg.classList.contains('hidden')) return null;
+        const labels = [];
+        for (const group of svg.children) {
+            if (group.classList.contains('hidden')) continue;
+            const point = group.childNodes[2];
+            const textEl = group.childNodes[3];
+            const x = numAttr(point, 'cx'), y = numAttr(point, 'cy');
+            if (x == null || y == null) continue;
+            labels.push({
+                x, y,
+                ax: numAttr(textEl, 'x') ?? x,
+                ay: numAttr(textEl, 'y') ?? y,
+                r: numAttr(point, 'r') ?? 4,
+                text: textEl ? textEl.textContent : ''
+            });
+        }
+        return labels.length ? { labels } : null;
+    };
+
+    // Draw the snapshotted measurement overlay into capture pixel space. (s) maps current CSS pixels to capture pixels; stroke widths, marker radii and font sizes scale with it so the export matches what is on screen at any resolution.
+    const drawMeasureOverlay = (ctx, data, s) => {
+        if (!data || !data.measurements.length) return;
+        ctx.save();
+        ctx.lineCap = 'round';
+        for (const m of data.measurements) {
+            if (m.line) {
+                const { x1, y1, x2, y2 } = m.line;
+                ctx.beginPath();
+                ctx.moveTo(x1 * s, y1 * s);
+                ctx.lineTo(x2 * s, y2 * s);
+                ctx.lineWidth = 6 * s;
+                ctx.strokeStyle = '#000';
+                ctx.stroke();
+                ctx.lineWidth = 2 * s;
+                ctx.strokeStyle = '#fff';
+                ctx.stroke();
+            }
+            for (const p of m.points) {
+                ctx.beginPath();
+                ctx.arc(p.x * s, p.y * s, 5 * s, 0, Math.PI * 2);
+                ctx.fillStyle = '#fff';
+                ctx.fill();
+                ctx.lineWidth = 2 * s;
+                ctx.strokeStyle = '#000';
+                ctx.stroke();
+            }
+            if (m.length && m.line) {
+                const mx = ((m.line.x1 + m.line.x2) / 2) * s;
+                const my = (((m.line.y1 + m.line.y2) / 2) - 14) * s;
+                ctx.font = `${14 * s}px Arial, sans-serif`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.lineJoin = 'round';
+                ctx.lineWidth = 3 * s;
+                ctx.strokeStyle = '#000';
+                ctx.strokeText(`Length: ${m.length}`, mx, my);
+                ctx.fillStyle = '#fff';
+                ctx.fillText(`Length: ${m.length}`, mx, my);
+            }
+        }
+        ctx.restore();
+    };
+
+    // Draw the snapshotted label overlay into capture pixel space.
+    const drawLabelOverlay = (ctx, data, s) => {
+        if (!data || !data.labels.length) return;
+        ctx.save();
+        for (const l of data.labels) {
+            const x = l.x * s, y = l.y * s, ax = l.ax * s, ay = l.ay * s;
+            // leader line: black outline under a white core (matches the SVG overlay styles)
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(ax, ay);
+            ctx.lineCap = 'round';
+            ctx.lineWidth = 5 * s;
+            ctx.strokeStyle = '#000';
+            ctx.stroke();
+            ctx.lineWidth = 1.5 * s;
+            ctx.strokeStyle = '#fff';
+            ctx.stroke();
+            // point marker (orange with black outline)
+            ctx.beginPath();
+            ctx.arc(x, y, l.r * s, 0, Math.PI * 2);
+            ctx.fillStyle = '#F60';
+            ctx.fill();
+            ctx.lineWidth = 1.5 * s;
+            ctx.strokeStyle = '#000';
+            ctx.stroke();
+            // text with a black outline (matches paint-order: stroke)
+            if (l.text) {
+                ctx.font = `${14 * s}px Arial, sans-serif`;
+                ctx.textAlign = 'end';
+                ctx.textBaseline = 'alphabetic';
+                ctx.lineJoin = 'round';
+                ctx.lineWidth = 3 * s;
+                ctx.strokeStyle = '#000';
+                ctx.strokeText(l.text, ax, ay);
+                ctx.fillStyle = '#fff';
+                ctx.fillText(l.text, ax, ay);
+            }
+        }
+        ctx.restore();
+    };
+
+    const closeScreenshotPanel = () => {
+        dom.screenshotPanel.classList.add('hidden');
+        dom.screenshot.classList.remove('active');
+    };
+    let capturingScreenshot = false;
+    let screenshotToastTimeout = null;
+    // brief on-screen status message for screenshot capture progress
+    const showScreenshotToast = (text, duration) => {
+        dom.screenshotToast.textContent = text;
+        dom.screenshotToast.classList.remove('hidden');
+        if (screenshotToastTimeout) {
+            clearTimeout(screenshotToastTimeout);
+        }
+        screenshotToastTimeout = duration ? setTimeout(() => {
+            screenshotToastTimeout = null;
+            dom.screenshotToast.classList.add('hidden');
+        }, duration) : null;
+    };
+    // Resolve once the engine has rendered `count` frames; used to let the canvas settle after a fullscreen/resize change before snapshotting overlay coordinates.
+    const waitForRenderedFrames = (count) => new Promise((resolve) => {
+        let seen = 0;
+        const onFrameEnd = () => {
+            if (++seen >= count) {
+                global.app.off('frameend', onFrameEnd);
+                clearTimeout(settleTimer);
+                resolve();
+            }
+        };
+        const settleTimer = setTimeout(() => {
+            global.app.off('frameend', onFrameEnd);
+            resolve();
+        }, 3000);
+        global.app.on('frameend', onFrameEnd);
+        global.app.renderNextFrame = true;
+    });
+
+    const captureScreenshot = async (targetHeight) => {
+        if (capturingScreenshot) {
+            return;
+        }
+        if (!state.readyToRender) {
+            console.log('[screenshot] ignored: scene is still loading');
+            showScreenshotToast('Scene is still loading', 2000);
+            return;
+        }
+        capturingScreenshot = true;
+        const { app, camera } = global;
+        const { graphicsDevice } = app;
+        const canvas = graphicsDevice.canvas;
+
+        // Windowed-mode exports use the browser window's aspect ratio, which is not a standard display aspect and produces distorted-looking captures. Enter fullscreen first so the capture matches the display's native framing (the existing fullscreen button does exactly this), then return to the original window size afterwards. requestFullscreen must be called synchronously within the click's user activation, so it happens here before any await.
+        const wasFullscreen = !!document.fullscreenElement;
+        let restoreAfterCapture = false;
+        if (!wasFullscreen && hasFullscreenAPI) {
+            let entered = true;
+            try {
+                const req = docRoot.requestFullscreen();
+                if (req && typeof req.then === 'function') {
+                    entered = await Promise.race([
+                        req.then(() => true, () => false),
+                        new Promise((resolve) => setTimeout(() => resolve(false), 3000))
+                    ]);
+                }
+            } catch (e) {
+                console.warn('[screenshot] fullscreen request failed:', e);
+                entered = false;
+            }
+            if (!entered) {
+                showScreenshotToast('Could not enter fullscreen - capturing at current size', 3000);
+            } else {
+                restoreAfterCapture = true;
+                // Let the engine resize the canvas and render a couple of frames at the new size so overlay coordinates are valid.
+                await waitForRenderedFrames(2);
+            }
+        }
+
+        const prevWidth = graphicsDevice.width;
+        const prevHeight = graphicsDevice.height;
+
+        // Snapshot the measurement/label overlays now: their screen-space coordinates are in current CSS pixels and must be captured before the resolution change (the overlay DOM is not re-projected for us).
+        const measureData = readMeasureOverlay();
+        const labelData = readLabelOverlay();
+
+        // Keep the current framing: scale to the requested height at the camera's aspect ratio. The engine keeps camera.aspectRatio in sync with the canvas, so this matches what is on screen; fall back to the device size if it has not been set yet.
+        const aspect = Number.isFinite(camera.camera.aspectRatio) && camera.camera.aspectRatio > 0
+            ? camera.camera.aspectRatio
+            : prevWidth / prevHeight;
+        let width = Math.round(targetHeight * aspect);
+        let height = targetHeight;
+        // Clamp to what the GPU can render in a single pass. The composite canvas is sized from the ACTUAL backing store at capture time, so a clamped (or further-limited) render target still composites exactly.
+        const maxSize = graphicsDevice.maxTextureSize || 8192;
+        if (Math.max(width, height) > maxSize) {
+            const scale = maxSize / Math.max(width, height);
+            width = Math.round(width * scale);
+            height = Math.round(height * scale);
+            console.log(`[screenshot] clamped to GPU max render size (${maxSize}): ${width}x${height}`);
+        }
+        // True when a render target of size w x h would change the view's aspect ratio relative to the preview. Screen-space overlay coordinates are only valid while framing is preserved, so captures that break this must be aborted.
+        const framingBroken = (w, h) => Math.abs(w / h - aspect) > 0.01 * aspect;
+        console.log(`[screenshot] capture start: render target ${prevWidth}x${prevHeight} -> ${width}x${height}, maxTextureSize=${graphicsDevice.maxTextureSize}, backend=${graphicsDevice.constructor.name}`);
+        showScreenshotToast(`Capturing ${width} x ${height}...`);
+
+        // Hide the measurement/label gizmos for the capture frames so their 3D handles (axis arrows, planes, center sphere) don't appear in the export. The gizmo meshes live under root entities named 'gizmo:*' parented to app.root - the 'LfsMeasureGizmo'/'LfsLabelGizmo' names are render layers, not entities, so Entity.find() can never locate them. Disabling a gizmo root also stops its per-frame guide-line drawing.
+        const hiddenGizmos = [];
+        if (app.root) {
+            const collectGizmos = (node) => {
+                for (let i = 0; i < node.children.length; i++) {
+                    const child = node.children[i];
+                    if (child.name.indexOf('gizmo:') === 0) {
+                        hiddenGizmos.push({ entity: child, enabled: child.enabled });
+                        child.enabled = false;
+                    } else {
+                        collectGizmos(child);
+                    }
+                }
+            };
+            collectGizmos(app.root);
+        }
+
+        // Pause camera animation during the capture so an animating camera doesn't move between the two rendered frames.
+        const wasAnimPaused = state.animationPaused;
+        if (state.cameraMode === 'anim' && !wasAnimPaused) {
+            state.animationPaused = true;
+        }
+
+        // Freeze the engine's per-frame auto-resize: AppBase.render() calls updateCanvasSize() every frame, which in RESOLUTION_AUTO mode resets the canvas to the window size and would silently discard the capture resolution before the frame is rendered. Pin RESOLUTION_FIXED with pixel ratio 1 so the backing store stays at exactly width x height.
+        const prevMaxPixelRatio = graphicsDevice.maxPixelRatio;
+
+        // Restore the pre-capture state. Shared by the success, failure and timeout paths so the viewer is never left half-resized with gizmos hidden.
+        let restored = false;
+        const restoreState = () => {
+            if (restored) return;
+            restored = true;
+            graphicsDevice.maxPixelRatio = prevMaxPixelRatio;
+            app.setCanvasResolution(RESOLUTION_AUTO);
+            camera.camera.aspectRatio = graphicsDevice.width / graphicsDevice.height;
+            for (const { entity, enabled } of hiddenGizmos) {
+                entity.enabled = enabled;
+            }
+            if (!wasAnimPaused && state.cameraMode === 'anim') {
+                state.animationPaused = false;
+            }
+            app.renderNextFrame = true;
+            capturingScreenshot = false;
+            if (restoreAfterCapture && document.fullscreenElement) {
+                // Return to the windowed size the user had before the capture.
+                const exitReq = document.exitFullscreen();
+                if (exitReq && typeof exitReq.catch === 'function') {
+                    exitReq.catch(() => {});
+                }
+            }
+            console.log(`[screenshot] restored render target: ${graphicsDevice.width}x${graphicsDevice.height}`);
+        };
+
+        graphicsDevice.maxPixelRatio = 1;
+        app.setCanvasResolution(RESOLUTION_FIXED, width, height);
+        // setCanvasResolution resizes via device.resizeCanvas which scales by the pixel ratio; force the exact pixel dimensions
+        graphicsDevice.setResolution(width, height);
+        camera.camera.aspectRatio = width / height;
+        app.renderNextFrame = true;
+
+        if (graphicsDevice.contextLost) {
+            console.error(`[screenshot] WebGL context lost while resizing canvas to ${width}x${height}`);
+            showScreenshotToast('Capture failed: GPU could not allocate the framebuffer', 4000);
+            restoreState();
+            return;
+        }
+
+        // Some engines clamp the render target below what was requested (e.g. per-dimension limits). If that changes the view's aspect ratio, every screen-space overlay coordinate becomes invalid - abort early rather than render frames we will discard.
+        if ((canvas.width !== width || canvas.height !== height) && framingBroken(canvas.width, canvas.height)) {
+            console.error(`[screenshot] engine clamped render target to ${canvas.width}x${canvas.height} (requested ${width}x${height}); view framing would change`);
+            showScreenshotToast('GPU limits this resolution - framing would change. Try 8K', 5000);
+            restoreState();
+            return;
+        }
+
+        // Watchdog: if frameend never fires (e.g. an async context loss right after the resize), bail out and restore so the UI is never stuck on "Capturing...".
+        const watchdog = setTimeout(() => {
+            console.error('[screenshot] capture timed out waiting for rendered frames');
+            app.off('frameend', onFrameEnd);
+            showScreenshotToast('Capture failed: no frame was rendered (WebGL context may have been lost)', 4000);
+            restoreState();
+        }, 5000);
+
+        let renderedFrames = 0;
+        const onFrameEnd = () => {
+            renderedFrames++;
+            if (renderedFrames < 2) {
+                // render one extra frame so async gsplat updates settle at the new resolution
+                app.renderNextFrame = true;
+                return;
+            }
+            app.off('frameend', onFrameEnd);
+            clearTimeout(watchdog);
+
+            // Use the ACTUAL WebGL backing store size, not the requested target: the GPU may clamp the render target below what was asked (e.g. 12K), and compositing must match what was really rendered or labels/measurements end up misaligned with the image.
+            const outWidth = canvas.width;
+            const outHeight = canvas.height;
+            console.log(`[screenshot] capture frame: render target ${graphicsDevice.width}x${graphicsDevice.height}, ` +
+                `canvas backing store ${outWidth}x${outHeight}, max pixel ratio ${graphicsDevice.maxPixelRatio}`);
+
+            // Final framing verification against the ACTUAL rendered buffer. If the engine clamped asymmetrically, overlays would land on the wrong places - abort and restore instead of exporting a shifted/zoomed image.
+            if (framingBroken(outWidth, outHeight)) {
+                console.error(`[screenshot] rendered buffer ${outWidth}x${outHeight} changed view framing (aspect ${(outWidth / outHeight).toFixed(4)} vs preview ${aspect.toFixed(4)})`);
+                showScreenshotToast('GPU limits this resolution - framing would change. Try 8K', 5000);
+                restoreState();
+                return;
+            }
+
+            const saveBlob = (blob) => {
+                if (blob) {
+                    const sizeMb = (blob.size / (1024 * 1024)).toFixed(1);
+                    const url = URL.createObjectURL(blob);
+                    const anchor = document.createElement('a');
+                    anchor.href = url;
+                    anchor.download = `lichtfeld-view-${outWidth}x${outHeight}.jpg`;
+                    anchor.click();
+                    console.log(`[screenshot] saved ${anchor.download} (${sizeMb} MB, ${blob.type})`);
+                    showScreenshotToast(`Saved ${outWidth} x ${outHeight} JPG (${sizeMb} MB)`, 3000);
+                    setTimeout(() => URL.revokeObjectURL(url), 10000);
+                }
+                else {
+                    console.error('[screenshot] canvas.toBlob returned no data');
+                    showScreenshotToast('Capture failed', 3000);
+                }
+            };
+
+            if (measureData || labelData) {
+                // Composite the base frame with the measurement/label overlays. The composite canvas is exactly the backing store size, so drawImage copies it 1:1; overlay coordinates are scaled from current CSS pixels to capture pixels. All drawing happens synchronously here, before the WebGL buffer is cleared.
+                const out = document.createElement('canvas');
+                out.width = outWidth;
+                out.height = outHeight;
+                const ctx = out.getContext('2d');
+                const s = outWidth / (canvas.clientWidth || outWidth);
+                ctx.drawImage(canvas, 0, 0);
+                drawMeasureOverlay(ctx, measureData, s);
+                drawLabelOverlay(ctx, labelData, s);
+                out.toBlob(saveBlob, 'image/jpeg', 0.92);
+            }
+            else {
+                canvas.toBlob(saveBlob, 'image/jpeg', 0.92);
+            }
+
+            // restore the regular canvas resolution immediately
+            restoreState();
+        };
+        app.on('frameend', onFrameEnd);
+    };
+    dom.screenshot.addEventListener('click', () => {
+        const hidden = dom.screenshotPanel.classList.toggle('hidden');
+        dom.screenshot.classList[hidden ? 'remove' : 'add']('active');
+        if (!hidden) {
+            dom.settingsPanel.classList.add('hidden');
+        }
+    });
+    const screenshotResolutions = {
+        screenshot1080p: 1080,
+        screenshot2k: 1440,
+        screenshot4k: 2160,
+        screenshot8k: 4320
+    };
+    for (const [id, targetHeight] of Object.entries(screenshotResolutions)) {
+        dom[id].addEventListener('click', () => {
+            closeScreenshotPanel();
+            const wasFullscreen = !!document.fullscreenElement;
+            captureScreenshot(targetHeight).catch((e) => {
+                console.error('[screenshot] capture failed:', e);
+                capturingScreenshot = false;
+                // If the capture died after entering fullscreen for us, return to the user's original windowed view.
+                if (!wasFullscreen && document.fullscreenElement) {
+                    const exitReq = document.exitFullscreen();
+                    if (exitReq && typeof exitReq.catch === 'function') {
+                        exitReq.catch(() => {});
+                    }
+                }
+            });
+        });
+    }
     dom.reset.addEventListener('click', (event) => {
         events.fire('inputEvent', 'reset', event);
     });
     dom.frame.addEventListener('click', (event) => {
         events.fire('inputEvent', 'frame', event);
+    });
+    // FOV slider
+    const updateFovSlider = () => {
+        dom.fovSlider.value = state.fov;
+        dom.fovValue.textContent = `${state.fov}°`;
+    };
+    dom.fovSlider.addEventListener('input', () => {
+        state.fov = parseFloat(dom.fovSlider.value);
+    });
+    dom.fovReset.addEventListener('click', () => {
+        state.fov = state.defaultFov;
+    });
+    events.on('fov:changed', updateFovSlider);
+    updateFovSlider();
+    // navigation sensitivity sliders (issue #4265)
+    const sensControls = [
+        ['rotsens', dom.rotateSlider, dom.rotateValue],
+        ['zoomsens', dom.zoomSlider, dom.zoomValue],
+        ['movesens', dom.moveSlider, dom.moveValue]
+    ];
+    let resettingSens = false;
+    for (const [name, slider, label] of sensControls) {
+        const updateSens = () => {
+            slider.value = state[name];
+            label.textContent = `${Math.round(state[name] * 100)}%`;
+        };
+        slider.addEventListener('input', () => {
+            state[name] = parseFloat(slider.value);
+        });
+        events.on(`${name}:changed`, (value) => {
+            updateSens();
+            // do not persist the programmatic reset back into storage
+            if (!resettingSens) {
+                saveControlPref(name, value);
+            }
+        });
+        updateSens();
+    }
+    dom.sensReset.addEventListener('click', () => {
+        // clear the saved prefs and return to the export defaults (URL
+        // parameter or 1), like Reset FOV does for defaultFov
+        clearControlPrefs();
+        resettingSens = true;
+        for (const [name] of sensControls) {
+            state[name] = state.sensDefaults[name];
+        }
+        resettingSens = false;
     });
     // update UI based on touch joystick updates
     events.on('touchJoystickUpdate', (base, stick) => {
@@ -100110,9 +100637,17 @@ const initUI = (global) => {
     tooltip.register(dom.pause, 'Pause', 'top');
     tooltip.register(dom.orbitCamera, 'Orbit Camera', 'top');
     tooltip.register(dom.flyCamera, 'Fly Camera', 'top');
+    tooltip.register(dom.orthoCamera, 'Orthographic Mode', 'top');
     tooltip.register(dom.reset, 'Reset Camera', 'bottom');
     tooltip.register(dom.frame, 'Frame Scene', 'bottom');
+    tooltip.register(dom.fovSlider, 'Camera Field of View', 'top');
+    tooltip.register(dom.fovReset, 'Reset FOV', 'bottom');
+    tooltip.register(dom.rotateSlider, 'Orbit / Look Sensitivity', 'top');
+    tooltip.register(dom.zoomSlider, 'Zoom Sensitivity', 'top');
+    tooltip.register(dom.moveSlider, 'Fly Move Speed', 'top');
+    tooltip.register(dom.sensReset, 'Reset Navigation Sensitivity', 'bottom');
     tooltip.register(dom.settings, 'Settings', 'top');
+    tooltip.register(dom.screenshot, 'Export View as JPG', 'top');
     tooltip.register(dom.info, 'Help', 'top');
     tooltip.register(dom.arMode, 'Enter AR', 'top');
     tooltip.register(dom.vrMode, 'Enter VR', 'top');
@@ -101402,6 +101937,10 @@ class InputController {
         const { leftStick, rightStick } = this._gamepadInput.read();
         const { events, state } = this.global;
         const { camera } = this.global.camera;
+        // navigation sensitivity multipliers (issue #4265)
+        const rotateScale = state.rotsens;
+        const zoomScale = state.zoomsens;
+        const moveScale = state.movesens;
         // update state
         this._state.axis.add(tmpV1.set((key[keyCode.D] - key[keyCode.A]) + (key[keyCode.RIGHT] - key[keyCode.LEFT]), (key[keyCode.E] - key[keyCode.Q]), (key[keyCode.W] - key[keyCode.S]) + (key[keyCode.UP] - key[keyCode.DOWN])));
         this._state.touches += count[0];
@@ -101422,43 +101961,43 @@ class InputController {
         // desktop move
         const v = tmpV1.set(0, 0, 0);
         const keyMove = this._state.axis.clone().normalize();
-        v.add(keyMove.mulScalar(fly * this.moveSpeed * (this._state.shift ? 4 : this._state.ctrl ? 0.25 : 1) * dt));
+        v.add(keyMove.mulScalar(fly * this.moveSpeed * moveScale * (this._state.shift ? 4 : this._state.ctrl ? 0.25 : 1) * dt));
         const panMove = screenToWorld(camera, mouse[0], mouse[1], distance);
         v.add(panMove.mulScalar(pan));
         const wheelMove = new Vec3(0, 0, -wheel[0]);
-        v.add(wheelMove.mulScalar(this.wheelSpeed * dt));
+        v.add(wheelMove.mulScalar(this.wheelSpeed * zoomScale * dt));
         // FIXME: need to flip z axis for orbit camera
         deltas.move.append([v.x, v.y, orbit ? -v.z : v.z]);
         // desktop rotate
         v.set(0, 0, 0);
         mouseRotate.set(mouse[0], mouse[1], 0);
-        v.add(mouseRotate.mulScalar((1 - pan) * this.orbitSpeed * orbitFactor * dt));
+        v.add(mouseRotate.mulScalar((1 - pan) * this.orbitSpeed * orbitFactor * rotateScale * dt));
         deltas.rotate.append([v.x, v.y, v.z]);
         // mobile move
         v.set(0, 0, 0);
         const orbitMove = screenToWorld(camera, touch[0], touch[1], distance);
         v.add(orbitMove.mulScalar(orbit * pan));
         flyMove.set(leftInput[0], 0, -leftInput[1]);
-        v.add(flyMove.mulScalar(fly * this.moveSpeed * dt));
+        v.add(flyMove.mulScalar(fly * this.moveSpeed * moveScale * dt));
         pinchMove.set(0, 0, pinch[0]);
-        v.add(pinchMove.mulScalar(orbit * double * this.pinchSpeed * dt));
+        v.add(pinchMove.mulScalar(orbit * double * this.pinchSpeed * zoomScale * dt));
         deltas.move.append([v.x, v.y, v.z]);
         // mobile rotate
         v.set(0, 0, 0);
         orbitRotate.set(touch[0], touch[1], 0);
-        v.add(orbitRotate.mulScalar(orbit * (1 - pan) * this.orbitSpeed * dt));
+        v.add(orbitRotate.mulScalar(orbit * (1 - pan) * this.orbitSpeed * rotateScale * dt));
         flyRotate.set(rightInput[0], rightInput[1], 0);
-        v.add(flyRotate.mulScalar(fly * this.orbitSpeed * orbitFactor * dt));
+        v.add(flyRotate.mulScalar(fly * this.orbitSpeed * orbitFactor * rotateScale * dt));
         deltas.rotate.append([v.x, v.y, v.z]);
         // gamepad move
         v.set(0, 0, 0);
         stickMove.set(leftStick[0], 0, -leftStick[1]);
-        v.add(stickMove.mulScalar(this.moveSpeed * dt));
+        v.add(stickMove.mulScalar(this.moveSpeed * moveScale * dt));
         deltas.move.append([v.x, v.y, v.z]);
         // gamepad rotate
         v.set(0, 0, 0);
         stickRotate.set(rightStick[0], rightStick[1], 0);
-        v.add(stickRotate.mulScalar(this.orbitSpeed * orbitFactor * dt));
+        v.add(stickRotate.mulScalar(this.orbitSpeed * orbitFactor * rotateScale * dt));
         deltas.rotate.append([v.x, v.y, v.z]);
         // update touch joystick UI
         if (state.cameraMode === 'fly') {
@@ -101647,9 +102186,20 @@ class Viewer {
         });
         const applyCamera = (camera) => {
             const cameraEntity = global.camera;
+            // use the user-adjusted fov unless an animation track is driving the camera
+            const fov = state.cameraMode === 'anim' ? camera.fov : state.fov;
             cameraEntity.setPosition(camera.position);
             cameraEntity.setEulerAngles(camera.angles);
-            cameraEntity.camera.fov = camera.fov;
+            cameraEntity.camera.fov = fov;
+            if (cameraEntity.camera.projection === PROJECTION_ORTHOGRAPHIC) {
+                // match the orthographic frustum size to the current view distance so
+                // wheel zoom and orbiting keep working in orthographic mode
+                let orthoHeight = camera.distance * Math.tan(0.5 * fov * Math.PI / 180);
+                if (cameraEntity.camera.horizontalFov) {
+                    orthoHeight /= cameraEntity.camera.aspectRatio;
+                }
+                cameraEntity.camera.orthoHeight = orthoHeight;
+            }
             // fit clipping planes to bounding box
             const boundRadius = sceneBound.halfExtents.length();
             // calculate the forward distance between the camera to the bound center
@@ -102431,8 +102981,55 @@ const loadSkybox = (app, url) => {
         app.assets.load(asset);
     });
 };
+// Navigation sensitivity prefs (issue #4265): orbit/look, zoom and fly-move
+// speed multipliers. Defaults to 1 (current behavior). Precedence: explicit
+// URL parameters (rotsens/zoomsens/movesens, e.g. ?zoomsens=0.5) win over
+// values persisted in localStorage, so an export with baked parameters keeps
+// working even though file:// exports all share one localStorage bucket.
+const controlPrefsKey = 'lichtfeld-viewer-control-prefs';
+const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const loadControlPrefs = () => {
+    try {
+        const prefs = JSON.parse(localStorage.getItem(controlPrefsKey));
+        return isPlainObject(prefs) ? prefs : {};
+    } catch (err) {
+        return {};
+    }
+};
+const saveControlPref = (name, value) => {
+    try {
+        const prefs = loadControlPrefs();
+        prefs[name] = value;
+        localStorage.setItem(controlPrefsKey, JSON.stringify(prefs));
+    } catch (err) {
+        // storage unavailable (private mode, sandboxed iframe), ignore
+    }
+};
+const clearControlPrefs = () => {
+    try {
+        localStorage.removeItem(controlPrefsKey);
+    } catch (err) {
+        // storage unavailable, nothing to clear
+    }
+};
+const clampSensitivity = (value) => math.clamp(value, 0.1, 3);
+const getSensitivityDefault = (urlValue) => {
+    return Number.isFinite(urlValue) ? clampSensitivity(urlValue) : 1;
+};
+const getSensitivity = (name, urlValue) => {
+    if (Number.isFinite(urlValue)) {
+        return clampSensitivity(urlValue);
+    }
+    const prefs = loadControlPrefs();
+    if (Number.isFinite(prefs[name])) {
+        return clampSensitivity(prefs[name]);
+    }
+    return 1;
+};
 const main = (app, camera, settingsJson, config) => {
     const events = new EventHandler();
+    const settings = importSettings(settingsJson);
+    const initialFov = settings.cameras?.[0]?.initial?.fov || 65;
     const state = observe(events, {
         readyToRender: false,
         hqMode: true,
@@ -102446,11 +103043,23 @@ const main = (app, camera, settingsJson, config) => {
         hasAR: false,
         hasVR: false,
         isFullscreen: false,
-        controlsHidden: false
+        controlsHidden: false,
+        fov: initialFov,
+        defaultFov: initialFov,
+        rotsens: getSensitivity('rotsens', config.rotsens),
+        zoomsens: getSensitivity('zoomsens', config.zoomsens),
+        movesens: getSensitivity('movesens', config.movesens),
+        // reset target for the sensitivity sliders (like defaultFov):
+        // the URL parameter when present, otherwise 1
+        sensDefaults: {
+            rotsens: getSensitivityDefault(config.rotsens),
+            zoomsens: getSensitivityDefault(config.zoomsens),
+            movesens: getSensitivityDefault(config.movesens)
+        }
     });
     const global = {
         app,
-        settings: importSettings(settingsJson),
+        settings,
         config,
         state,
         events,

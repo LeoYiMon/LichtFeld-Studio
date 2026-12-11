@@ -32,8 +32,14 @@ namespace lfs::vis {
 
         struct DepthBlitPush {
             float params[4]; // near, far, is_view_depth, flip_y
+            float uv_scale[2];
+            float uv_clamp_max[2];
+            float hover[4]; // framebuffer center and radii
+            float hover_color[4];
+            float hover_viewport[4]; // framebuffer origin and inverse extent
+            float hover_view_depth;
         };
-        static_assert(sizeof(DepthBlitPush) == 16);
+        static_assert(sizeof(DepthBlitPush) == 84);
 
         [[nodiscard]] const char* waitOutcomeLabel(const lfs::rendering::WaitOutcome outcome) noexcept {
             using lfs::rendering::WaitOutcome;
@@ -70,10 +76,12 @@ namespace lfs::vis {
             VkDescriptorSet set = VK_NULL_HANDLE;
             VkImageView bound_view = VK_NULL_HANDLE;
             std::uint64_t bound_generation = 0;
+            std::uint64_t binding_revision = 0;
         };
         std::vector<FrameDescriptor> frame_descriptors;
         VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipeline hover_pipeline = VK_NULL_HANDLE;
         VkSampler sampler = VK_NULL_HANDLE;
         VkBuffer screen_quad_buffer = VK_NULL_HANDLE;
 
@@ -143,6 +151,10 @@ namespace lfs::vis {
             if (pipeline != VK_NULL_HANDLE) {
                 vkDestroyPipeline(device, pipeline, nullptr);
                 pipeline = VK_NULL_HANDLE;
+            }
+            if (hover_pipeline != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device, hover_pipeline, nullptr);
+                hover_pipeline = VK_NULL_HANDLE;
             }
             if (pipeline_layout != VK_NULL_HANDLE) {
                 vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
@@ -589,6 +601,23 @@ namespace lfs::vis {
             pi.layout = pipeline_layout;
 
             const VkResult r = vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pi, nullptr, &pipeline);
+            if (r == VK_SUCCESS) {
+                depth.depthTestEnable = VK_FALSE;
+                depth.depthWriteEnable = VK_FALSE;
+                blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                                  VK_COLOR_COMPONENT_B_BIT;
+                blend_attachment.blendEnable = VK_TRUE;
+                blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
+                blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+                const VkResult hover_result = vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pi, nullptr, &hover_pipeline);
+                if (hover_result != VK_SUCCESS) {
+                    LOG_WARN("Point-pick surface highlight pipeline unavailable: {}", vkResultToString(hover_result));
+                }
+            }
             vkDestroyShaderModule(device, vert, nullptr);
             vkDestroyShaderModule(device, frag, nullptr);
             if (r != VK_SUCCESS) {
@@ -715,6 +744,7 @@ namespace lfs::vis {
                                          "depth_blit.image[{}x{}]",
                                          w,
                                          h);
+            vmaSetAllocationName(allocator, image_alloc, "Depth-blit image");
             image_vram_label = std::format("r32_float:{}x{}", w, h);
             lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
                 "vulkan.depth_blit.image",
@@ -882,15 +912,15 @@ namespace lfs::vis {
             si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             si.commandBufferCount = 1;
             si.pCommandBuffers = &transfer_cmd;
-            if (si.commandBufferCount != 1 || si.pCommandBuffers == nullptr ||
-                si.pCommandBuffers[0] == VK_NULL_HANDLE || transfer_fence == VK_NULL_HANDLE ||
+            // transfer_cmd address is never null; validate the handles themselves.
+            if (transfer_cmd == VK_NULL_HANDLE || transfer_fence == VK_NULL_HANDLE ||
                 graphics_queue == VK_NULL_HANDLE) {
                 return replaceTransferFenceSignaled("Depth-blit submit integrity check",
                                                     VK_ERROR_INITIALIZATION_FAILED);
             }
             // Async submit: in-order queue execution makes the upload visible to the
             // viewport pass that samples this image right after on the same queue.
-            result = vkQueueSubmit(graphics_queue, 1, &si, transfer_fence);
+            result = lfs::rendering::vk_queue_submit_synced(graphics_queue, 1, &si, transfer_fence);
             if (result != VK_SUCCESS) {
                 return replaceTransferFenceSignaled("vkQueueSubmit", result);
             }
@@ -919,6 +949,7 @@ namespace lfs::vis {
             vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
             descriptor.bound_view = view;
             descriptor.bound_generation = generation;
+            ++descriptor.binding_revision;
         }
 
         void prepare(const VulkanDepthBlitParams& params, const std::size_t frame_slot) {
@@ -927,6 +958,11 @@ namespace lfs::vis {
             // an external Vulkan image and transitioned it to SHADER_READ_ONLY. Just
             // bind that view directly.
             if (params.external_image_view != VK_NULL_HANDLE) {
+                if (image != VK_NULL_HANDLE || staging_buffer != VK_NULL_HANDLE) {
+                    if (retireAndDestroyImage("depth external view")) {
+                        destroyStaging();
+                    }
+                }
                 rebindDescriptor(descriptor,
                                  params.external_image_view,
                                  params.external_image_generation);
@@ -935,7 +971,9 @@ namespace lfs::vis {
             if (!params.depth || !params.depth->is_valid()) {
                 descriptor.bound_view = VK_NULL_HANDLE;
                 descriptor.bound_generation = 0;
-                retireAndDestroyImage("depth image release");
+                if (retireAndDestroyImage("depth image release")) {
+                    destroyStaging();
+                }
                 return;
             }
             if (params.depth.get() == uploaded_tensor && image != VK_NULL_HANDLE) {
@@ -948,7 +986,7 @@ namespace lfs::vis {
         }
 
         void record(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
-                    const std::size_t frame_slot) {
+                    const std::size_t frame_slot, const VulkanSurfaceHover* hover = nullptr) {
             const auto& descriptor = descriptorForFrame(frame_slot);
             if (cb == VK_NULL_HANDLE || descriptor.set == VK_NULL_HANDLE) [[unlikely]] {
                 throw std::logic_error(std::format(
@@ -974,10 +1012,20 @@ namespace lfs::vis {
             vp.minDepth = 0.0f;
             vp.maxDepth = 1.0f;
             VkRect2D sc = rect;
+            if (hover) {
+                const auto min = glm::max(glm::ivec2(glm::floor(hover->center - hover->radius)),
+                                          glm::ivec2(rect.offset.x, rect.offset.y));
+                const auto max = glm::min(glm::ivec2(glm::ceil(hover->center + hover->radius)),
+                                          glm::ivec2(rect.offset.x, rect.offset.y) +
+                                              glm::ivec2(rect.extent.width, rect.extent.height));
+                if (max.x <= min.x || max.y <= min.y || hover_pipeline == VK_NULL_HANDLE)
+                    return;
+                sc = {{min.x, min.y}, {static_cast<uint32_t>(max.x - min.x), static_cast<uint32_t>(max.y - min.y)}};
+            }
             vkCmdSetViewport(cb, 0, 1, &vp);
             vkCmdSetScissor(cb, 0, 1, &sc);
 
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, hover ? hover_pipeline : pipeline);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                     0, 1, &descriptor.set, 0, nullptr);
             VkDeviceSize off = 0;
@@ -988,6 +1036,23 @@ namespace lfs::vis {
             push.params[1] = params.far_plane;
             push.params[2] = params.depth_is_ndc ? 0.0f : 1.0f;
             push.params[3] = params.flip_y ? 1.0f : 0.0f;
+            push.uv_scale[0] = params.uv_scale.x;
+            push.uv_scale[1] = params.uv_scale.y;
+            push.uv_clamp_max[0] = params.uv_clamp_max.x;
+            push.uv_clamp_max[1] = params.uv_clamp_max.y;
+            if (hover) {
+                push.hover[0] = hover->center.x;
+                push.hover[1] = hover->center.y;
+                push.hover[2] = hover->radius.x;
+                push.hover[3] = hover->radius.y;
+                push.hover_viewport[0] = vp.x;
+                push.hover_viewport[1] = vp.y;
+                push.hover_viewport[2] = 1.0f / vp.width;
+                push.hover_viewport[3] = 1.0f / vp.height;
+                push.hover_view_depth = hover->view_depth;
+                for (int i = 0; i < 4; ++i)
+                    push.hover_color[i] = hover->color[i];
+            }
             vkCmdPushConstants(cb, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(push), &push);
             vkCmdDraw(cb, 6, 1, 0, 0);
@@ -1019,6 +1084,12 @@ namespace lfs::vis {
             impl_->record(cb, rect, params, frame_slot);
     }
 
+    void VulkanDepthBlitPass::recordSurfaceHover(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
+                                                 const std::size_t frame_slot, const VulkanSurfaceHover& hover) {
+        if (impl_ && !params.depth_is_ndc && hover.view_depth > 0.0f)
+            impl_->record(cb, rect, params, frame_slot, &hover);
+    }
+
     void VulkanDepthBlitPass::shutdown() {
         if (impl_) {
             impl_->destroy();
@@ -1032,6 +1103,10 @@ namespace lfs::vis {
 
     VkImageView VulkanDepthBlitPass::depthView(const std::size_t frame_slot) const {
         return impl_ ? impl_->descriptorForFrame(frame_slot).bound_view : VK_NULL_HANDLE;
+    }
+
+    std::uint64_t VulkanDepthBlitPass::depthBindingRevision(const std::size_t frame_slot) const {
+        return impl_ ? impl_->descriptorForFrame(frame_slot).binding_revision : 0;
     }
 
 } // namespace lfs::vis

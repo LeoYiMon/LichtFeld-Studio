@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Plugin manager for discovery, loading, and lifecycle."""
+from _lfs_path_io import native_path, open
 
 import importlib.machinery
 import importlib.util
 import logging
+import os
 import shutil
 import sys
 import threading
@@ -12,7 +14,7 @@ import time
 import traceback
 import types
 import uuid
-from pathlib import Path
+from _lfs_path_io import Path
 from typing import Callable, Dict, List, Optional
 
 from .capabilities import CapabilityRegistry
@@ -27,15 +29,20 @@ from .errors import PluginError, PluginLoadCancelled, PluginVersionError
 from .installer import (
     PluginInstaller,
     PluginSourceInfo,
+    _install_digest,
+    _localized_progress,
     clone_from_url,
     prepare_archive_from_download_url,
     prepare_github_archive,
     read_plugin_source_metadata,
+    normalize_repo_name,
+    parse_github_url,
     uninstall_plugin,
     update_plugin,
+    verify_archive_sha256,
     write_plugin_source_metadata,
 )
-from .plugin import PluginInfo, PluginInstance, PluginState
+from .plugin import PluginInfo, PluginInstance, PluginState, validate_plugin_name
 from .registry import RegistryClient, RegistryPluginInfo, RegistryVersionInfo
 from .watcher import PluginWatcher
 
@@ -56,16 +63,26 @@ try:
 
     class _LfLogHandler(logging.Handler):
         def emit(self, record):
-            msg = self.format(record)
-            if record.levelno >= logging.ERROR:
-                _lf.log.error(msg)
-            elif record.levelno >= logging.WARNING:
-                _lf.log.warn(msg)
-            else:
-                _lf.log.info(msg)
+            try:
+                msg = self.format(record)
+                if record.levelno >= logging.ERROR:
+                    _lf.log.error(msg)
+                elif record.levelno >= logging.WARNING:
+                    _lf.log.warn(msg)
+                elif record.levelno >= logging.INFO:
+                    _lf.log.info(msg)
+                else:
+                    _lf.log.debug(msg)
+            except Exception:
+                # Logging must not turn a worker failure into a second failure.
+                pass
 
-    _log.addHandler(_LfLogHandler())
-    _log.setLevel(logging.DEBUG)
+    _root_log = logging.getLogger()
+    if not any(getattr(handler, "_lichtfeld_bridge", False) for handler in _root_log.handlers):
+        _bridge = _LfLogHandler()
+        _bridge._lichtfeld_bridge = True
+        _root_log.addHandler(_bridge)
+    _root_log.setLevel(logging.DEBUG)
 except Exception:
     pass
 
@@ -81,12 +98,20 @@ class PluginManager:
     def __init__(self):
         self._plugins: Dict[str, PluginInstance] = {}
         self._plugins_lock = threading.RLock()
-        self._lifecycle_lock = threading.RLock()
-        self._plugins_dir = Path.home() / ".lichtfeld" / "plugins"
+        self._plugin_locks: Dict[str, threading.RLock] = {}
+        self._plugin_locks_lock = threading.Lock()
+        self._plugins_dir = Path(
+            os.environ.get(
+                "LFS_RESOLVED_PLUGIN_DIR",
+                Path.home() / ".lichtfeld" / "plugins",
+            )
+        )
         self._watcher: Optional[PluginWatcher] = None
         self._on_plugin_loaded: List[Callable] = []
         self._on_plugin_unloaded: List[Callable] = []
+        self._on_plugin_changed: List[Callable] = []
         self._registry: Optional[RegistryClient] = None
+        self._discovery_errors: Dict[str, str] = {}
 
     @classmethod
     def instance(cls) -> "PluginManager":
@@ -117,11 +142,45 @@ class PluginManager:
         return value
 
     @staticmethod
-    def _safe_write_source_metadata(plugin_dir: Path, source_info: PluginSourceInfo) -> None:
+    def _safe_write_source_metadata(
+        plugin_dir: Path,
+        source_info: PluginSourceInfo,
+        *,
+        strict: bool = False,
+    ) -> None:
         try:
             write_plugin_source_metadata(plugin_dir, source_info)
         except Exception as exc:
-            _log.warning("Failed to write plugin source metadata for '%s': %s", plugin_dir, exc)
+            _log.error("Failed to write plugin source metadata for '%s': %s", plugin_dir, exc)
+            if strict:
+                raise PluginError(
+                    f"Failed to write plugin source metadata for '{plugin_dir}': {exc}"
+                ) from exc
+
+    @staticmethod
+    def _validate_plugin_name(name: str) -> str:
+        """Validate a name before using it as a plugin directory component."""
+        try:
+            return validate_plugin_name(name)
+        except ValueError as exc:
+            raise PluginError(str(exc)) from exc
+
+    def _plugin_lifecycle(self, name: str):
+        """Return a reentrant lock scoped to one plugin name."""
+        name = self._validate_plugin_name(name)
+        with self._plugin_locks_lock:
+            lock = self._plugin_locks.get(name)
+            if lock is None:
+                lock = threading.RLock()
+                self._plugin_locks[name] = lock
+            return lock
+
+    def _notify_plugin_changed(self, info: PluginInfo) -> None:
+        for cb in list(self._on_plugin_changed):
+            try:
+                cb(info)
+            except Exception as cb_err:
+                _log.warning("on_plugin_changed callback failed: %s", cb_err)
 
     @staticmethod
     def _source_info_for_git_url(
@@ -152,37 +211,86 @@ class PluginManager:
         source_info: PluginSourceInfo,
         on_progress: Optional[Callable[[str], None]],
         auto_load: bool,
+        should_cancel: Optional[Callable[[], bool]] = None,
     ) -> str:
+        target_dir: Optional[Path] = None
         try:
+            self._raise_if_cancelled(should_cancel)
             info = self._parse_manifest(staging_dir)
-            target_dir = self._plugins_dir / info.name
-            if target_dir.exists() and target_dir != staging_dir:
-                raise PluginError(f"Plugin directory already exists: {target_dir}")
-            if staging_dir != target_dir:
-                staging_dir.replace(target_dir)
-            self._safe_write_source_metadata(target_dir, source_info)
-            if auto_load:
-                self.load(info.name, on_progress)
-            return info.name
-        except Exception:
-            if staging_dir.exists() and staging_dir.parent == self._plugins_dir and staging_dir.name.startswith("."):
-                shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
+            name = self._validate_plugin_name(info.name)
+            with self._plugin_lifecycle(name):
+                plugin: Optional[PluginInstance] = None
+                published = False
+                target_dir = self._plugins_dir / name
+                try:
+                    if target_dir.exists() and target_dir != staging_dir:
+                        raise PluginError(f"Plugin directory already exists: {target_dir}")
+
+                    self._safe_write_source_metadata(staging_dir, source_info)
+                    self._raise_if_cancelled(should_cancel)
+                    info.path = target_dir
+                    if auto_load:
+                        plugin = PluginInstance(info=info)
+                        with self._plugins_lock:
+                            if name in self._plugins:
+                                raise PluginError(f"Plugin '{name}' is already managed")
+                            self._plugins[name] = plugin
+                    # Imports and on_load may retain asset paths in Python or
+                    # native panels, so activate only at the permanent location.
+                    if staging_dir != target_dir:
+                        staging_dir.replace(target_dir)
+                        published = True
+                    if auto_load:
+                        loaded = self.load(name, on_progress, should_cancel=should_cancel)
+                        if not loaded:
+                            detail = plugin.error or f"Failed to load plugin '{name}'"
+                            raise PluginError(detail)
+                        self._raise_if_cancelled(should_cancel)
+
+                    self._notify_plugin_changed(info)
+                    return name
+                except BaseException:
+                    if plugin is not None:
+                        if plugin.state == PluginState.ACTIVE:
+                            self.unload(plugin.info.name)
+                        with self._plugins_lock:
+                            if self._plugins.get(name) is plugin:
+                                del self._plugins[name]
+                    if published and target_dir.exists():
+                        # Loaded native libraries can prevent deletion on Windows.
+                        # Restore the private path so a failed install remains retryable.
+                        try:
+                            target_dir.replace(staging_dir)
+                        except OSError:
+                            _log.exception("Failed to restore staging directory for '%s'", name)
+                            shutil.rmtree(native_path(target_dir, force_extended=True), ignore_errors=True)
+                    raise
+        finally:
+            if (
+                staging_dir != target_dir and staging_dir.exists()
+                and staging_dir.parent == self._plugins_dir and staging_dir.name.startswith(".")
+            ):
+                shutil.rmtree(native_path(staging_dir, force_extended=True), ignore_errors=True)
 
     def _replace_plugin_install(
         self,
         plugin_dir: Path,
         staging_dir: Path,
         source_info: PluginSourceInfo,
+        after_replace: Optional[Callable[[], object]] = None,
     ) -> str:
         current_info = self._parse_manifest(plugin_dir)
         new_info = self._parse_manifest(staging_dir)
+        self._validate_plugin_name(current_info.name)
+        self._validate_plugin_name(new_info.name)
         if new_info.name != current_info.name:
             raise PluginError(
                 f"Updated plugin manifest changed project.name from '{current_info.name}' to '{new_info.name}'"
             )
 
         backup_dir = self._plugins_dir / f".{plugin_dir.name}.backup-{uuid.uuid4().hex[:8]}"
+        moved_venv = False
+        committed = False
         try:
             plugin_dir.replace(backup_dir)
             staging_dir.replace(plugin_dir)
@@ -190,22 +298,36 @@ class PluginManager:
             old_venv = backup_dir / ".venv"
             new_venv = plugin_dir / ".venv"
             if old_venv.exists() and not new_venv.exists():
-                try:
-                    old_venv.replace(new_venv)
-                except Exception as exc:
-                    _log.warning("Failed to preserve plugin venv during update for '%s': %s", current_info.name, exc)
+                old_venv.replace(new_venv)
+                moved_venv = True
 
-            self._safe_write_source_metadata(plugin_dir, source_info)
+            self._safe_write_source_metadata(plugin_dir, source_info, strict=True)
+            if after_replace is not None:
+                result = after_replace()
+                if result is False:
+                    raise PluginError(f"Failed to reload updated plugin '{current_info.name}'")
+
+            # The old tree is the rollback point until every replacement step,
+            # including metadata and optional reload, has completed.
+            shutil.rmtree(native_path(backup_dir, force_extended=True))
+            committed = True
             return current_info.name
         except Exception:
-            if not plugin_dir.exists() and backup_dir.exists():
-                backup_dir.replace(plugin_dir)
+            try:
+                if moved_venv and new_venv.exists() and not old_venv.exists():
+                    new_venv.replace(old_venv)
+                if plugin_dir.exists():
+                    shutil.rmtree(native_path(plugin_dir, force_extended=True))
+                if backup_dir.exists() and not plugin_dir.exists():
+                    backup_dir.replace(plugin_dir)
+            except Exception:
+                _log.exception("Failed to restore plugin backup for '%s'", current_info.name)
             raise
         finally:
             if staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
-            if backup_dir.exists():
-                shutil.rmtree(backup_dir, ignore_errors=True)
+                shutil.rmtree(native_path(staging_dir, force_extended=True), ignore_errors=True)
+            if committed and backup_dir.exists():
+                shutil.rmtree(native_path(backup_dir, force_extended=True), ignore_errors=True)
 
     def get_active_plugins_snapshot(self) -> List[tuple]:
         """Return thread-safe snapshot of active plugins."""
@@ -215,6 +337,7 @@ class PluginManager:
 
     def discover(self) -> List[PluginInfo]:
         """Scan plugins directory for valid plugins."""
+        self._discovery_errors = {}
         if not self._plugins_dir.exists():
             self._plugins_dir.mkdir(parents=True, exist_ok=True)
 
@@ -225,7 +348,12 @@ class PluginManager:
                     plugins.append(self._parse_manifest(entry))
                 except Exception as e:
                     _log.warning("Skipping plugin '%s': invalid manifest. %s", entry.name, e)
+                    self._discovery_errors[entry.name] = str(e)
         return plugins
+
+    def get_discovery_errors(self) -> Dict[str, str]:
+        """Return reasons installed plugins were omitted by the last scan."""
+        return dict(self._discovery_errors)
 
     def pre_register(self, discovered: List[PluginInfo]) -> None:
         """Pre-register discovered plugins so load() skips re-discovery."""
@@ -249,8 +377,11 @@ class PluginManager:
             if field not in project:
                 raise ValueError(f"Missing project.{field}")
 
+        validate_plugin_name(project["name"])
+
         if "hot_reload" not in lf:
             raise ValueError("Missing tool.lichtfeld.hot_reload")
+
         compatibility_errors_in_manifest = validate_manifest_compatibility_fields(lf)
         if compatibility_errors_in_manifest:
             raise ValueError(compatibility_errors_in_manifest[0].removeprefix("pyproject.toml: "))
@@ -267,10 +398,11 @@ class PluginManager:
             entry_point=lf.get("entry_point", "__init__"),
             dependencies=project.get("dependencies", []),
             auto_start=lf.get("auto_start", False),
-            hot_reload=lf["hot_reload"],
+            hot_reload=bool(lf["hot_reload"]),
             plugin_api=lf["plugin_api"].strip(),
             lichtfeld_version=lf["lichtfeld_version"].strip(),
             required_features=list(lf["required_features"]),
+            display_name=lf["display_name"].strip() if isinstance(lf.get("display_name"), str) else "",
         )
 
     @staticmethod
@@ -295,7 +427,7 @@ class PluginManager:
         should_cancel: Optional[Callable[[], bool]] = None,
     ) -> bool:
         """Load a plugin by name."""
-        with self._lifecycle_lock:
+        with self._plugin_lifecycle(name):
             return self._load_locked(name, on_progress, on_stage, should_cancel)
 
     def _load_locked(
@@ -351,8 +483,8 @@ class PluginManager:
             t_onload = time.monotonic()
 
             self._raise_if_cancelled(should_cancel)
-            plugin.state = PluginState.ACTIVE
             self._update_file_mtimes(plugin)
+            plugin.state = PluginState.ACTIVE
             self._emit_stage(on_stage, "complete", f"Loaded {name}")
 
             _log.info(
@@ -408,8 +540,8 @@ class PluginManager:
         paths_to_add = []
         venv_site = self._get_venv_site_packages(plugin)
         if venv_site and venv_site.exists():
-            paths_to_add.append(str(venv_site))
-        paths_to_add.append(str(plugin.info.path))
+            paths_to_add.append(native_path(venv_site))
+        paths_to_add.append(native_path(plugin.info.path))
 
         # Persistently add paths so lazy imports work later
         plugin.sys_paths = []
@@ -426,11 +558,11 @@ class PluginManager:
         code = compile(source_code, str(entry_file), "exec")
 
         module = types.ModuleType(module_name)
-        module.__file__ = str(entry_file)
-        module.__loader__ = importlib.machinery.SourceFileLoader(module_name, str(entry_file))
+        module.__file__ = native_path(entry_file)
+        module.__loader__ = importlib.machinery.SourceFileLoader(module_name, native_path(entry_file))
         module.__package__ = module_name
-        module.__path__ = [str(plugin.info.path)]
-        module.__spec__ = importlib.util.spec_from_file_location(module_name, entry_file, loader=module.__loader__, submodule_search_locations=[str(plugin.info.path)])
+        module.__path__ = [native_path(plugin.info.path)]
+        module.__spec__ = importlib.util.spec_from_file_location(module_name, entry_file, loader=module.__loader__, submodule_search_locations=[native_path(plugin.info.path)])
         module.__lfs_plugin_name__ = plugin.info.name
 
         sys.modules[module_name] = module
@@ -537,7 +669,7 @@ class PluginManager:
 
     def unload(self, name: str) -> bool:
         """Unload a plugin."""
-        with self._lifecycle_lock:
+        with self._plugin_lifecycle(name):
             return self._unload_locked(name)
 
     def _unload_locked(self, name: str) -> bool:
@@ -619,7 +751,7 @@ class PluginManager:
         This reload keeps old models in memory - will leak GPU memory on each reload.
         Restart the application to fully reclaim memory.
         """
-        with self._lifecycle_lock:
+        with self._plugin_lifecycle(name):
             return self._reload_locked(name)
 
     def _reload_locked(self, name: str) -> bool:
@@ -628,6 +760,11 @@ class PluginManager:
         plugin = self._plugins.get(name)
         if not plugin or plugin.state != PluginState.ACTIVE:
             return self.load(name)
+
+        if not plugin.info.hot_reload:
+            plugin.needs_restart = True
+            _log.warning("Plugin '%s' hot_reload is disabled; restart required to apply changes", name)
+            return False
 
         mem_before = get_gpu_memory()
 
@@ -682,6 +819,7 @@ class PluginManager:
                     "(PyTorch models leak on reload - restart app to reclaim)"
                 )
 
+            plugin.needs_restart = False
             return True
 
         except Exception as e:
@@ -723,6 +861,11 @@ class PluginManager:
         plugin = self._plugins.get(name)
         return plugin.state if plugin else None
 
+    def is_restart_required(self, name: str) -> bool:
+        """Return True if the plugin requires an application restart to apply changes."""
+        plugin = self._plugins.get(name)
+        return bool(plugin and plugin.needs_restart)
+
     def get_error(self, name: str) -> Optional[str]:
         plugin = self._plugins.get(name)
         return plugin.error if plugin else None
@@ -732,11 +875,12 @@ class PluginManager:
         return plugin.error_traceback if plugin else None
 
     def _update_file_mtimes(self, plugin: PluginInstance):
-        """Record file modification times for hot reload."""
-        plugin.file_mtimes.clear()
+        """Publish a complete snapshot for the concurrent hot reload watcher."""
+        file_mtimes = {}
         for py_file in plugin.info.path.rglob("*.py"):
             if ".venv" not in py_file.parts:
-                plugin.file_mtimes[py_file] = py_file.stat().st_mtime
+                file_mtimes[py_file] = py_file.stat().st_mtime
+        plugin.file_mtimes = file_mtimes
 
     def start_watcher(self, poll_interval: float = 1.0):
         """Start hot reload file watcher."""
@@ -757,6 +901,28 @@ class PluginManager:
     def on_plugin_unloaded(self, callback: Callable):
         self._on_plugin_unloaded.append(callback)
 
+    def on_plugin_changed(self, callback: Callable):
+        """Subscribe to successful install, update, and uninstall changes."""
+        self._on_plugin_changed.append(callback)
+
+    def remove_plugin_loaded_callback(self, callback: Callable):
+        try:
+            self._on_plugin_loaded.remove(callback)
+        except ValueError:
+            pass
+
+    def remove_plugin_unloaded_callback(self, callback: Callable):
+        try:
+            self._on_plugin_unloaded.remove(callback)
+        except ValueError:
+            pass
+
+    def remove_plugin_changed_callback(self, callback: Callable):
+        try:
+            self._on_plugin_changed.remove(callback)
+        except ValueError:
+            pass
+
     def install(
         self,
         url: str,
@@ -764,75 +930,210 @@ class PluginManager:
         auto_load: bool = True,
         transport: str = "archive",
         source_info: Optional[PluginSourceInfo] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+        sha256: Optional[str] = None,
     ) -> str:
-        """Install a plugin from GitHub using the selected transport."""
+        """Install a plugin archive or GitHub checkout using the selected transport."""
+        self._raise_if_cancelled(should_cancel)
         mode = self._normalize_install_transport(transport)
+        url, digest = _install_digest(url, sha256 or (source_info.checksum if source_info else None))
+        if mode == "git" and digest:
+            raise PluginError(_localized_progress(
+                "plugin_marketplace.error.digest_requires_archive",
+                "SHA-256 verification requires archive install transport.",
+            ))
+        if not digest:
+            warning = _localized_progress(
+                "plugin_marketplace.warning.unverified_source",
+                "Warning: this plugin source has no SHA-256 digest; its archive is unverified.",
+            )
+            if on_progress:
+                on_progress(warning)
+            else:
+                _log.warning(warning)
         if mode == "git":
-            plugin_dir = clone_from_url(url, self._plugins_dir, on_progress)
-            info = self._parse_manifest(plugin_dir)
-            self._safe_write_source_metadata(plugin_dir, source_info or self._source_info_for_git_url(url))
-            if auto_load:
-                self.load(info.name, on_progress)
-            return info.name
+            # Git cloning chooses its target from the repository name before
+            # the manifest is available. Hold the predicted name lock for that
+            # filesystem phase, then validate and lock the manifest name too.
+            predicted_name = normalize_repo_name(parse_github_url(url)[1])
+            with self._plugin_lifecycle(predicted_name):
+                clone_args = (url, self._plugins_dir, on_progress)
+                if should_cancel is None:
+                    staging_dir = clone_from_url(*clone_args)
+                else:
+                    staging_dir = clone_from_url(*clone_args, should_cancel=should_cancel)
+                return self._finalize_new_plugin_install(
+                    staging_dir,
+                    source_info or self._source_info_for_git_url(url),
+                    on_progress,
+                    auto_load,
+                    should_cancel,
+                )
 
-        staging_dir, source_info = prepare_github_archive(url, self._plugins_dir, on_progress)
-        return self._finalize_new_plugin_install(staging_dir, source_info, on_progress, auto_load)
+        predicted_name = None
+        try:
+            predicted_name = normalize_repo_name(parse_github_url(url)[1])
+            self._validate_plugin_name(predicted_name)
+        except (PluginError, ValueError):
+            predicted_name = None
+        archive_validator = (lambda archive: verify_archive_sha256(archive, digest)) if digest else None
+        if predicted_name:
+            with self._plugin_lifecycle(predicted_name):
+                if should_cancel is None:
+                    if archive_validator is None:
+                        staging_dir, source_info = prepare_github_archive(
+                            url, self._plugins_dir, on_progress
+                        )
+                    else:
+                        staging_dir, source_info = prepare_github_archive(
+                            url, self._plugins_dir, on_progress,
+                            archive_validator=archive_validator,
+                        )
+                else:
+                    staging_dir, source_info = prepare_github_archive(
+                        url, self._plugins_dir, on_progress,
+                        should_cancel=should_cancel,
+                        archive_validator=archive_validator,
+                    )
+        else:
+            source_url = url
+            if "#" in url:
+                source_url = url.split("#", 1)[0]
+            archive_kwargs = {
+                "temp_prefix": ".plugin-",
+                "on_progress": on_progress,
+                "archive_validator": archive_validator,
+            }
+            if should_cancel is not None:
+                archive_kwargs["should_cancel"] = should_cancel
+            staging_dir = prepare_archive_from_download_url(
+                source_url, self._plugins_dir, **archive_kwargs
+            )
+            source_info = PluginSourceInfo(
+                transport="archive",
+                origin=url,
+                archive_url=source_url,
+                checksum=digest,
+            )
+        return self._finalize_new_plugin_install(
+            staging_dir, source_info, on_progress, auto_load, should_cancel
+        )
 
     def update(self, name: str, on_progress: Optional[Callable[[str], None]] = None) -> bool:
         """Update a plugin according to its recorded install transport."""
-        with self._lifecycle_lock:
+        with self._plugin_lifecycle(name):
             return self._update_locked(name, on_progress)
 
     def _update_locked(self, name: str, on_progress: Optional[Callable[[str], None]]) -> bool:
         plugin = self._plugins.get(name)
         plugin_dir = plugin.info.path if plugin else self._find_plugin_dir(name)
+        current_info = self._parse_manifest(plugin_dir)
 
         was_loaded = plugin and plugin.state == PluginState.ACTIVE
         if was_loaded:
-            self.unload(name)
+            if not self.unload(name):
+                raise PluginError(
+                    f"Cannot update plugin '{name}': unload failed"
+                    + (f": {plugin.error}" if plugin.error else "")
+                )
 
         source_info = read_plugin_source_metadata(plugin_dir)
-        if source_info and source_info.transport == "archive":
-            if source_info.registry_id:
-                self._update_archive_plugin_from_registry(plugin_dir, source_info, on_progress)
+        replacement_started = False
+
+        def reload_replacement():
+            if was_loaded and not self.load(name, on_progress):
+                raise PluginError(
+                    f"Failed to load updated plugin '{name}': "
+                    f"{self.get_error(name) or 'unknown error'}"
+                )
+            return True
+
+        try:
+            if source_info and source_info.transport == "archive":
+                replacement_started = True
+                if source_info.registry_id:
+                    self._update_archive_plugin_from_registry(
+                        plugin_dir, source_info, on_progress,
+                        after_replace=reload_replacement,
+                    )
+                else:
+                    self._update_archive_plugin_from_github(
+                        plugin_dir, source_info, on_progress,
+                        after_replace=reload_replacement,
+                    )
+            elif source_info and source_info.transport == "git":
+                if not update_plugin(plugin_dir, on_progress):
+                    raise PluginError(f"Failed to update plugin '{name}'")
+            elif (plugin_dir / ".git").exists():
+                if not update_plugin(plugin_dir, on_progress):
+                    raise PluginError(f"Failed to update plugin '{name}'")
             else:
-                self._update_archive_plugin_from_github(plugin_dir, source_info, on_progress)
-        elif source_info and source_info.transport == "git":
-            update_plugin(plugin_dir, on_progress)
-        elif (plugin_dir / ".git").exists():
-            update_plugin(plugin_dir, on_progress)
-        else:
-            raise PluginError(
-                f"Plugin '{name}' was not installed from a known remote source and cannot be updated automatically"
-            )
+                raise PluginError(
+                    f"Plugin '{name}' was not installed from a known remote source and cannot be updated automatically"
+                )
 
-        refreshed_info = self._parse_manifest(plugin_dir)
-        if plugin:
-            plugin.info = refreshed_info
-            plugin.error = None
-            plugin.error_traceback = None
+            refreshed_info = self._parse_manifest(plugin_dir)
+            if plugin:
+                plugin.info = refreshed_info
+                plugin.error = None
+                plugin.error_traceback = None
 
-        if was_loaded:
-            self.load(name, on_progress)
-        return True
+            if was_loaded and not replacement_started:
+                if not self.load(name, on_progress):
+                    raise PluginError(
+                        f"Failed to load updated plugin '{name}': "
+                        f"{self.get_error(name) or 'unknown error'}"
+                    )
+            self._notify_plugin_changed(refreshed_info)
+            return True
+        except Exception:
+            if plugin and replacement_started:
+                plugin.info = current_info
+                if was_loaded:
+                    if plugin.state == PluginState.ACTIVE:
+                        self.unload(name)
+                    if not self.load(name, on_progress):
+                        _log.error("Failed to reload restored plugin '%s': %s", name, self.get_error(name))
+            raise
 
     def uninstall(self, name: str) -> bool:
         """Uninstall a plugin by removing its directory."""
-        with self._lifecycle_lock:
+        with self._plugin_lifecycle(name):
             return self._uninstall_locked(name)
 
     def _uninstall_locked(self, name: str) -> bool:
         with self._plugins_lock:
             plugin = self._plugins.get(name)
-            if plugin:
-                if plugin.state == PluginState.ACTIVE:
-                    self._unload_locked(name)
-                plugin_dir = plugin.info.path
-                del self._plugins[name]
-            else:
-                plugin_dir = self._find_plugin_dir(name)
+            plugin_dir = plugin.info.path if plugin else None
 
-        return uninstall_plugin(plugin_dir)
+        if plugin and plugin.state == PluginState.ACTIVE:
+            if not self.unload(name):
+                _log.error("Cannot uninstall plugin '%s': unload failed", name)
+                return False
+            if plugin.state == PluginState.ACTIVE:
+                _log.error("Cannot uninstall plugin '%s': plugin was reactivated during unload", name)
+                return False
+
+        if plugin_dir is None:
+            plugin_dir = self._find_plugin_dir(name)
+
+        try:
+            removed = uninstall_plugin(plugin_dir)
+        except Exception as exc:
+            _log.error("Failed to uninstall plugin '%s': %s", name, exc)
+            raise
+        if not removed:
+            _log.error("Failed to uninstall plugin '%s': plugin directory was not removed", name)
+            return False
+
+        with self._plugins_lock:
+            if self._plugins.get(name) is plugin:
+                del self._plugins[name]
+        if plugin:
+            self._notify_plugin_changed(plugin.info)
+        else:
+            self._notify_plugin_changed(PluginInfo(name=name, version="", path=plugin_dir))
+        return True
 
     def _find_plugin_dir(self, name: str) -> Path:
         """Find plugin directory by name."""
@@ -858,8 +1159,10 @@ class PluginManager:
         on_progress: Optional[Callable[[str], None]] = None,
         auto_load: bool = True,
         transport: str = "archive",
+        should_cancel: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Install plugin from registry."""
+        self._raise_if_cancelled(should_cancel)
         mode = self._normalize_install_transport(transport)
         version_info = self.registry.resolve_version(
             plugin_id,
@@ -885,10 +1188,20 @@ class PluginManager:
                     auto_load,
                     transport="git",
                     source_info=source_info,
+                    should_cancel=should_cancel,
                 )
             raise PluginError(f"No git install method available for {plugin_id}")
 
         if version_info.download_url:
+            if not version_info.checksum:
+                warning = _localized_progress(
+                    "plugin_marketplace.warning.unverified_source",
+                    "Warning: this plugin source has no SHA-256 digest; its archive is unverified.",
+                )
+                if on_progress:
+                    on_progress(warning)
+                else:
+                    _log.warning(warning)
             source_info = PluginSourceInfo(
                 transport="archive",
                 origin=repo_url or version_info.download_url,
@@ -897,22 +1210,63 @@ class PluginManager:
                 archive_url=version_info.download_url,
                 checksum=version_info.checksum,
             )
-            staging_dir = prepare_archive_from_download_url(
-                version_info.download_url,
-                self._plugins_dir,
-                temp_prefix=f".{plugin_id.replace(':', '-')}-",
-                on_progress=on_progress,
-                archive_validator=(
-                    (lambda path: self._verify_registry_archive_checksum(path, version_info, plugin_id))
+            archive_kwargs = {
+                "temp_prefix": f".{plugin_id.replace(':', '-')}-",
+                "on_progress": on_progress,
+                "archive_validator": (
+                    (lambda archive: self._verify_registry_archive_checksum(archive, version_info, plugin_id))
                     if version_info.checksum
                     else None
                 ),
+            }
+            if should_cancel is not None:
+                archive_kwargs["should_cancel"] = should_cancel
+            staging_dir = prepare_archive_from_download_url(
+                version_info.download_url,
+                self._plugins_dir,
+                **archive_kwargs,
             )
-            return self._finalize_new_plugin_install(staging_dir, source_info, on_progress, auto_load)
+            return self._finalize_new_plugin_install(
+                staging_dir, source_info, on_progress, auto_load, should_cancel
+            )
 
         if repo_url:
+            if not version_info.checksum:
+                warning = _localized_progress(
+                    "plugin_marketplace.warning.unverified_source",
+                    "Warning: this plugin source has no SHA-256 digest; its archive is unverified.",
+                )
+                if on_progress:
+                    on_progress(warning)
+                else:
+                    _log.warning(warning)
             install_url = f"{repo_url}@{version_info.git_ref}" if version_info.git_ref else repo_url
-            staging_dir, source_info = prepare_github_archive(install_url, self._plugins_dir, on_progress)
+            if should_cancel is None:
+                validator = (
+                    lambda archive: self._verify_registry_archive_checksum(archive, version_info, plugin_id)
+                    if version_info.checksum else None
+                )
+                if validator is None:
+                    staging_dir, source_info = prepare_github_archive(
+                        install_url, self._plugins_dir, on_progress
+                    )
+                else:
+                    staging_dir, source_info = prepare_github_archive(
+                        install_url, self._plugins_dir, on_progress,
+                        archive_validator=validator,
+                    )
+            else:
+                validator = (
+                    lambda archive: self._verify_registry_archive_checksum(archive, version_info, plugin_id)
+                    if version_info.checksum else None
+                )
+                staging_dir, source_info = prepare_github_archive(
+                    install_url,
+                    self._plugins_dir,
+                    on_progress,
+                    should_cancel=should_cancel,
+                    archive_validator=validator,
+                )
             source_info = PluginSourceInfo(
                 transport=source_info.transport,
                 origin=source_info.origin,
@@ -926,17 +1280,19 @@ class PluginManager:
                 archive_url=source_info.archive_url,
                 checksum=version_info.checksum,
             )
-            return self._finalize_new_plugin_install(staging_dir, source_info, on_progress, auto_load)
+            return self._finalize_new_plugin_install(
+                staging_dir, source_info, on_progress, auto_load, should_cancel
+            )
 
         raise PluginError(f"No download method available for {plugin_id}")
 
     def _verify_registry_archive_checksum(
         self,
-        archive_path: Path,
+        archive: bytes,
         version_info: RegistryVersionInfo,
         plugin_id: str,
     ) -> None:
-        if version_info.checksum and not self.registry.verify_checksum(archive_path, version_info.checksum):
+        if version_info.checksum and not self.registry.verify_checksum(archive, version_info.checksum):
             raise PluginError(f"Checksum verification failed for {plugin_id}")
 
     def _update_archive_plugin_from_registry(
@@ -944,6 +1300,7 @@ class PluginManager:
         plugin_dir: Path,
         source_info: PluginSourceInfo,
         on_progress: Optional[Callable[[str], None]] = None,
+        after_replace: Optional[Callable[[], object]] = None,
     ) -> None:
         plugin_id = source_info.registry_id
         if not plugin_id:
@@ -974,12 +1331,14 @@ class PluginManager:
                 temp_prefix=f".{plugin_dir.name}-",
                 on_progress=on_progress,
                 archive_validator=(
-                    (lambda path: self._verify_registry_archive_checksum(path, version_info, plugin_id))
+                    (lambda archive: self._verify_registry_archive_checksum(archive, version_info, plugin_id))
                     if version_info.checksum
                     else None
                 ),
             )
-            self._replace_plugin_install(plugin_dir, staging_dir, new_source_info)
+            self._replace_plugin_install(
+                plugin_dir, staging_dir, new_source_info, after_replace=after_replace
+            )
             return
 
         if repo_url:
@@ -998,7 +1357,9 @@ class PluginManager:
                 archive_url=github_source_info.archive_url,
                 checksum=version_info.checksum,
             )
-            self._replace_plugin_install(plugin_dir, staging_dir, new_source_info)
+            self._replace_plugin_install(
+                plugin_dir, staging_dir, new_source_info, after_replace=after_replace
+            )
             return
 
         raise PluginError(f"No archive update method available for {plugin_id}")
@@ -1008,6 +1369,7 @@ class PluginManager:
         plugin_dir: Path,
         source_info: PluginSourceInfo,
         on_progress: Optional[Callable[[str], None]] = None,
+        after_replace: Optional[Callable[[], object]] = None,
     ) -> None:
         origin = source_info.origin or source_info.github_url
         if not origin:
@@ -1029,7 +1391,9 @@ class PluginManager:
             archive_url=new_source_info.archive_url,
             checksum=source_info.checksum,
         )
-        self._replace_plugin_install(plugin_dir, staging_dir, merged_source_info)
+        self._replace_plugin_install(
+            plugin_dir, staging_dir, merged_source_info, after_replace=after_replace
+        )
 
     def check_updates(self) -> Dict[str, tuple]:
         """Check for available updates. Returns {name: (current, available)}."""

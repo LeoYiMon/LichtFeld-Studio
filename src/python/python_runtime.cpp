@@ -7,11 +7,16 @@
 #include "core/modal_event.hpp"
 #include "core/operator_callbacks.hpp"
 #include "gil.hpp"
+#include "visualizer/visualizer.hpp"
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -51,10 +56,12 @@ namespace lfs::python {
         std::thread::id g_graphics_thread_id{};
         std::mutex g_graphics_callbacks_mutex;
         std::vector<std::function<void()>> g_graphics_callbacks;
+        std::vector<std::weak_ptr<ViewportPresentationReceipt>> g_viewport_presentations;
 
         // Sequencer callbacks
         IsSequencerVisibleCallback g_is_sequencer_visible_cb = nullptr;
         SetSequencerVisibleCallback g_set_sequencer_visible_cb = nullptr;
+        ShowSequencerExportCallback g_show_sequencer_export_cb = nullptr;
 
         // Overlay state callbacks
         IsDragHoveringCallback g_is_drag_hovering_cb = nullptr;
@@ -69,12 +76,13 @@ namespace lfs::python {
         // Sequencer timeline callbacks
         HasKeyframesCallback g_has_keyframes_cb = nullptr;
         SaveCameraPathCallback g_save_camera_path_cb = nullptr;
+        GetCameraPathDataCallback g_get_camera_path_data_cb = nullptr;
+        SetCameraPathDataCallback g_set_camera_path_data_cb = nullptr;
         LoadCameraPathCallback g_load_camera_path_cb = nullptr;
         ClearKeyframesCallback g_clear_keyframes_cb = nullptr;
         SetPlaybackSpeedCallback g_set_playback_speed_cb = nullptr;
 
         // Menu bar UI callbacks
-        ShowInputSettingsCallback g_show_input_settings_cb = nullptr;
         ShowPythonConsoleCallback g_show_python_console_cb = nullptr;
         SceneGenerationCallback g_scene_generation_cb = nullptr;
 
@@ -94,9 +102,6 @@ namespace lfs::python {
         GetMultiTransformModeCallback g_get_multi_transform_mode_cb = nullptr;
         SetMultiTransformModeCallback g_set_multi_transform_mode_cb = nullptr;
 
-        // Asset Manager save callback
-        SaveAssetCallback g_save_asset_cb = nullptr;
-
         // Thumbnail callbacks
         RequestThumbnailCallback g_request_thumbnail_cb = nullptr;
         ProcessThumbnailsCallback g_process_thumbnails_cb = nullptr;
@@ -104,9 +109,12 @@ namespace lfs::python {
         GetThumbnailTextureCallback g_get_thumbnail_texture_cb = nullptr;
 
         // Viewport overlay callbacks
+        GetUIListInstanceCallback g_uilist_instance_cb = nullptr;
+        WrapUIListLayoutCallback g_uilist_layout_cb = nullptr;
         HasViewportDrawHandlersCallback g_has_viewport_draw_handlers_cb = nullptr;
         InvokeViewportOverlayCallback g_invoke_viewport_overlay_cb = nullptr;
         SyncViewportOverlayDocumentCallback g_sync_viewport_overlay_document_cb = nullptr;
+        ViewportOverlayDocumentUnloadCallback g_viewport_overlay_document_unload_cb = nullptr;
 
         // Selection sub-mode (shared between C++ toolbar and Python operator)
         std::atomic<int> g_selection_submode{0};
@@ -172,13 +180,22 @@ namespace lfs::python {
         std::atomic<bool> g_has_selection{false};
         std::atomic<bool> g_is_training{false};
 
-        // Redraw request flag
+        // Redraw request: immediate flag + optional deadline (steady_clock ns since epoch).
+        // Sentinel max() means no scheduled deadline. CAS-min keeps the earliest deadline.
+        constexpr int64_t kNoRedrawDeadlineNs = std::numeric_limits<int64_t>::max();
         std::atomic<bool> g_redraw_requested{false};
+        std::atomic<int64_t> g_redraw_deadline_ns{kNoRedrawDeadlineNs};
         std::atomic<uint64_t> g_redraw_generation{0};
         std::atomic<uint64_t> g_pre_scene_panel_sync_generation{0};
         MainLoopWakeCallback g_main_loop_wake_callback = nullptr;
         std::mutex g_startup_plugin_load_status_mutex;
         StartupPluginLoadStatus g_startup_plugin_load_status;
+
+        [[nodiscard]] int64_t steady_now_ns() {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        }
     } // namespace
 
     // Bridge API
@@ -214,6 +231,34 @@ namespace lfs::python {
 
     const PyContext& context() { return g_frame_context; }
 
+    std::shared_ptr<ViewportPresentationReceipt> request_viewport_presentation() {
+        std::erase_if(g_viewport_presentations, [](const auto& weak) {
+            const auto receipt = weak.lock();
+            return !receipt || !receipt->pending;
+        });
+        auto receipt = std::make_shared<ViewportPresentationReceipt>();
+        g_viewport_presentations.emplace_back(receipt);
+        return receipt;
+    }
+
+    std::vector<std::shared_ptr<ViewportPresentationReceipt>> capture_viewport_presentations() {
+        std::vector<std::shared_ptr<ViewportPresentationReceipt>> result;
+        for (const auto& weak : g_viewport_presentations) {
+            if (auto receipt = weak.lock(); receipt && receipt->pending)
+                result.push_back(std::move(receipt));
+        }
+        return result;
+    }
+
+    void complete_viewport_presentations(
+        const std::vector<std::shared_ptr<ViewportPresentationReceipt>>& receipts) {
+        const auto now = steady_now_ns();
+        for (const auto& receipt : receipts) {
+            receipt->presented_ns.store(static_cast<uint64_t>(now), std::memory_order_release);
+            receipt->pending = false;
+        }
+    }
+
     // Redraw request mechanism
     void request_redraw() {
         const bool was_requested = g_redraw_requested.exchange(true, std::memory_order_acq_rel);
@@ -222,8 +267,79 @@ namespace lfs::python {
             g_main_loop_wake_callback();
     }
 
+    void request_redraw_after(double delay_seconds) {
+        if (std::isnan(delay_seconds) || delay_seconds <= 0.0) {
+            request_redraw();
+            return;
+        }
+
+        const double delay_ns_d = delay_seconds * 1'000'000'000.0;
+        const int64_t delay_ns =
+            delay_ns_d >= static_cast<double>(std::numeric_limits<int64_t>::max())
+                ? std::numeric_limits<int64_t>::max()
+                : static_cast<int64_t>(delay_ns_d);
+        const int64_t now = steady_now_ns();
+        // Saturating add to avoid overflow on far-future delays.
+        const int64_t target =
+            (delay_ns > kNoRedrawDeadlineNs - now) ? kNoRedrawDeadlineNs : (now + delay_ns);
+
+        // CAS-min: keep the earlier of any pending deadline and this one.
+        int64_t current = g_redraw_deadline_ns.load(std::memory_order_acquire);
+        bool installed_earlier = false;
+        while (target < current) {
+            if (g_redraw_deadline_ns.compare_exchange_weak(
+                    current, target, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                installed_earlier = true;
+                break;
+            }
+        }
+
+        g_redraw_generation.fetch_add(1, std::memory_order_acq_rel);
+        // Wake so waitForNextEvent re-mins against the new deadline (worker-thread safe).
+        if (installed_earlier && g_main_loop_wake_callback)
+            g_main_loop_wake_callback();
+    }
+
+    bool has_redraw_request() {
+        if (g_redraw_requested.load(std::memory_order_acquire))
+            return true;
+        const int64_t deadline = g_redraw_deadline_ns.load(std::memory_order_acquire);
+        if (deadline == kNoRedrawDeadlineNs)
+            return false;
+        return deadline <= steady_now_ns();
+    }
+
     bool consume_redraw_request() {
-        return g_redraw_requested.exchange(false, std::memory_order_acq_rel);
+        // Clear immediate flag. A future (not-yet-due) deadline must survive: consume
+        // can run on mouse-motion-filtered wakes without rendering a GUI frame.
+        const bool immediate = g_redraw_requested.exchange(false, std::memory_order_acq_rel);
+
+        bool due = false;
+        int64_t deadline = g_redraw_deadline_ns.load(std::memory_order_acquire);
+        const int64_t now = steady_now_ns();
+        while (deadline != kNoRedrawDeadlineNs && deadline <= now) {
+            if (g_redraw_deadline_ns.compare_exchange_weak(
+                    deadline, kNoRedrawDeadlineNs, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                due = true;
+                break;
+            }
+            // deadline reloaded by CAS failure; re-check against a fresh now only if needed
+            if (deadline != kNoRedrawDeadlineNs && deadline > steady_now_ns())
+                break;
+        }
+
+        return immediate || due;
+    }
+
+    std::optional<double> seconds_until_scheduled_redraw() {
+        const int64_t deadline = g_redraw_deadline_ns.load(std::memory_order_acquire);
+        if (deadline == kNoRedrawDeadlineNs)
+            return std::nullopt;
+        const int64_t now = steady_now_ns();
+        if (deadline <= now)
+            return std::nullopt; // already due — reported via has_redraw_request()
+        return static_cast<double>(deadline - now) * 1e-9;
     }
 
     uint64_t redraw_request_generation() {
@@ -267,6 +383,28 @@ namespace lfs::python {
 
     void set_visualizer(vis::Visualizer* viewer) { g_visualizer.store(viewer); }
     vis::Visualizer* get_visualizer() { return g_visualizer.load(); }
+
+    void markProjectSessionChapterCommitted(
+        const std::string_view chapter) {
+        auto* const viewer = get_visualizer();
+        if (!viewer)
+            return;
+        if (viewer->isOnViewerThread()) {
+            viewer->projectMarkSessionChapterCommitted(chapter);
+            return;
+        }
+        // Panel callbacks can be deferred until after session restore returns.
+        if (viewer->projectSessionRestoreInProgress())
+            return;
+        if (!viewer->acceptsPostedWork())
+            return;
+        const std::string chapter_copy(chapter);
+        viewer->postWork({.run = [viewer, chapter_copy] {
+            if (get_visualizer() == viewer &&
+                !viewer->projectSessionRestoreInProgress())
+                viewer->projectMarkSessionChapterCommitted(chapter_copy);
+        }});
+    }
 
     void set_parameter_manager(vis::ParameterManager* pm) { g_parameter_manager.store(pm); }
     vis::ParameterManager* get_parameter_manager() { return g_parameter_manager.load(); }
@@ -331,6 +469,9 @@ namespace lfs::python {
         std::function<float()> g_splat_simplify_progress;
         std::function<std::string()> g_splat_simplify_stage;
         std::function<std::string()> g_splat_simplify_error;
+        std::mutex g_camera_selection_operation_mutex;
+        std::string g_camera_selection_operation;
+        uint64_t g_camera_selection_group_id = 0;
     } // namespace
 
     void set_splat_simplify_callbacks(SplatSimplifyStartFn start,
@@ -361,6 +502,26 @@ namespace lfs::python {
     float invoke_splat_simplify_progress() { return g_splat_simplify_progress ? g_splat_simplify_progress() : 0.0f; }
     std::string invoke_splat_simplify_stage() { return g_splat_simplify_stage ? g_splat_simplify_stage() : std::string{}; }
     std::string invoke_splat_simplify_error() { return g_splat_simplify_error ? g_splat_simplify_error() : std::string{}; }
+
+    void set_camera_selection_operation(std::string operation) {
+        const std::lock_guard lock(g_camera_selection_operation_mutex);
+        g_camera_selection_operation = std::move(operation);
+    }
+
+    std::string get_camera_selection_operation() {
+        const std::lock_guard lock(g_camera_selection_operation_mutex);
+        return g_camera_selection_operation;
+    }
+
+    void set_camera_selection_group_id(const uint64_t group_id) {
+        const std::lock_guard lock(g_camera_selection_operation_mutex);
+        g_camera_selection_group_id = group_id;
+    }
+
+    uint64_t get_camera_selection_group_id() {
+        const std::lock_guard lock(g_camera_selection_operation_mutex);
+        return g_camera_selection_group_id;
+    }
 
     namespace {
         GetSelectedCameraUidCallback g_get_selected_camera_cb = nullptr;
@@ -395,6 +556,14 @@ namespace lfs::python {
     void set_sequencer_visible(bool visible) {
         if (g_set_sequencer_visible_cb)
             g_set_sequencer_visible_cb(visible);
+    }
+
+    void set_show_sequencer_export_callback(ShowSequencerExportCallback cb) {
+        g_show_sequencer_export_cb = cb;
+    }
+
+    bool show_sequencer_export() {
+        return g_show_sequencer_export_cb ? g_show_sequencer_export_cb() : false;
     }
 
     void set_overlay_callbacks(IsDragHoveringCallback drag_cb,
@@ -471,6 +640,19 @@ namespace lfs::python {
         return g_save_camera_path_cb ? g_save_camera_path_cb(path) : false;
     }
 
+    void set_camera_path_data_callbacks(GetCameraPathDataCallback get_cb, SetCameraPathDataCallback set_cb) {
+        g_get_camera_path_data_cb = get_cb;
+        g_set_camera_path_data_cb = set_cb;
+    }
+
+    std::string get_camera_path_data() {
+        return g_get_camera_path_data_cb ? g_get_camera_path_data_cb() : "null";
+    }
+
+    bool set_camera_path_data(const std::string& value) {
+        return g_set_camera_path_data_cb ? g_set_camera_path_data_cb(value) : false;
+    }
+
     bool load_camera_path(const std::string& path) {
         return g_load_camera_path_cb ? g_load_camera_path_cb(path) : false;
     }
@@ -485,17 +667,8 @@ namespace lfs::python {
             g_set_playback_speed_cb(speed);
     }
 
-    void set_show_input_settings_callback(ShowInputSettingsCallback cb) {
-        g_show_input_settings_cb = cb;
-    }
-
     void set_show_python_console_callback(ShowPythonConsoleCallback cb) {
         g_show_python_console_cb = cb;
-    }
-
-    void show_input_settings() {
-        if (g_show_input_settings_cb)
-            g_show_input_settings_cb();
     }
 
     void show_python_console() {
@@ -570,15 +743,6 @@ namespace lfs::python {
     void set_multi_transform_mode(int mode) {
         if (g_set_multi_transform_mode_cb)
             g_set_multi_transform_mode_cb(mode);
-    }
-
-    void set_save_asset_callback(SaveAssetCallback save_cb) {
-        g_save_asset_cb = save_cb;
-    }
-
-    void invoke_save_asset(const std::string& node_name) {
-        if (g_save_asset_cb)
-            g_save_asset_cb(node_name.c_str());
     }
 
     void set_scene_manager(vis::SceneManager* sm) { g_scene_manager.store(sm); }
@@ -760,6 +924,22 @@ namespace lfs::python {
     void unregister_rml_document(const char* name) {
         if (g_rml_doc_unregister_cb)
             g_rml_doc_unregister_cb(name);
+    }
+
+    namespace {
+        RmlDocPendingCallback rml_doc_pending_callback = nullptr;
+    }
+
+    void set_rml_doc_pending_callback(RmlDocPendingCallback callback) {
+        rml_doc_pending_callback = callback;
+    }
+
+    bool has_pending_rml_document_updates(void* doc) {
+        return doc && rml_doc_pending_callback && rml_doc_pending_callback(doc, false);
+    }
+
+    bool consume_pending_rml_document_updates(void* doc) {
+        return doc && rml_doc_pending_callback && rml_doc_pending_callback(doc, true);
     }
 
     void set_ensure_initialized_callback(EnsureInitializedCallback cb) {
@@ -1055,32 +1235,6 @@ namespace lfs::python {
         g_bridge.draw_menus(location);
     }
 
-    bool has_python_menu_items(MenuLocation location) {
-        if (g_ensure_initialized_callback)
-            g_ensure_initialized_callback();
-
-        if (!g_bridge.has_menus)
-            return false;
-
-        if (!can_acquire_gil())
-            return false;
-        const GilAcquire gil;
-        return g_bridge.has_menus(location);
-    }
-
-    bool has_menu_bar_entries() {
-        if (g_ensure_initialized_callback)
-            g_ensure_initialized_callback();
-
-        if (!g_bridge.has_menu_bar_entries)
-            return false;
-
-        if (!can_acquire_gil())
-            return false;
-        const GilAcquire gil;
-        return g_bridge.has_menu_bar_entries();
-    }
-
     std::vector<MenuBarEntry> get_menu_bar_entries() {
         if (g_ensure_initialized_callback)
             g_ensure_initialized_callback();
@@ -1205,7 +1359,10 @@ namespace lfs::python {
     void invoke_export(int format, const std::string& path,
                        const std::vector<std::string>& node_names, int sh_degree,
                        bool rad_flip_y,
-                       bool rad_streamable) {
+                       bool rad_streamable,
+                       int spz_version,
+                       bool include_provenance,
+                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal) {
         if (!g_export_callback)
             return;
 
@@ -1217,17 +1374,9 @@ namespace lfs::python {
         g_export_callback(format, path.c_str(), names_ptrs.data(),
                           static_cast<int>(names_ptrs.size()), sh_degree,
                           rad_flip_y,
-                          rad_streamable);
-    }
-
-    bool has_python_toolbar() {
-        if (!g_bridge.has_toolbar)
-            return false;
-
-        if (!can_acquire_gil())
-            return false;
-        const GilAcquire gil;
-        return g_bridge.has_toolbar();
+                          rad_streamable,
+                          spz_version,
+                          include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, temporal);
     }
 
     void cancel_active_operator() {
@@ -1494,6 +1643,19 @@ namespace lfs::python {
         }
     }
 
+    void set_uilist_callbacks(GetUIListInstanceCallback get_instance, WrapUIListLayoutCallback wrap_layout) {
+        g_uilist_instance_cb = get_instance;
+        g_uilist_layout_cb = wrap_layout;
+    }
+
+    void* wrap_uilist_layout(void* layout) {
+        return g_uilist_layout_cb ? g_uilist_layout_cb(layout) : nullptr;
+    }
+
+    void* get_uilist_instance(const char* id) {
+        return g_uilist_instance_cb ? g_uilist_instance_cb(id) : nullptr;
+    }
+
     void set_viewport_overlay_callbacks(HasViewportDrawHandlersCallback has_cb,
                                         InvokeViewportOverlayCallback invoke_cb) {
         g_has_viewport_draw_handlers_cb = has_cb;
@@ -1504,6 +1666,11 @@ namespace lfs::python {
         g_sync_viewport_overlay_document_cb = sync_cb;
     }
 
+    void set_viewport_overlay_document_unload_callback(
+        ViewportOverlayDocumentUnloadCallback unload_cb) {
+        g_viewport_overlay_document_unload_cb = unload_cb;
+    }
+
     bool has_viewport_draw_handlers() {
         return g_has_viewport_draw_handlers_cb && g_has_viewport_draw_handlers_cb();
     }
@@ -1511,6 +1678,11 @@ namespace lfs::python {
     bool sync_viewport_overlay_document(void* document) {
         return document && g_sync_viewport_overlay_document_cb &&
                g_sync_viewport_overlay_document_cb(document);
+    }
+
+    void notify_viewport_overlay_document_unloaded() {
+        if (g_viewport_overlay_document_unload_cb)
+            g_viewport_overlay_document_unload_cb();
     }
 
     void invoke_viewport_overlay(const float* view_matrix, const float* proj_matrix,

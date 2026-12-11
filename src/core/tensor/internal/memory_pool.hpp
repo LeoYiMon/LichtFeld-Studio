@@ -4,6 +4,7 @@
 #pragma once
 
 #include "allocation_profiler.hpp"
+#include "core/alloc_counter.hpp"
 #include "core/cuda_error.hpp"
 #include "core/export.hpp"
 #include "core/logger.hpp"
@@ -12,7 +13,9 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "gpu_slab_allocator.hpp"
 #include "size_bucketed_pool.hpp"
+#include "stream_lifetime.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cuda_runtime.h>
 #include <iomanip>
 #include <memory>
@@ -21,6 +24,7 @@
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lfs::core {
@@ -30,11 +34,13 @@ namespace lfs::core {
 
     enum class AllocMethod : uint8_t { Slab,
                                        Bucketed,
+                                       ExactCached,
                                        Async,
                                        Direct };
 
     enum class CudaStorageMode : uint8_t {
         Pooled,
+        ExactAsync,
         Direct,
     };
 
@@ -46,6 +52,18 @@ namespace lfs::core {
         const char* operation = "tensor.allocate");
 
     // Multi-tier CUDA memory pool: slab (≤256KB), bucketed (≤16GB), cudaMallocAsync.
+    class LFS_CORE_API CudaMemoryPool;
+
+    // pool-liveness-aware free for Tensor storage deleters.
+    // Returns the live pool pointer while CudaMemoryPool is constructed and
+    // has not yet published shutdown to the process-wide atomic; nullptr after
+    // Tensor::shutdown_memory_pool() clears that pointer. Prefer
+    // safe_cuda_pool_deallocate in shared_ptr deleters so static/TLS Tensor
+    // destruction after ordered teardown is a no-op instead of re-entering a
+    // destroyed Meyers singleton (SIGSEGV / exit 139).
+    [[nodiscard]] LFS_CORE_API CudaMemoryPool* try_live_cuda_memory_pool() noexcept;
+    LFS_CORE_API void safe_cuda_pool_deallocate(void* ptr, cudaStream_t stream = nullptr) noexcept;
+
     class LFS_CORE_API CudaMemoryPool {
     public:
         static CudaMemoryPool& instance();
@@ -74,7 +92,6 @@ namespace lfs::core {
             bool expected = false;
             if (!shutdown_.compare_exchange_strong(expected, true))
                 return;
-            LOG_INFO("Shutting down CudaMemoryPool...");
             if (suspend_deallocations_.load(std::memory_order_acquire)) {
                 return;
             }
@@ -98,12 +115,28 @@ namespace lfs::core {
         }
 
         void* allocate(size_t bytes, cudaStream_t stream = nullptr) {
+            unretire_stream(stream);
             return allocate_cuda_storage(bytes, stream);
         }
 
         void* try_allocate(size_t bytes,
                            cudaStream_t stream = nullptr,
                            cudaError_t* failure_status = nullptr) {
+            void* ptr = try_allocate_from_tiers(bytes, stream, failure_status);
+            // A tier that ran out falls through to the next one. If that one
+            // succeeds, its out-of-memory error must not stay pending: CUB
+            // returns any pending error as its own, so the next scan, sort or
+            // reduction would fail.
+            if (ptr != nullptr && cudaPeekAtLastError() == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+            }
+            return ptr;
+        }
+
+        void* try_allocate_from_tiers(size_t bytes,
+                                      cudaStream_t stream,
+                                      cudaError_t* failure_status) {
+            unretire_stream(stream);
             LFS_CUDA_BREADCRUMB_STREAM("tensor.pool.allocate", stream);
             if (failure_status) {
                 *failure_status = cudaSuccess;
@@ -134,7 +167,12 @@ namespace lfs::core {
 
             void* ptr = nullptr;
 
-            if (bytes <= SLAB_ALLOC_THRESHOLD && slab_enabled_) {
+            // Route allocations >2 KiB past the slab allocator so infrequent
+            // 8-256 KiB buffers (e.g. appearance grids, small aux arrays) do
+            // not pin up to six 8 MiB slabs (~48 MiB) in VRAM during viewing
+            // or training.
+            constexpr size_t slab_threshold = 2048;
+            if (bytes <= slab_threshold && slab_enabled_) {
                 ptr = GPUSlabAllocator::instance().allocate(bytes, stream);
                 if (ptr) {
                     stats_.slab_allocs.fetch_add(1, std::memory_order_relaxed);
@@ -148,7 +186,7 @@ namespace lfs::core {
                 }
             }
 
-            if (bytes <= BUCKET_ALLOC_THRESHOLD) {
+            if (bytes <= BUCKET_ALLOC_THRESHOLD && SizeBucketedPool::instance().may_cache(bytes)) {
                 ptr = SizeBucketedPool::instance().try_allocate_cached(bytes, stream);
                 if (ptr) {
                     stats_.bucket_cache_hits.fetch_add(1, std::memory_order_relaxed);
@@ -166,6 +204,8 @@ namespace lfs::core {
                 const auto pre_call_state = sample_cuda_pre_call_state(stream);
                 cudaError_t err = cudaMallocAsync(&ptr, bucket_size, stream);
                 if (err == cudaSuccess) {
+                    SizeBucketedPool::instance().account_live_allocation(bytes);
+                    alloc_counter::record_site(alloc_counter::Site::PoolBucket);
                     stats_.bucket_allocs.fetch_add(1, std::memory_order_relaxed);
                     stats_.bucket_bytes.fetch_add(bytes, std::memory_order_relaxed);
                     stats_.bucket_waste.fetch_add(bucket_size - bytes, std::memory_order_relaxed);
@@ -184,13 +224,33 @@ namespace lfs::core {
             }
 
 #if CUDART_VERSION >= 12080
+            const bool exact_cacheable = SizeBucketedPool::instance().may_exact_cache(bytes);
+            if (exact_cacheable) {
+                ptr = SizeBucketedPool::instance().try_allocate_exact_cached(bytes, stream);
+                if (ptr) {
+                    stats_.bucket_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                    stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                    track_allocation(ptr, bytes, AllocMethod::ExactCached, stream);
+                    if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
+                        AllocationProfiler::instance().record_allocation(bytes, 3);
+                    }
+                    return ptr;
+                }
+            }
+
             {
                 const auto pre_call_state = sample_cuda_pre_call_state(stream);
                 cudaError_t err = cudaMallocAsync(&ptr, bytes, stream);
+                if (err != cudaSuccess && exact_cacheable) {
+                    SizeBucketedPool::instance().trim_cache();
+                    err = cudaMallocAsync(&ptr, bytes, stream);
+                }
                 if (err == cudaSuccess) {
+                    alloc_counter::record_site(alloc_counter::Site::PoolAsync);
                     stats_.async_allocs.fetch_add(1, std::memory_order_relaxed);
                     stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
-                    track_allocation(ptr, bytes, AllocMethod::Async, stream);
+                    track_allocation(
+                        ptr, bytes, exact_cacheable ? AllocMethod::ExactCached : AllocMethod::Async, stream);
                     if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
                         AllocationProfiler::instance().record_allocation(bytes, 3);
                     }
@@ -206,9 +266,68 @@ namespace lfs::core {
             return try_allocate_direct(bytes, failure_status);
         }
 
+        // Exact cudaMallocAsync tier: bypasses slab and size-bucket rounding,
+        // but remains tracked by the pool so release is stream ordered and
+        // teardown-safe. Intended for measured, privately retained workspaces.
+        void* try_allocate_exact_async(size_t bytes,
+                                       cudaStream_t stream = nullptr,
+                                       cudaError_t* failure_status = nullptr) {
+            unretire_stream(stream);
+            LFS_CUDA_BREADCRUMB_STREAM("tensor.pool.allocate_exact_async", stream);
+            if (failure_status) {
+                *failure_status = cudaSuccess;
+            }
+            if (bytes == 0) {
+                return nullptr;
+            }
+            if (shutdown_.load(std::memory_order_acquire)) {
+                LOG_ERROR("Attempted to allocate exact CUDA storage after shutdown!");
+                if (failure_status) {
+                    *failure_status = cudaErrorUnknown;
+                }
+                return nullptr;
+            }
+            if (cuda_is_unavailable()) [[unlikely]] {
+                if (failure_status) {
+                    *failure_status = cudaErrorInitializationError;
+                }
+                return nullptr;
+            }
+
+            std::shared_lock stream_routing_lock(stream_routing_mutex_);
+#if CUDART_VERSION >= 12080
+            void* ptr = nullptr;
+            const auto pre_call_state = sample_cuda_pre_call_state(stream);
+            const cudaError_t err = cudaMallocAsync(&ptr, bytes, stream);
+            if (err == cudaSuccess) {
+                alloc_counter::record_site(alloc_counter::Site::PoolAsync);
+                stats_.async_allocs.fetch_add(1, std::memory_order_relaxed);
+                stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                track_allocation(ptr, bytes, AllocMethod::Async, stream);
+                if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
+                    AllocationProfiler::instance().record_allocation(bytes, 3);
+                }
+                return ptr;
+            }
+            if (failure_status) {
+                *failure_status = err;
+            }
+            ensure_cuda_success(
+                err, pre_call_state, "cudaMallocAsync(exact tier)",
+                ::lfs::core::detail::format_cuda_safe("requested_bytes={}", bytes),
+                LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
+            return nullptr;
+#else
+            // Compatibility builds without the async pool still bypass bucket
+            // quantization and preserve exact byte sizing.
+            return try_allocate_direct(bytes, failure_status);
+#endif
+        }
+
         // Marks `ptr` as used by `stream` beyond its home stream. The free will
         // bridge that use back into the home stream before the block is recycled.
         void record_stream(void* ptr, cudaStream_t stream) {
+            unretire_stream(stream);
             if (!ptr)
                 return;
             bool map_miss = false;
@@ -272,11 +391,16 @@ namespace lfs::core {
             GPUSlabAllocator::instance().merge_stream_into_virgin(stream);
             SizeBucketedPool::instance().retag_stream(stream, nullptr);
             PinnedMemoryAllocator::instance().release_stream(stream);
+            // The teardown calls above log-and-continue on CUDA errors; drop any
+            // latched error so LFS_CUDA_LAUNCH_CHECK does not blame a later launch.
+            (void)cudaGetLastError();
+            retire_stream(stream);
         }
 
         // Moves `ptr`'s home to `stream` (declarative re-homing for tensors whose
         // future writes happen there). The old home becomes a recorded use.
         void rehome_stream(void* ptr, cudaStream_t stream) {
+            unretire_stream(stream);
             if (!ptr)
                 return;
             bool map_miss = false;
@@ -386,11 +510,9 @@ namespace lfs::core {
                 return;
             }
 
-            // 64 MiB headroom: keep typical reuse fast (per-iter scratch buffers stay
-            // pool-resident) while letting the driver reclaim memory beyond peak
-            // densification spikes. UINT64_MAX hoards indefinitely and inflates
-            // cuda.pool.overhead at higher gaussian counts.
-            uint64_t threshold = std::uint64_t(64) << 20;
+            // 8 MiB headroom: exact training cache absorbs per-step image reuse
+            // while keeping the driver pool eager to release idle OS chunks.
+            uint64_t threshold = std::uint64_t(8) << 20;
             const cudaError_t attribute_status =
                 cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
             if (attribute_status != cudaSuccess) {
@@ -472,33 +594,54 @@ namespace lfs::core {
             if (suspend_deallocations_.load(std::memory_order_acquire)) {
                 return;
             }
+            // The device sync only waits for work submitted before it. Another
+            // thread can free a block during the sync whose last use it queued
+            // after the sync began, so only blocks free before the sync may lose
+            // their stream: take them out of the caches first.
+            auto slab_blocks = GPUSlabAllocator::instance().take_stream_free_lists();
+            const auto bucket_blocks = SizeBucketedPool::instance().take_cache();
             const cudaError_t sync_status = cudaDeviceSynchronize();
-            if (sync_status != cudaSuccess) {
+            const bool synchronized = sync_status == cudaSuccess;
+            GPUSlabAllocator::instance().return_stream_free_lists(std::move(slab_blocks), synchronized);
+            SizeBucketedPool::free_taken(bucket_blocks, synchronized);
+            if (!synchronized) {
                 ensure_cuda_success(
                     sync_status, "cudaDeviceSynchronize(memory-pool trim)", {},
                     LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
                 return;
             }
-            {
-                std::lock_guard<std::mutex> lock(map_mutex_);
-                for (auto& entry : allocation_map_) {
-                    auto& info = entry.second;
-                    info.extra_streams.clear();
-                }
-            }
-            GPUSlabAllocator::instance().merge_all_streams_into_virgin();
-            SizeBucketedPool::instance().retag_all_streams(nullptr);
-            SizeBucketedPool::instance().trim_cache();
+            // Return fully-empty slabs to the driver (steady-state VRAM hygiene).
+            GPUSlabAllocator::instance().reclaim_empty_slabs();
 
 #if CUDART_VERSION >= 12080
             trim_default_pool("cached-memory trim");
 #endif
         }
 
-        void print_stats() const {
-            LOG_DEBUG(get_stats());
-            GPUSlabAllocator::instance().print_stats();
-            SizeBucketedPool::instance().print_stats();
+        // Used by the Morton reorder path: preserve the post-reorder trim when
+        // the CUDA pool has meaningful reclaimable slack, but avoid a device
+        // sync for small transient fluctuations.
+        void trim_cached_memory_if_reserved_unused_exceeds(const size_t threshold_bytes) {
+#if CUDART_VERSION >= 12080
+            int device = -1;
+            cudaMemPool_t pool = nullptr;
+            if (!try_get_default_pool(device, pool, "conditional memory-pool trim")) {
+                return;
+            }
+            uint64_t used = 0;
+            uint64_t reserved = 0;
+            const cudaError_t used_status = cudaMemPoolGetAttribute(
+                pool, cudaMemPoolAttrUsedMemCurrent, &used);
+            const cudaError_t reserved_status = cudaMemPoolGetAttribute(
+                pool, cudaMemPoolAttrReservedMemCurrent, &reserved);
+            if (used_status != cudaSuccess || reserved_status != cudaSuccess ||
+                reserved <= used || reserved - used <= threshold_bytes) {
+                return;
+            }
+#else
+            (void)threshold_bytes;
+#endif
+            trim_cached_memory();
         }
 
         CudaMemoryPool(const CudaMemoryPool&) = delete;
@@ -549,6 +692,7 @@ namespace lfs::core {
                 return nullptr;
             }
 
+            alloc_counter::record_site(alloc_counter::Site::PoolDirect);
             stats_.direct_allocs.fetch_add(1, std::memory_order_relaxed);
             stats_.direct_bytes.fetch_add(bytes, std::memory_order_relaxed);
             direct_alloc_count_.fetch_add(1, std::memory_order_release);
@@ -593,6 +737,12 @@ namespace lfs::core {
         // the edges — no host sync, no deferred retention.
         void free_routed(void* ptr, const AllocationInfo& info) {
             for (cudaStream_t extra : info.extra_streams) {
+                // The legacy stream is bridged too: a non-blocking home stream has
+                // no implicit ordering against it. Bridging a destroyed capture
+                // stream can SIGSEGV inside the driver; callers should rehome
+                // first, but free must stay best-effort.
+                if (extra == info.home_stream || is_stream_retired(extra))
+                    continue;
                 bridgeStreams(extra, info.home_stream);
             }
 
@@ -602,6 +752,9 @@ namespace lfs::core {
                 return;
             case AllocMethod::Bucketed:
                 SizeBucketedPool::instance().deallocate(ptr, info.size, info.home_stream);
+                return;
+            case AllocMethod::ExactCached:
+                SizeBucketedPool::instance().deallocate_exact(ptr, info.size, info.home_stream);
                 return;
             case AllocMethod::Direct:
                 if (const cudaError_t status = cudaFree(ptr); status != cudaSuccess) {
@@ -634,6 +787,7 @@ namespace lfs::core {
             switch (method) {
             case AllocMethod::Slab: return lfs::diagnostics::VramAllocationMethod::Slab;
             case AllocMethod::Bucketed: return lfs::diagnostics::VramAllocationMethod::Bucketed;
+            case AllocMethod::ExactCached: return lfs::diagnostics::VramAllocationMethod::Async;
             case AllocMethod::Async: return lfs::diagnostics::VramAllocationMethod::Async;
             case AllocMethod::Direct: return lfs::diagnostics::VramAllocationMethod::Direct;
             }
@@ -731,7 +885,7 @@ namespace lfs::core {
 #endif
 
         std::unordered_map<void*, AllocationInfo> allocation_map_;
-        std::mutex map_mutex_;
+        mutable std::mutex map_mutex_;
         std::shared_mutex stream_routing_mutex_;
         std::atomic<size_t> direct_alloc_count_{0};
         bool slab_enabled_{false};

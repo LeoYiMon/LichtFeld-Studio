@@ -15,9 +15,17 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
+#include <cmath>
+#include <stdexcept>
+
 namespace nb = nanobind;
 
 namespace {
+
+    void validate_simplify_ratio(const double ratio) {
+        if (!std::isfinite(ratio))
+            throw std::invalid_argument("ratio must be finite");
+    }
 
     struct PyProgressCallback {
         nb::object callback;
@@ -163,12 +171,15 @@ namespace lfs::python {
                double ratio,
                float lod_base,
                float opacity_prune_threshold) {
+                validate_simplify_ratio(ratio);
                 auto* scene = get_application_scene();
                 if (!scene)
                     throw std::runtime_error("No scene available");
 
                 const auto* node = scene->getNode(source_name);
-                if (!node || node->type != core::NodeType::SPLAT || !node->model)
+                const bool is_sequence = node && node->type == core::NodeType::PLY_SEQUENCE;
+                const bool has_splat_model = node && node->type == core::NodeType::SPLAT && node->model;
+                if (!is_sequence && !has_splat_model)
                     throw std::runtime_error("No splat node named '" + source_name + "'");
 
                 if (invoke_splat_simplify_active())
@@ -178,7 +189,10 @@ namespace lfs::python {
                 opts.ratio = ratio;
                 opts.lod_base = lod_base;
                 opts.opacity_prune_threshold = opacity_prune_threshold;
-                invoke_splat_simplify_start(source_name, opts);
+                {
+                    nb::gil_scoped_release release;
+                    invoke_splat_simplify_start(source_name, opts);
+                }
             },
             nb::arg("source_name"),
             nb::arg("ratio") = 0.1,
@@ -193,6 +207,7 @@ namespace lfs::python {
                float lod_base,
                float opacity_prune_threshold,
                nb::object progress) {
+                validate_simplify_ratio(ratio);
                 core::SplatSimplifyOptions opts;
                 opts.ratio = ratio;
                 opts.lod_base = lod_base;

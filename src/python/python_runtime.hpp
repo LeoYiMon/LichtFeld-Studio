@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_export_options.hpp"
 
 #include "core/error.hpp"
 #include "core/mesh2splat.hpp"
@@ -16,19 +17,13 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#ifdef LFS_PYTHON_RUNTIME_EXPORTS
-#define LFS_PYTHON_RUNTIME_API __declspec(dllexport)
-#else
-#define LFS_PYTHON_RUNTIME_API __declspec(dllimport)
-#endif
-#else
-#define LFS_PYTHON_RUNTIME_API
-#endif
+#include "python_runtime_api.hpp"
 
 namespace lfs::core {
     class IOperatorCallbacks;
@@ -95,11 +90,27 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API const PyContext& context();
 
     // UI redraw request mechanism
+    // request_redraw / request_redraw_after: "render a GUI frame no later than now + delay"
+    // (delay 0 = immediate). Multiple scheduled deadlines keep the earliest.
     LFS_PYTHON_RUNTIME_API void request_redraw();
+    LFS_PYTHON_RUNTIME_API void request_redraw_after(double delay_seconds);
+    LFS_PYTHON_RUNTIME_API bool has_redraw_request();
     LFS_PYTHON_RUNTIME_API bool consume_redraw_request();
+    // Remaining seconds until a future scheduled redraw; nullopt if none or already due.
+    LFS_PYTHON_RUNTIME_API std::optional<double> seconds_until_scheduled_redraw();
     LFS_PYTHON_RUNTIME_API uint64_t redraw_request_generation();
     LFS_PYTHON_RUNTIME_API void request_pre_scene_panel_sync();
     LFS_PYTHON_RUNTIME_API uint64_t pre_scene_panel_sync_generation();
+    // GUI-thread publication receipts. Capture before rendering and complete
+    // only after a fresh scene image reaches a successful swapchain present.
+    struct ViewportPresentationReceipt {
+        bool pending = true; // GUI thread only
+        std::atomic<uint64_t> presented_ns{0};
+    };
+    LFS_PYTHON_RUNTIME_API std::shared_ptr<ViewportPresentationReceipt> request_viewport_presentation();
+    LFS_PYTHON_RUNTIME_API std::vector<std::shared_ptr<ViewportPresentationReceipt>> capture_viewport_presentations();
+    LFS_PYTHON_RUNTIME_API void complete_viewport_presentations(
+        const std::vector<std::shared_ptr<ViewportPresentationReceipt>>& receipts);
     using MainLoopWakeCallback = void (*)();
     LFS_PYTHON_RUNTIME_API void set_main_loop_wake_callback(MainLoopWakeCallback cb);
 
@@ -153,7 +164,7 @@ namespace lfs::python {
     // Safe Python error extraction - avoids nanobind::python_error::what() crash on Windows
     LFS_PYTHON_RUNTIME_API std::string extract_python_error();
 
-    // Typed Python-error extraction (Phase 9 Section 2.1). Precondition: GIL held
+    // Typed Python-error extraction requires the GIL and
     // AND PyErr_Occurred(). Consumes and clears the pending Python error. Never
     // throws; never leaves a Python error pending. The returned Error owns a
     // formatted traceback string only (in detail()); no PyObject is retained, so
@@ -175,10 +186,8 @@ namespace lfs::python {
 
     // Menu interface for C++ code
     LFS_PYTHON_RUNTIME_API void draw_python_menu_items(MenuLocation location);
-    LFS_PYTHON_RUNTIME_API bool has_python_menu_items(MenuLocation location);
 
     // Menu bar entry interface for C++ UI code (Python-driven menu bar)
-    LFS_PYTHON_RUNTIME_API bool has_menu_bar_entries();
     LFS_PYTHON_RUNTIME_API std::vector<MenuBarEntry> get_menu_bar_entries();
     LFS_PYTHON_RUNTIME_API void draw_menu_bar_entry(const std::string& idname);
 
@@ -187,6 +196,7 @@ namespace lfs::python {
         const char* label;
         const char* operator_id;
         const char* shortcut;
+        const char* tooltip = nullptr;
         bool enabled;
         bool selected;
         int callback_index;
@@ -219,16 +229,21 @@ namespace lfs::python {
     using ExportCallback = void (*)(int format, const char* path, const char** node_names,
                                     int node_count, int sh_degree,
                                     bool rad_flip_y,
-                                    bool rad_streamable);
+                                    bool rad_streamable,
+                                    int spz_version,
+                                    bool include_provenance,
+                                    int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal);
     LFS_PYTHON_RUNTIME_API void set_export_callback(ExportCallback cb);
     LFS_PYTHON_RUNTIME_API void invoke_export(int format, const std::string& path,
                                               const std::vector<std::string>& node_names, int sh_degree,
                                               bool rad_flip_y = false,
-                                              bool rad_streamable = true);
+                                              bool rad_streamable = true,
+                                              int spz_version = 4,
+                                              bool include_provenance = true,
+                                              int lod_levels = 4, float lod_ratio = 0.5f, int chunk_count_k = 512,
+                                              float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10, const lfs::core::TemporalExportOptions& temporal = {});
 
     using HasToolbarCallback = bool (*)();
-
-    LFS_PYTHON_RUNTIME_API bool has_python_toolbar();
 
     // Operator callbacks
     using CancelActiveOperatorCallback = void (*)();
@@ -292,7 +307,6 @@ namespace lfs::python {
     using MenuBarEntryVisitor = void (*)(const char* idname, const char* label, int order, void* user_data);
 
     // Menu bar entry callbacks
-    using HasMenuBarEntriesCallback = bool (*)();
     using GetMenuBarEntriesCallback = void (*)(MenuBarEntryVisitor, void* user_data);
     using DrawMenuBarEntryCallback = void (*)(const char* idname);
 
@@ -302,7 +316,6 @@ namespace lfs::python {
         bool (*has_menus)(MenuLocation) = nullptr;
 
         // Menu bar entries (Python-driven top-level menus)
-        bool (*has_menu_bar_entries)() = nullptr;
         void (*get_menu_bar_entries)(MenuBarEntryVisitor, void*) = nullptr;
         void (*draw_menu_bar_entry)(const char*) = nullptr;
         void (*collect_menu_content)(const char*, MenuItemVisitor, void*) = nullptr;
@@ -312,12 +325,16 @@ namespace lfs::python {
         void (*draw_modals)() = nullptr;
         bool (*has_modals)() = nullptr;
 
+        // Panels: unloads the plugin that registered a panel; false if no plugin owns it.
+        bool (*unload_panel_plugin)(const char* panel_id) = nullptr;
+
         // Toolbar
-        bool (*has_toolbar)() = nullptr;
 
         // Lifecycle
         void (*cleanup)() = nullptr;
         void (*begin_ui_frame)() = nullptr;
+        void (*tick_ui_callbacks)() = nullptr;
+        bool (*dispatch_key_event)(int logical_key, int physical_key, int mods, bool repeat) = nullptr;
         void (*prepare_ui)() = nullptr;
         void (*shutdown_ui_resources)() = nullptr;
     };
@@ -338,6 +355,7 @@ namespace lfs::python {
 
     LFS_PYTHON_RUNTIME_API void set_visualizer(vis::Visualizer* viewer);
     LFS_PYTHON_RUNTIME_API vis::Visualizer* get_visualizer();
+    LFS_PYTHON_RUNTIME_API void markProjectSessionChapterCommitted(std::string_view chapter);
 
     LFS_PYTHON_RUNTIME_API void set_parameter_manager(vis::ParameterManager* pm);
     LFS_PYTHON_RUNTIME_API vis::ParameterManager* get_parameter_manager();
@@ -397,6 +415,12 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API int get_selected_camera_uid();
     LFS_PYTHON_RUNTIME_API bool get_invert_masks();
 
+    // Transient Scene Graph request consumed by the built-in camera-selection panel.
+    LFS_PYTHON_RUNTIME_API void set_camera_selection_operation(std::string operation);
+    LFS_PYTHON_RUNTIME_API std::string get_camera_selection_operation();
+    LFS_PYTHON_RUNTIME_API void set_camera_selection_group_id(uint64_t group_id);
+    LFS_PYTHON_RUNTIME_API uint64_t get_camera_selection_group_id();
+
     // Sequencer visibility
     using IsSequencerVisibleCallback = bool (*)();
     using SetSequencerVisibleCallback = void (*)(bool);
@@ -405,12 +429,22 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API bool is_sequencer_visible();
     LFS_PYTHON_RUNTIME_API void set_sequencer_visible(bool visible);
 
+    // Opens the sequencer's video export dialog; false when export is unavailable.
+    using ShowSequencerExportCallback = bool (*)();
+    LFS_PYTHON_RUNTIME_API void set_show_sequencer_export_callback(ShowSequencerExportCallback cb);
+    LFS_PYTHON_RUNTIME_API bool show_sequencer_export();
+
     // Overlay state callbacks for Python overlay panels
     struct OverlayExportState {
+        std::string commit_uuid;
         bool active = false;
         float progress = 0.0f;
         std::string stage;
+        std::string outcome{"idle"};
         std::string format;
+        std::string path;
+        std::string error;
+        std::string warning;
     };
 
     struct OverlayImportState {
@@ -467,6 +501,11 @@ namespace lfs::python {
     using LoadCameraPathCallback = bool (*)(const std::string&);
     using ClearKeyframesCallback = void (*)();
     using SetPlaybackSpeedCallback = void (*)(float);
+    using GetCameraPathDataCallback = std::string (*)();
+    using SetCameraPathDataCallback = bool (*)(const std::string&);
+    LFS_PYTHON_RUNTIME_API void set_camera_path_data_callbacks(GetCameraPathDataCallback get_cb, SetCameraPathDataCallback set_cb);
+    LFS_PYTHON_RUNTIME_API std::string get_camera_path_data();
+    LFS_PYTHON_RUNTIME_API bool set_camera_path_data(const std::string& value);
 
     LFS_PYTHON_RUNTIME_API void set_sequencer_timeline_callbacks(
         HasKeyframesCallback has_keyframes_cb,
@@ -482,11 +521,8 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API void set_playback_speed(float speed);
 
     // Menu bar UI callbacks (for Python-driven menus)
-    using ShowInputSettingsCallback = void (*)();
     using ShowPythonConsoleCallback = void (*)();
-    LFS_PYTHON_RUNTIME_API void set_show_input_settings_callback(ShowInputSettingsCallback cb);
     LFS_PYTHON_RUNTIME_API void set_show_python_console_callback(ShowPythonConsoleCallback cb);
-    LFS_PYTHON_RUNTIME_API void show_input_settings();
     LFS_PYTHON_RUNTIME_API void show_python_console();
 
     // Section drawing callbacks (for Python-first UI)
@@ -504,7 +540,7 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API void toggle_system_console();
 
     // Sequencer UI state access (for Python modification)
-    // Must match layout of vis::gui::panels::SequencerUIState
+    // Mirrored explicitly by VisualizerImpl; this is not a layout alias.
     struct SequencerUIStateData {
         bool show_camera_path = true;
         bool snap_to_grid = false;
@@ -522,6 +558,10 @@ namespace lfs::python {
         int framerate = 30;
         int quality = 18;
         int selected_keyframe = -1;
+        int camera_width = 16;
+        int camera_height = 9;
+        int framerate_denominator = 1;
+        int export_fit = 0;
     };
 
     using GetSequencerUIStateCallback = std::function<SequencerUIStateData*()>;
@@ -554,11 +594,6 @@ namespace lfs::python {
 
     LFS_PYTHON_RUNTIME_API void set_scene_manager(vis::SceneManager* sm);
     LFS_PYTHON_RUNTIME_API vis::SceneManager* get_scene_manager();
-
-    // Asset Manager save callback
-    using SaveAssetCallback = void (*)(const char* node_name);
-    LFS_PYTHON_RUNTIME_API void set_save_asset_callback(SaveAssetCallback save_cb);
-    LFS_PYTHON_RUNTIME_API void invoke_save_asset(const std::string& node_name);
 
     LFS_PYTHON_RUNTIME_API void set_selection_service(vis::SelectionService* ss);
     LFS_PYTHON_RUNTIME_API vis::SelectionService* get_selection_service();
@@ -703,11 +738,25 @@ namespace lfs::python {
         void* (*get_context)(void* host);
         void (*set_foreground)(void* host, bool fg);
         void (*set_floating)(void* host, bool floating);
+        void (*set_panel_id)(void* host, const char* panel_id);
+        void (*set_window_presentation)(void* host, int state);
+        bool (*title_controls_bounds)(void* host, float* bounds);
+        void* (*native_window)(void* host);
+        void* (*native_graphics)(void* host);
+        bool (*external_allowed)(void* host);
+        bool (*restored_external_bounds)(void* host, float* bounds);
+        bool (*configure_external)(void* host, float x, float y, float w, float h, bool desktop_coordinates);
         void (*mark_content_dirty)(void* host);
         void (*set_input_clip_y)(void* host, float y_min, float y_max);
         void (*set_input)(void* host, const void* input);
+        void (*suspend_input)(void* host);
         void (*set_forced_height)(void* host, float h);
         bool (*needs_animation)(void* host);
+        bool (*needs_immediate_animation)(void* host);
+        std::string (*animation_demand_description)(void* host);
+        // Returns true and writes delay when the host has a finite scheduled
+        // update delay > 0 seconds; false for continuous demand or idle.
+        bool (*next_scheduled_update_delay)(void* host, double* out_seconds);
     };
 
     LFS_PYTHON_RUNTIME_API void set_rml_panel_host_ops(const RmlPanelHostOps& ops);
@@ -715,11 +764,15 @@ namespace lfs::python {
 
     using RmlDocRegisterCallback = void (*)(const char* name, void* doc);
     using RmlDocUnregisterCallback = void (*)(const char* name);
+    using RmlDocPendingCallback = bool (*)(void* doc, bool consume);
 
     LFS_PYTHON_RUNTIME_API void set_rml_doc_registry_callbacks(RmlDocRegisterCallback reg_cb,
                                                                RmlDocUnregisterCallback unreg_cb);
     LFS_PYTHON_RUNTIME_API void register_rml_document(const char* name, void* doc);
     LFS_PYTHON_RUNTIME_API void unregister_rml_document(const char* name);
+    LFS_PYTHON_RUNTIME_API void set_rml_doc_pending_callback(RmlDocPendingCallback callback);
+    LFS_PYTHON_RUNTIME_API bool has_pending_rml_document_updates(void* doc);
+    LFS_PYTHON_RUNTIME_API bool consume_pending_rml_document_updates(void* doc);
 
     // Graphics-thread callback queue - schedule work that touches UI backend resources.
     LFS_PYTHON_RUNTIME_API void set_graphics_thread_id(std::thread::id id);
@@ -743,7 +796,6 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API void set_invalidate_poll_cache_callback(InvalidatePollCacheCallback cb);
     LFS_PYTHON_RUNTIME_API void invalidate_poll_caches(uint8_t dependency = 7);
 
-    // Signal bridge callbacks - registered by Python module, called by visualizer
     using SignalFlushCallback = void (*)();
     using TrainingProgressCallback = void (*)(int iteration, float loss, std::size_t num_gaussians);
     using TrainingStateCallback = void (*)(bool is_training, const char* state);
@@ -764,7 +816,6 @@ namespace lfs::python {
 
     LFS_PYTHON_RUNTIME_API void set_signal_bridge_callbacks(const SignalBridgeCallbacks& callbacks);
 
-    // Signal update functions - called by visualizer, dispatch to Python via callbacks
     LFS_PYTHON_RUNTIME_API void update_training_progress(int iteration, float loss, std::size_t num_gaussians);
     LFS_PYTHON_RUNTIME_API void update_training_state(bool is_training, const char* state);
     LFS_PYTHON_RUNTIME_API void update_trainer_loaded(bool has_trainer, int max_iterations, int initial_iteration = 0);
@@ -772,6 +823,15 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API void update_scene(bool has_scene, const char* path);
     LFS_PYTHON_RUNTIME_API void update_selection(bool has_selection, int count);
     LFS_PYTHON_RUNTIME_API void flush_signals();
+
+    // UIList lookup crosses the extension/native layout boundary. Caller holds
+    // the GIL; the returned Python instance is a new reference, or nullptr.
+    using GetUIListInstanceCallback = void* (*)(const char* id);
+    using WrapUIListLayoutCallback = void* (*)(void* layout);
+    LFS_PYTHON_RUNTIME_API void set_uilist_callbacks(GetUIListInstanceCallback get_instance,
+                                                     WrapUIListLayoutCallback wrap_layout);
+    LFS_PYTHON_RUNTIME_API void* get_uilist_instance(const char* id);
+    LFS_PYTHON_RUNTIME_API void* wrap_uilist_layout(void* layout);
 
     // Viewport draw overlay - bridge from visualizer to Python draw handlers
     // view_matrix/proj_matrix: column-major 4x4, others: float arrays
@@ -785,12 +845,17 @@ namespace lfs::python {
                                                    void* overlay_renderer,
                                                    void* draw_list);
 
+    using ViewportOverlayDocumentUnloadCallback = void (*)();
+
     LFS_PYTHON_RUNTIME_API void set_viewport_overlay_callbacks(HasViewportDrawHandlersCallback has_cb,
                                                                InvokeViewportOverlayCallback invoke_cb);
     LFS_PYTHON_RUNTIME_API void set_viewport_overlay_document_sync_callback(
         SyncViewportOverlayDocumentCallback sync_cb);
+    LFS_PYTHON_RUNTIME_API void set_viewport_overlay_document_unload_callback(
+        ViewportOverlayDocumentUnloadCallback unload_cb);
     LFS_PYTHON_RUNTIME_API bool has_viewport_draw_handlers();
     LFS_PYTHON_RUNTIME_API bool sync_viewport_overlay_document(void* document);
+    LFS_PYTHON_RUNTIME_API void notify_viewport_overlay_document_unloaded();
     LFS_PYTHON_RUNTIME_API void invoke_viewport_overlay(const float* view_matrix, const float* proj_matrix,
                                                         const float* vp_pos, const float* vp_size,
                                                         const float* cam_pos, const float* cam_fwd,

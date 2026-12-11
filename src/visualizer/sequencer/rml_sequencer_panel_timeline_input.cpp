@@ -6,7 +6,9 @@
 // trigger fatal error C1001 (msc1.cpp line 1599). Replaced with member assignment.
 
 #include "core/events.hpp"
+#include "core/logger.hpp"
 #include "gui/film_strip_renderer.hpp"
+#include "gui/panel_input_utils.hpp"
 #include "gui/rmlui/rml_input_utils.hpp"
 #include "gui/rmlui/rml_tooltip.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
@@ -27,8 +29,6 @@ namespace lfs::vis {
         constexpr float MIN_KEYFRAME_SPACING = 0.1f;
         constexpr float DOUBLE_CLICK_TIME = 0.3f;
         constexpr float DRAG_THRESHOLD_PX = 3.0f;
-        constexpr float PLAYHEAD_HIT_RADIUS = 8.0f;
-        constexpr float PLAYHEAD_HANDLE_WIDTH = 14.0f;
 
         [[nodiscard]] std::string formatTime(const float seconds) {
             const int mins = static_cast<int>(seconds) / 60;
@@ -71,27 +71,8 @@ namespace lfs::vis {
 
         void forwardFocusedKeyboardInput(Rml::Context* const context,
                                          const PanelInputState& input) {
-            const int mods = gui::sdlModsToRml(input.key_ctrl, input.key_shift,
-                                               input.key_alt, input.key_super);
-            for (const int sc : input.keys_pressed) {
-                const auto rml_key = gui::sdlScancodeToRml(static_cast<SDL_Scancode>(sc));
-                if (rml_key != Rml::Input::KI_UNKNOWN)
-                    context->ProcessKeyDown(rml_key, mods);
-            }
-            for (const int sc : input.keys_released) {
-                const auto rml_key = gui::sdlScancodeToRml(static_cast<SDL_Scancode>(sc));
-                if (rml_key != Rml::Input::KI_UNKNOWN)
-                    context->ProcessKeyUp(rml_key, mods);
-            }
-            // SDL TextInput events are distinct from key events; without forwarding them,
-            // <input> fields cannot receive typed characters or IME composition.
-            if (!input.text_inputs.empty()) {
-                for (const auto& s : input.text_inputs)
-                    context->ProcessTextInput(s);
-            } else {
-                for (const std::uint32_t cp : input.text_codepoints)
-                    context->ProcessTextInput(static_cast<Rml::Character>(cp));
-            }
+            for (const auto& event : input.input_events)
+                gui::rml_input::processKeyboardEvent(*context, event);
         }
 
         struct ElementBounds {
@@ -248,6 +229,9 @@ namespace lfs::vis {
     void RmlSequencerPanel::forwardInput(const PanelInputState& input) {
         if (!rml_context_)
             return;
+        if (rml_manager_ && rml_manager_->routeInput(rml_context_, gui::fromSequencerPanelInput(input),
+                                                     [this](const gui::PanelInputState& event) { forwardInput(gui::toSequencerPanelInput(event)); }))
+            return;
         if (rml_manager_) {
             rml_manager_->trackContextFrame(rml_context_,
                                             static_cast<int>(cached_panel_x_ - input.screen_x),
@@ -304,8 +288,6 @@ namespace lfs::vis {
                         target = TransportContextMenuRequest::Target::SNAP;
                     else if (id == "btn-preview")
                         target = TransportContextMenuRequest::Target::PREVIEW;
-                    else if (id == "btn-format")
-                        target = TransportContextMenuRequest::Target::FORMAT;
 
                     if (target != TransportContextMenuRequest::Target::NONE) {
                         transport_ctx_request_ = {target, input.mouse_x, input.mouse_y};
@@ -332,7 +314,7 @@ namespace lfs::vis {
         const float s = cached_dp_ratio_;
 
         const auto& timeline = controller_.timeline();
-        if (timeline.empty() && !controller_.hasPlySequence())
+        if (timeline.empty() && !controller_.hasPlayableContent())
             return;
 
         // Resolve actual rendered Y of #track-area (where diamonds live) from
@@ -352,13 +334,53 @@ namespace lfs::vis {
         }
         const float diamond_y_center = (track_area_top + track_area_bottom) * 0.5f;
 
+        // Ruler band from the rendered #ruler rect — C++ pos.y is the content
+        // origin after INNER_PADDING + TRANSPORT_ROW_HEIGHT and misses the
+        // docked floating-header row, which put scrub hits on the transport
+        // buttons. Fall back to that estimate only until layout has a size.
+        float ruler_top = pos.y;
+        float ruler_bottom = pos.y + RULER_HEIGHT * s;
+        if (el_ruler_) {
+            const auto ruler_offset = el_ruler_->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto ruler_size = el_ruler_->GetBox().GetSize(Rml::BoxArea::Border);
+            if (ruler_size.y > 0.0f) {
+                ruler_top = cached_panel_y_ + ruler_offset.y;
+                ruler_bottom = ruler_top + ruler_size.y;
+            }
+        }
+
         const float mx = input.mouse_x;
         const float my = input.mouse_y;
-        // Wide band: wheel zoom/pan and click-anywhere-to-scrub.
-        const bool mouse_in_timeline = mx >= pos.x && mx <= pos.x + width &&
+        // The reveal controls overlap the timeline visually. Let RmlUi handle
+        // their input instead of interpreting the same click as a scrub or drag.
+        if (reveal_selected_ && reveal_drag_edge_ == 0 && document_) {
+            if (auto* settings = document_->GetElementById("reveal-settings")) {
+                const auto offset = settings->GetAbsoluteOffset(Rml::BoxArea::Border);
+                const auto size = settings->GetBox().GetSize(Rml::BoxArea::Border);
+                if (size.x > 0.0f && size.y > 0.0f &&
+                    mx >= cached_panel_x_ + offset.x && mx <= cached_panel_x_ + offset.x + size.x &&
+                    my >= cached_panel_y_ + offset.y && my <= cached_panel_y_ + offset.y + size.y)
+                    return;
+            }
+        }
+        const bool mouse_in_x = mx >= pos.x && mx <= pos.x + width;
+        // Click-to-scrub / diamond hits stay in #track-area.
+        const bool mouse_in_panel_y = my >= cached_panel_y_ && my <= cached_panel_y_ + cached_total_height_;
+        const bool mouse_in_timeline = mouse_in_panel_y && mouse_in_x &&
                                        my >= track_area_top && my <= track_area_bottom;
+        const bool mouse_in_ruler = mouse_in_panel_y && mouse_in_x &&
+                                    my >= ruler_top && my <= ruler_bottom;
 
-        if (mouse_in_timeline && !input.want_capture_mouse) {
+        // Wheel zoom/pan covers the whole timeline column: ruler top through
+        // the film strip (when visible) or the easing stripe otherwise.
+        auto* bottom_element = film_strip_attached_ ? el_film_strip_panel_ : el_easing_stripe_;
+        float wheel_y_bottom = cached_panel_y_ + cached_total_height_;
+        if (bottom_element) {
+            wheel_y_bottom = cached_panel_y_ + bottom_element->GetAbsoluteOffset(Rml::BoxArea::Border).y + bottom_element->GetOffsetHeight();
+        }
+        const bool mouse_in_wheel_zone = mouse_in_panel_y && mouse_in_x && my >= ruler_top && my <= wheel_y_bottom;
+
+        if (mouse_in_wheel_zone && !input.want_capture_mouse) {
             const float wheel = input.mouse_wheel;
             if (std::abs(wheel) > 0.01f) {
                 if (input.key_ctrl || input.key_super) {
@@ -426,52 +448,185 @@ namespace lfs::vis {
         if (on_playhead_handle && hovered_keyframe_.has_value())
             on_playhead_handle = false;
 
-        for (size_t i = 0; i < keyframes.size(); ++i) {
-            const bool hovered = hovered_keyframe_.has_value() && *hovered_keyframe_ == i;
+        if (el_playhead_handle_)
+            el_playhead_handle_->SetClass("hot", on_playhead_handle || dragging_playhead_);
 
-            if (hovered && input.mouse_clicked[0] && !on_playhead_handle) {
-                const float current_time = input.time;
-
-                if (last_clicked_keyframe_ == i &&
-                    (current_time - last_click_time_) < DOUBLE_CLICK_TIME) {
-                    editing_keyframe_time_ = true;
-                    editing_keyframe_index_ = i;
-                    time_edit_buffer_ = fmt::format("{:.2f}", keyframes[i].time);
-                    last_clicked_keyframe_ = std::nullopt;
+        if (const auto& reveal = timeline.revealClip(); reveal) {
+            const float left = timeToX(reveal->start, pos.x, width);
+            const float right = timeToX(reveal->end, pos.x, width);
+            bool mouse_on_reveal_row = mouse_in_timeline;
+            if (document_) {
+                if (auto* strip = document_->GetElementById("reveal-strip")) {
+                    const auto offset = strip->GetAbsoluteOffset(Rml::BoxArea::Border);
+                    const auto size = strip->GetBox().GetSize(Rml::BoxArea::Border);
+                    if (size.y > 0.0f)
+                        mouse_on_reveal_row = mouse_in_panel_y && mouse_in_x &&
+                                              my >= cached_panel_y_ + offset.y &&
+                                              my <= cached_panel_y_ + offset.y + size.y;
+                }
+            }
+            if (input.mouse_clicked[1] && mouse_on_reveal_row && !hovered_keyframe_ &&
+                mx >= left && mx <= right) {
+                context_menu_reveal_ = true;
+                context_menu_keyframe_ = std::nullopt;
+                context_menu_open_ = true;
+                return;
+            }
+            if (input.mouse_clicked[0] && mouse_on_reveal_row && !hovered_keyframe_ && !on_playhead_handle &&
+                mx >= left - 6.0f * s && mx <= right + 6.0f * s) {
+                controller_.beginRevealEdit();
+                selectReveal(true);
+                if (std::abs(mx - left) <= 6.0f * s)
+                    reveal_drag_edge_ = -1;
+                else if (std::abs(mx - right) <= 6.0f * s)
+                    reveal_drag_edge_ = 1;
+                else {
+                    reveal_drag_edge_ = 2;
+                    reveal_drag_origin_x_ = mx;
+                    reveal_drag_origin_start_ = reveal->start;
+                    reveal_drag_origin_end_ = reveal->end;
+                    reveal_drag_seconds_per_pixel_ = getDisplayEndTime() / width;
+                }
+            }
+            if (reveal_drag_edge_ != 0) {
+                if (input.mouse_down[0]) {
+                    auto edited = *reveal;
+                    const float time = std::clamp(xToTime(mx, pos.x, width), 0.0f, sequencer::MAX_SEQUENCER_TIME_SECONDS);
+                    if (reveal_drag_edge_ == 2) {
+                        const float delta = std::clamp((mx - reveal_drag_origin_x_) * reveal_drag_seconds_per_pixel_,
+                                                       -reveal_drag_origin_start_,
+                                                       sequencer::MAX_SEQUENCER_TIME_SECONDS - reveal_drag_origin_end_);
+                        edited.start = reveal_drag_origin_start_ + delta;
+                        edited.end = reveal_drag_origin_end_ + delta;
+                    } else if (reveal_drag_edge_ < 0)
+                        edited.start = std::max(0.0f, std::min(time, edited.end - 0.01f));
+                    else
+                        edited.end = std::min(sequencer::MAX_SEQUENCER_TIME_SECONDS, std::max(time, edited.start + 0.01f));
+                    if (edited.end > edited.start)
+                        if (auto changed = controller_.setRevealClip(edited); !changed)
+                            LOG_WARN("Reveal edit rejected: {}", changed.error().user_message());
+                    selectReveal(true);
                 } else {
-                    last_click_time_ = current_time;
-                    last_clicked_keyframe_ = i;
+                    controller_.endRevealEdit();
+                    reveal_drag_edge_ = 0;
+                }
+                return;
+            }
+        } else {
+            if (reveal_drag_edge_ != 0)
+                controller_.endRevealEdit();
+            reveal_drag_edge_ = 0;
+        }
 
-                    if (input.key_shift && controller_.hasSelection()) {
-                        const size_t first_sel = *controller_.selectedKeyframe();
-                        const size_t lo = std::min(first_sel, i);
-                        const size_t hi = std::max(first_sel, i);
+        if (input.mouse_clicked[0] && mouse_in_panel_y && mouse_in_x &&
+            !hovered_keyframe_ && !on_playhead_handle && document_) {
+            if (const auto* sequence = controller_.plySequence(); sequence && !sequence->frames.empty()) {
+                if (auto* strip = document_->GetElementById("sequence-strip")) {
+                    const auto offset = strip->GetAbsoluteOffset(Rml::BoxArea::Border);
+                    const auto size = strip->GetBox().GetSize(Rml::BoxArea::Border);
+                    const float end = timeToX(sequence->duration(), pos.x, width);
+                    if (my >= cached_panel_y_ + offset.y && my <= cached_panel_y_ + offset.y + size.y &&
+                        mx >= timeToX(0.0f, pos.x, width) && mx <= end) {
+                        selectReveal(false);
+                        ply_sequence_selected_ = true;
                         selected_keyframes_.clear();
-                        for (size_t j = lo; j <= hi; ++j) {
-                            if (!keyframes[j].is_loop_point)
-                                addSelectedKeyframe(selected_keyframes_, keyframes[j].id);
-                        }
-                    } else if (input.key_ctrl) {
-                        const auto id = keyframes[i].id;
-                        if (hasSelectedKeyframe(selected_keyframes_, id))
-                            removeSelectedKeyframe(selected_keyframes_, id);
-                        else
-                            addSelectedKeyframe(selected_keyframes_, id);
-                    } else {
-                        selected_keyframes_.clear();
-                        lfs::core::events::cmd::SequencerSelectKeyframe{.keyframe_index = i}.emit();
-                        dragging_keyframe_ = true;
-                        dragged_keyframe_changed_ = false;
-                        dragged_keyframe_id_ = keyframes[i].id;
-                        drag_start_mouse_x_ = mx;
+                        controller_.deselectKeyframe();
+                        return;
                     }
                 }
             }
         }
 
-        if (input.mouse_clicked[0] && !dragging_keyframe_ &&
+        const float clip_duration = timeline.clipDuration();
+        const float max_pan = sequencer_ui::maxPanOffset(timeline, zoom_level_);
+        const bool scrollbar_visible = max_pan > 0.0f && clip_duration > 0.0f;
+        const float scrollbar_top = track_area_bottom - SCROLLBAR_HEIGHT * s;
+        const bool mouse_in_scrollbar = scrollbar_visible && mouse_in_x &&
+                                        my >= scrollbar_top && my <= track_area_bottom;
+
+        float thumb_left = pos.x;
+        float thumb_right = pos.x;
+        if (scrollbar_visible) {
+            const float thumb_w = (getDisplayEndTime() / clip_duration) * width;
+            thumb_left = pos.x + (pan_offset_ / clip_duration) * width;
+            thumb_right = thumb_left + thumb_w;
+        }
+        const bool mouse_on_thumb = mouse_in_scrollbar && mx >= thumb_left && mx <= thumb_right;
+
+        if (el_timeline_scrollbar_)
+            el_timeline_scrollbar_->SetClass("hot", mouse_in_scrollbar || dragging_scrollbar_);
+
+        if (input.mouse_clicked[0] && !dragging_keyframe_ && !dragging_playhead_ &&
+            mouse_in_scrollbar) {
+            if (mouse_on_thumb) {
+                dragging_scrollbar_ = true;
+                scrollbar_drag_origin_x_ = mx;
+                scrollbar_drag_origin_pan_ = pan_offset_;
+            } else {
+                const float page = getDisplayEndTime();
+                if (mx < thumb_left)
+                    pan_offset_ -= page;
+                else
+                    pan_offset_ += page;
+                clampPanOffset();
+            }
+        }
+        if (dragging_scrollbar_) {
+            if (input.mouse_down[0] && clip_duration > 0.0f && width > 0.0f) {
+                const float dx = mx - scrollbar_drag_origin_x_;
+                pan_offset_ = scrollbar_drag_origin_pan_ + (dx / width) * clip_duration;
+                clampPanOffset();
+            } else {
+                dragging_scrollbar_ = false;
+            }
+        }
+
+        for (size_t i = 0; i < keyframes.size(); ++i) {
+            const bool hovered = hovered_keyframe_.has_value() && *hovered_keyframe_ == i;
+
+            if (hovered && input.mouse_clicked[0] && !on_playhead_handle &&
+                !mouse_in_scrollbar && !dragging_scrollbar_) {
+                const float current_time = input.time;
+
+                if (input.key_shift && controller_.hasSelection()) {
+                    const size_t first_sel = *controller_.selectedKeyframe();
+                    const size_t lo = std::min(first_sel, i);
+                    const size_t hi = std::max(first_sel, i);
+                    selected_keyframes_.clear();
+                    for (size_t j = lo; j <= hi; ++j) {
+                        if (!keyframes[j].is_loop_point)
+                            addSelectedKeyframe(selected_keyframes_, keyframes[j].id);
+                    }
+                    last_clicked_keyframe_id_ = std::nullopt;
+                } else if (input.key_ctrl) {
+                    const auto id = keyframes[i].id;
+                    if (hasSelectedKeyframe(selected_keyframes_, id))
+                        removeSelectedKeyframe(selected_keyframes_, id);
+                    else
+                        addSelectedKeyframe(selected_keyframes_, id);
+                    last_clicked_keyframe_id_ = std::nullopt;
+                } else {
+                    keyframe_double_click_pending_ = last_clicked_keyframe_id_ == keyframes[i].id &&
+                                                     current_time >= last_click_time_ &&
+                                                     (current_time - last_click_time_) < DOUBLE_CLICK_TIME;
+                    keyframe_press_time_ = current_time;
+                    last_clicked_keyframe_id_ = std::nullopt;
+                    selected_keyframes_.clear();
+                    lfs::core::events::cmd::SequencerSelectKeyframe{.keyframe_index = i}.emit();
+                    dragging_keyframe_ = true;
+                    keyframe_drag_started_ = false;
+                    dragged_keyframe_changed_ = false;
+                    dragged_keyframe_id_ = keyframes[i].id;
+                    drag_start_mouse_x_ = mx;
+                    drag_grab_offset_x_ = mx - timeToX(keyframes[i].time, pos.x, width);
+                }
+            }
+        }
+
+        if (input.mouse_clicked[0] && !dragging_keyframe_ && !dragging_scrollbar_ &&
             (on_playhead_handle ||
-             (mouse_in_timeline && !hovered_keyframe_.has_value()))) {
+             mouse_in_ruler ||
+             (mouse_in_timeline && !hovered_keyframe_.has_value() && !mouse_in_scrollbar))) {
             dragging_playhead_ = true;
             controller_.beginScrub();
         }
@@ -479,7 +634,8 @@ namespace lfs::vis {
             if (input.mouse_down[0]) {
                 float time = xToTime(mx, pos.x, width);
                 time = std::clamp(time, 0.0f, timeline.clipDuration());
-                if (ui_state_.snap_to_grid)
+                const bool effective_snap = ui_state_.snap_to_grid != (input.key_ctrl || input.key_super);
+                if (effective_snap)
                     time = snapTime(time);
                 controller_.scrub(time);
             } else {
@@ -490,22 +646,48 @@ namespace lfs::vis {
 
         if (dragging_keyframe_) {
             if (input.mouse_down[0]) {
-                float new_time = xToTime(mx, pos.x, width);
-                new_time = std::max(new_time, MIN_KEYFRAME_SPACING);
-                if (ui_state_.snap_to_grid)
-                    new_time = snapTime(new_time);
-                if (controller_.previewKeyframeTimeById(dragged_keyframe_id_, new_time))
-                    dragged_keyframe_changed_ = true;
+                const float delta_x = mx - drag_start_mouse_x_;
+                if (std::abs(delta_x) >= DRAG_THRESHOLD_PX * s) {
+                    keyframe_drag_started_ = true;
+                    keyframe_double_click_pending_ = false;
+                    last_clicked_keyframe_id_ = std::nullopt;
+                }
+                if (keyframe_drag_started_) {
+                    // Preserve where the diamond was grabbed instead of jumping
+                    // its center to the pointer on the initial click.
+                    float new_time = xToTime(mx - drag_grab_offset_x_, pos.x, width);
+                    new_time = std::max(new_time, MIN_KEYFRAME_SPACING);
+                    const bool effective_snap = ui_state_.snap_to_grid != (input.key_ctrl || input.key_super);
+                    if (effective_snap)
+                        new_time = snapTime(new_time);
+                    if (controller_.previewKeyframeTimeById(dragged_keyframe_id_, new_time))
+                        dragged_keyframe_changed_ = true;
+                }
             } else {
                 if (dragged_keyframe_changed_)
                     controller_.commitKeyframeTimeById(dragged_keyframe_id_);
 
-                if (!dragged_keyframe_changed_ && std::abs(mx - drag_start_mouse_x_) < DRAG_THRESHOLD_PX) {
+                const float press_duration = input.time - keyframe_press_time_;
+                const bool short_click = press_duration >= 0.0f && press_duration < DOUBLE_CLICK_TIME;
+                if (!keyframe_drag_started_ && std::abs(mx - drag_start_mouse_x_) < DRAG_THRESHOLD_PX * s) {
                     if (const auto index = controller_.timeline().findKeyframeIndex(dragged_keyframe_id_); index.has_value()) {
-                        lfs::core::events::cmd::SequencerGoToKeyframe{.keyframe_index = *index}.emit();
+                        if (keyframe_double_click_pending_ && short_click) {
+                            editing_keyframe_time_ = true;
+                            editing_keyframe_index_ = *index;
+                            time_edit_buffer_ = fmt::format("{:.2f}", controller_.timeline().getKeyframe(*index)->time);
+                            last_clicked_keyframe_id_ = std::nullopt;
+                        } else {
+                            lfs::core::events::cmd::SequencerGoToKeyframe{.keyframe_index = *index}.emit();
+                            if (short_click) {
+                                last_clicked_keyframe_id_ = dragged_keyframe_id_;
+                                last_click_time_ = keyframe_press_time_;
+                            }
+                        }
                     }
                 }
                 dragging_keyframe_ = false;
+                keyframe_drag_started_ = false;
+                keyframe_double_click_pending_ = false;
                 const bool emit_keyframe_change = dragged_keyframe_changed_;
                 dragged_keyframe_changed_ = false;
                 dragged_keyframe_id_ = sequencer::INVALID_KEYFRAME_ID;
@@ -522,23 +704,12 @@ namespace lfs::vis {
             else if (auto selected_id = controller_.selectedKeyframeId(); selected_id.has_value())
                 to_delete.push_back(*selected_id);
 
-            for (const auto& keyframe : keyframes) {
-                if (!keyframe.is_loop_point) {
-                    std::erase(to_delete, keyframe.id);
-                    break;
-                }
-            }
-
-            bool removed_any = false;
-            for (const auto id : to_delete)
-                removed_any |= controller_.removeKeyframeById(id);
             for (const auto id : to_delete)
                 removeSelectedKeyframe(selected_keyframes_, id);
-            if (removed_any)
-                lfs::core::events::state::KeyframeListChanged{.count = controller_.timeline().realKeyframeCount()}.emit();
+            controller_.removeKeyframesById(to_delete);
         }
 
-        if (mouse_in_timeline && input.mouse_clicked[1]) {
+        if (mouse_in_timeline && !mouse_in_scrollbar && input.mouse_clicked[1]) {
             context_menu_time_ = std::max(0.0f, xToTime(mx, pos.x, width));
             if (ui_state_.snap_to_grid)
                 context_menu_time_ = snapTime(context_menu_time_);
@@ -554,8 +725,10 @@ namespace lfs::vis {
     void RmlSequencerPanel::handleEasingStripeInteraction(const float timeline_x, const float timeline_width,
                                                           const PanelInputState& input) {
         const float dp = cached_dp_ratio_;
-        const float stripe_y = cached_panel_y_ + cached_height_;
-        const float stripe_h = EASING_STRIPE_HEIGHT * dp;
+        if (!el_easing_stripe_)
+            return;
+        const float stripe_y = cached_panel_y_ + el_easing_stripe_->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        const float stripe_h = el_easing_stripe_->GetOffsetHeight();
         const float mx = input.mouse_x;
         const float my = input.mouse_y;
 
@@ -563,6 +736,7 @@ namespace lfs::vis {
             return;
 
         if (mx < timeline_x || mx > timeline_x + timeline_width ||
+            my < cached_panel_y_ || my > cached_panel_y_ + cached_total_height_ ||
             my < stripe_y || my > stripe_y + stripe_h) {
             return;
         }
@@ -645,6 +819,12 @@ namespace lfs::vis {
         focal_edit_buffer_ = fmt::format("{:.1f}", current_focal_mm);
     }
 
+    void RmlSequencerPanel::setTimelineView(const float zoom, const float pan) {
+        zoom_level_ = std::clamp(zoom, panel_config::MIN_ZOOM, panel_config::MAX_ZOOM);
+        pan_offset_ = pan;
+        clampPanOffset();
+    }
+
     float RmlSequencerPanel::getDisplayEndTime() const {
         return sequencer_ui::displayEndTime(controller_.timeline(), zoom_level_);
     }
@@ -672,7 +852,7 @@ namespace lfs::vis {
     }
 
     float RmlSequencerPanel::snapTime(const float time) const {
-        if (!ui_state_.snap_to_grid || ui_state_.snap_interval <= 0.0f)
+        if (ui_state_.snap_interval <= 0.0f)
             return time;
         return std::round(time / ui_state_.snap_interval) * ui_state_.snap_interval;
     }

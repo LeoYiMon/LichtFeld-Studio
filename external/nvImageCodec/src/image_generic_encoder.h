@@ -26,8 +26,10 @@ namespace nvimgcodec {
 
     class ImageGenericEncoder : public ImageGenericCodec<ImageGenericEncoder, IImageEncoderFactory, IImageEncoder> {
     public:
-        explicit ImageGenericEncoder(
-            ILogger* logger, ICodecRegistry* codec_registry, const nvimgcodecExecutionParams_t* exec_params, const char* options = nullptr)
+        ImageGenericEncoder(ILogger* logger,
+                            ICodecRegistry* codec_registry,
+                            const nvimgcodecExecutionParams_t* exec_params,
+                            const char* options = nullptr)
             : Base(logger, codec_registry, exec_params, options) {}
 
         ~ImageGenericEncoder() override = default;
@@ -47,13 +49,7 @@ namespace nvimgcodec {
             return name;
         };
 
-        static size_t getProcessorCount(ICodec* codec) {
-            return codec->getEncodersNum();
-        }
-
-        static IImageEncoderFactory* getFactory(ICodec* codec, int i) {
-            return codec->getEncoderFactory(i);
-        }
+        static std::vector<IImageEncoderFactory*> getFactories(ICodec* codec) { return codec->getEncoderFactories(); }
 
         static std::string getId(Factory* factory) {
             return factory->getEncoderId();
@@ -72,17 +68,11 @@ namespace nvimgcodec {
             return -1;
         }
 
-        static int getProcessorsNum(ICodec* codec) {
-            return codec->getEncodersNum();
-        }
-
         nvimgcodecProcessingStatus_t canProcessImpl(Entry& sample, ProcessorEntry* processor, int tid) noexcept;
         bool processImpl(Entry& sample, int tid) noexcept;
         bool processBatchImpl(ProcessorEntry& processor) noexcept;
         void sortSamples();
         bool copyToTempBuffers(Entry& sample, int tid);
-
-        const nvimgcodecEncodeParams_t* curr_params_ = nullptr;
     };
 
 } // namespace nvimgcodec

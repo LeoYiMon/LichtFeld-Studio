@@ -80,6 +80,7 @@ namespace lfs::core {
         t.device_ = device;
         t.dtype_ = dtype;
         t.is_view_ = false;
+        t.ensure_state();
         t.state_->capacity = effective_capacity;
         t.state_->logical_size = t.shape_.rank() > 0 ? t.shape_[0] : 0;
         t.state_->stream = stream;
@@ -101,14 +102,12 @@ namespace lfs::core {
         return load(LoadOp::Empty, args);
     }
 
+    Tensor Tensor::empty_pageable_host(TensorShape shape, DataType dtype) {
+        return empty(std::move(shape), Device::CPU, dtype, false);
+    }
+
     Tensor Tensor::empty_unpinned(TensorShape shape, DataType dtype) {
-        LoadArgs args;
-        args.shape = shape;
-        args.device = Device::CPU;
-        args.dtype = dtype;
-        args.use_pinned = false;
-        args.args = std::monostate{};
-        return load(LoadOp::Empty, args);
+        return empty_pageable_host(std::move(shape), dtype);
     }
 
     Tensor Tensor::zeros(TensorShape shape, Device device, DataType dtype) {
@@ -219,11 +218,24 @@ namespace lfs::core {
     }
 
     Tensor Tensor::arange(float start, float end, float step) {
+        return arange(start, end, step, Device::CUDA);
+    }
+
+    Tensor Tensor::arange(float start, float end, float step, Device device) {
         LoadArgs args;
         args.shape = TensorShape{};
-        args.device = Device::CUDA;
+        args.device = device;
         args.dtype = DataType::Float32;
         args.args = std::tuple<float, float, float>{start, end, step};
+        return load(LoadOp::Arange, args);
+    }
+
+    Tensor Tensor::arange(int64_t start, int64_t end, int64_t step, Device device, DataType dtype) {
+        LoadArgs args;
+        args.shape = TensorShape{};
+        args.device = device;
+        args.dtype = dtype;
+        args.args = std::tuple<int64_t, int64_t, int64_t>{start, end, step};
         return load(LoadOp::Arange, args);
     }
 

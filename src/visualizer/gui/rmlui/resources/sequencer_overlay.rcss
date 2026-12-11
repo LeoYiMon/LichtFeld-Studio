@@ -24,7 +24,6 @@ body {
     width: 220dp;
     padding: 10dp;
     border-width: 1dp;
-    border-radius: 6dp;
 }
 
 .popup-title {
@@ -58,11 +57,9 @@ body {
     position: absolute;
     padding: 8dp 8dp;
     border-width: 1dp;
-    border-radius: 6dp;
 }
 
 #pip-preview-window {
-    width: 336dp;
     padding: 4dp;
     pointer-events: none;
 }
@@ -79,8 +76,6 @@ body {
 
 #pip-preview-image {
     display: block;
-    width: 320dp;
-    height: 180dp;
 }
 
 .kf-edit-header {

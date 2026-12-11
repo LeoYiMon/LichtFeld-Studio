@@ -1,15 +1,23 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <limits>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "core/cuda/memory_arena.hpp"
+#include "core/logger.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_event_pool.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
@@ -42,15 +50,25 @@ namespace {
 
     class GateStream {
     public:
-        GateStream() {
+        GateStream() : owns_stream_(true) {
             EXPECT_EQ(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), cudaSuccess);
+            EXPECT_EQ(cudaEventCreateWithFlags(&gate_, cudaEventDisableTiming), cudaSuccess);
+            EXPECT_EQ(cudaStreamCreateWithFlags(&gate_holder_, cudaStreamNonBlocking), cudaSuccess);
+        }
+
+        // Gates an existing stream (nullptr = legacy default stream) without owning it.
+        explicit GateStream(cudaStream_t stream) : stream_(stream), owns_stream_(false) {
             EXPECT_EQ(cudaEventCreateWithFlags(&gate_, cudaEventDisableTiming), cudaSuccess);
             EXPECT_EQ(cudaStreamCreateWithFlags(&gate_holder_, cudaStreamNonBlocking), cudaSuccess);
         }
 
         ~GateStream() {
             release();
-            destroyStreamSafely(stream_);
+            if (owns_stream_) {
+                destroyStreamSafely(stream_);
+            } else {
+                cudaStreamSynchronize(gate_holder_);
+            }
             cudaStreamDestroy(gate_holder_);
             cudaEventDestroy(gate_);
         }
@@ -81,6 +99,7 @@ namespace {
         cudaStream_t stream_ = nullptr;
         cudaStream_t gate_holder_ = nullptr;
         cudaEvent_t gate_ = nullptr;
+        bool owns_stream_ = true;
         std::atomic<bool> released_{false};
     };
 
@@ -106,6 +125,188 @@ protected:
 
     size_t original_cache_limit_ = 0;
 };
+
+TEST_F(TensorMultiStreamTest, DeviceCopyStaysOrderedWithItsNonBlockingStream) {
+    GateStream producer;
+    CUDAStreamGuard guard(producer.get());
+    auto source = Tensor::zeros({1024}, Device::CUDA, DataType::UInt8);
+    auto copied = Tensor::zeros({1024}, Device::CUDA, DataType::UInt8);
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    producer.close();
+    ASSERT_EQ(cudaMemsetAsync(source.data_ptr(), 0x55, source.bytes(), producer.get()), cudaSuccess);
+    ASSERT_EQ(memcpy_ordered(copied.data_ptr(), source.data_ptr(), source.bytes(),
+                             cudaMemcpyDeviceToDevice, producer.get()),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(source.data_ptr(), 0xAA, source.bytes(), producer.get()), cudaSuccess);
+    producer.release();
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    const auto values = copied.to(Device::CPU).to_vector_uint8();
+    for (const auto value : values)
+        ASSERT_EQ(value, 0x55);
+}
+
+TEST_F(TensorMultiStreamTest, MaskedFillWaitsForMaskOnNonBlockingStream) {
+    GateStream producer;
+    auto destination = Tensor::zeros({1024}, Device::CUDA);
+    Tensor mask;
+    {
+        CUDAStreamGuard guard(producer.get());
+        mask = Tensor::zeros({1024}, Device::CUDA, DataType::Bool);
+    }
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(destination.stream()), cudaSuccess);
+
+    producer.close();
+    ASSERT_EQ(cudaMemsetAsync(mask.data_ptr(), 1, mask.bytes(), producer.get()), cudaSuccess);
+    destination.masked_fill_(mask, 2.0f);
+    mask = {};
+    for (int i = 0; i < 100 && cudaStreamQuery(destination.stream()) == cudaErrorNotReady; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(cudaStreamQuery(destination.stream()), cudaErrorNotReady);
+
+    producer.release();
+    ASSERT_EQ(cudaStreamSynchronize(destination.stream()), cudaSuccess);
+    for (const float value : destination.cpu().to_vector())
+        ASSERT_EQ(value, 2.0f);
+}
+
+TEST_F(TensorMultiStreamTest, VectorUploadWaitsForRecycledDestinationStorage) {
+    GateStream producer;
+    CUDAStreamGuard guard(producer.get());
+    ASSERT_NO_FATAL_FAILURE(seedPinnedCache(16 * sizeof(float)));
+    auto previous = Tensor::empty({16}, Device::CUDA);
+    const void* recycled = previous.data_ptr();
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    producer.close();
+    ASSERT_EQ(cudaMemsetAsync(previous.data_ptr(), 0, previous.bytes(), producer.get()), cudaSuccess);
+    previous = {};
+    // Host allocation may synchronize CUDA. Release independently of upload's
+    // return; the contract under test is the copied value, not host latency.
+    std::jthread release([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        producer.release();
+    });
+    const auto uploaded = Tensor::from_vector(std::vector<float>(16, 5.0f), {16}, Device::CUDA);
+    EXPECT_EQ(uploaded.data_ptr(), recycled);
+    release.join();
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    const auto values = uploaded.to(Device::CPU).to_vector();
+    for (const auto value : values)
+        ASSERT_FLOAT_EQ(value, 5.0f);
+}
+
+TEST_F(TensorMultiStreamTest, HostCopyOwnsItsSourceAndFollowsTheSuppliedStream) {
+    for (const bool fallback : {false, true}) {
+        SCOPED_TRACE(fallback);
+        GateStream producer;
+        CUDAStreamGuard guard(producer.get());
+        ASSERT_NO_FATAL_FAILURE(seedPinnedCache(64 * sizeof(float)));
+        auto destination = Tensor::empty({64}, Device::CUDA);
+        ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+        PinnedMemoryAllocator::instance().set_force_fallback_for_testing(fallback);
+        producer.close();
+        ASSERT_EQ(cudaMemsetAsync(destination.data_ptr(), 0, destination.bytes(), producer.get()), cudaSuccess);
+        std::jthread release([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            producer.release();
+        });
+        {
+            std::vector<float> source(64, 5.0f);
+            ASSERT_EQ(memcpy_ordered(destination.data_ptr(), source.data(), destination.bytes(),
+                                     cudaMemcpyHostToDevice, producer.get()),
+                      cudaSuccess);
+            std::fill(source.begin(), source.end(), -7.0f);
+        }
+        release.join();
+        ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+        for (const float value : destination.cpu().to_vector())
+            EXPECT_FLOAT_EQ(value, 5.0f);
+        PinnedMemoryAllocator::instance().set_force_fallback_for_testing(false);
+    }
+}
+
+TEST_F(TensorMultiStreamTest, DefaultMutationsFollowTheTensorHomeStream) {
+    for (const int operation : {0, 1, 2, 3}) {
+        SCOPED_TRACE(operation);
+        GateStream producer;
+        CUDAStreamGuard guard(producer.get());
+        ASSERT_NO_FATAL_FAILURE(seedPinnedCache(64 * sizeof(float)));
+        auto destination = Tensor::empty({64}, Device::CUDA);
+        auto source = Tensor::from_vector(std::vector<float>(64, 5.0f), {64}, Device::CPU);
+        ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+        producer.close();
+        ASSERT_EQ(cudaMemsetAsync(destination.data_ptr(), 0xFF, destination.bytes(), producer.get()), cudaSuccess);
+        std::jthread release([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            producer.release();
+        });
+        switch (operation) {
+        case 0: destination.zero_(); break;
+        case 1: destination.fill_(5.0f); break;
+        case 2:
+            destination.copy_from(source);
+            source.fill_(-7.0f);
+            break;
+        case 3: destination.fill_(-0.0f); break;
+        }
+        release.join();
+        ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+        for (const float value : destination.cpu().to_vector()) {
+            EXPECT_FLOAT_EQ(value, operation == 1 || operation == 2 ? 5.0f : 0.0f);
+            if (operation == 3)
+                EXPECT_TRUE(std::signbit(value));
+        }
+    }
+}
+
+TEST_F(TensorMultiStreamTest, TemporaryHostCopyRejectsCaptureWithoutInvalidatingIt) {
+    GateStream producer;
+    CUDAStreamGuard guard(producer.get());
+    auto destination = Tensor::empty({1}, Device::CUDA);
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(producer.get(), cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    const float value = 5.0f;
+    EXPECT_EQ(memcpy_ordered(destination.data_ptr(), &value, sizeof(value),
+                             cudaMemcpyHostToDevice, producer.get()),
+              cudaErrorStreamCaptureUnsupported);
+    cudaGraph_t graph = nullptr;
+    EXPECT_EQ(cudaStreamEndCapture(producer.get(), &graph), cudaSuccess);
+    if (graph)
+        EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+}
+
+TEST_F(TensorMultiStreamTest, StackBooleanUploadFollowsTheTensorHomeStream) {
+    GateStream producer;
+    CUDAStreamGuard guard(producer.get());
+    ASSERT_NO_FATAL_FAILURE(seedPinnedCache(1));
+    auto flags = Tensor::empty({8}, Device::CUDA, DataType::Bool);
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    producer.close();
+    ASSERT_EQ(cudaMemsetAsync(flags.data_ptr(), 0, flags.bytes(), producer.get()), cudaSuccess);
+    std::jthread release([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        producer.release();
+    });
+    flags.set_bool({3}, true);
+    release.join();
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    const auto host = flags.cpu();
+    for (size_t index = 0; index < 8; ++index)
+        EXPECT_EQ(host.get_bool({index}), index == 3);
+}
+
+TEST_F(TensorMultiStreamTest, DefaultFillPreservesFloatStorageBits) {
+    GateStream producer;
+    CUDAStreamGuard guard(producer.get());
+    auto destination = Tensor::empty({8}, Device::CUDA);
+    for (const float value : {-0.0f, std::numeric_limits<float>::denorm_min(),
+                              -std::numeric_limits<float>::denorm_min()}) {
+        destination.fill_(value);
+        const auto values = destination.cpu().to_vector();
+        for (const float actual : values)
+            EXPECT_EQ(std::bit_cast<uint32_t>(actual), std::bit_cast<uint32_t>(value));
+    }
+}
 
 TEST_F(TensorMultiStreamTest, SlabSameStreamReuseIsImmediateAndStealFree) {
     cudaStream_t stream;
@@ -249,6 +450,91 @@ TEST_F(TensorMultiStreamTest, RecordStreamBridgesReaderIntoFree) {
     destroyStreamSafely(owner);
 }
 
+// A non-blocking home stream never synchronizes with the legacy stream
+// implicitly, so only the free-time bridge orders the recycled block after a
+// pending legacy-stream reader. Catches a free path that skips null extras.
+TEST_F(TensorMultiStreamTest, RecordStreamBridgesLegacyStreamReaderIntoFree) {
+    GateStream reader(nullptr);
+    cudaStream_t owner;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&owner, cudaStreamNonBlocking), cudaSuccess);
+
+    auto& pool = CudaMemoryPool::instance();
+
+    void* block = pool.allocate(SLAB_BYTES, owner);
+    ASSERT_NE(block, nullptr);
+    ASSERT_EQ(cudaMemsetAsync(block, 0xCC, SLAB_BYTES, owner), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(owner), cudaSuccess);
+
+    void* staging = nullptr;
+    ASSERT_EQ(cudaMalloc(&staging, SLAB_BYTES), cudaSuccess);
+
+    reader.close();
+    ASSERT_EQ(cudaMemcpyAsync(staging, block, SLAB_BYTES, cudaMemcpyDeviceToDevice, nullptr), cudaSuccess);
+    pool.record_stream(block, nullptr);
+    pool.deallocate(block, owner);
+
+    void* reused = pool.allocate(SLAB_BYTES, owner);
+    ASSERT_EQ(reused, block);
+    ASSERT_EQ(cudaMemsetAsync(reused, 0xDD, SLAB_BYTES, owner), cudaSuccess);
+    for (int i = 0; i < 100 && cudaStreamQuery(owner) == cudaErrorNotReady; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(cudaStreamQuery(owner), cudaErrorNotReady)
+        << "home stream reused the block before the legacy-stream reader finished";
+
+    reader.release();
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(owner), cudaSuccess);
+
+    std::vector<unsigned char> readback(SLAB_BYTES, 0);
+    ASSERT_EQ(cudaMemcpy(readback.data(), staging, SLAB_BYTES, cudaMemcpyDeviceToHost), cudaSuccess);
+    for (size_t i = 0; i < SLAB_BYTES; i += 4096) {
+        ASSERT_EQ(readback[i], 0xCC) << "legacy-stream reader saw overwrite from recycled block at offset " << i;
+    }
+
+    pool.deallocate(reused, owner);
+    cudaFree(staging);
+    destroyStreamSafely(owner);
+}
+
+// Catches a dependency wait that treats the legacy stream as "nothing to wait
+// for": the non-blocking consumer would read before the gated producer wrote.
+TEST_F(TensorMultiStreamTest, WaitForCUDAStreamOrdersLegacyStreamProducer) {
+    GateStream producer(nullptr);
+    cudaStream_t consumer;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&consumer, cudaStreamNonBlocking), cudaSuccess);
+
+    void* buffer = nullptr;
+    void* staging = nullptr;
+    ASSERT_EQ(cudaMalloc(&buffer, SLAB_BYTES), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&staging, SLAB_BYTES), cudaSuccess);
+    ASSERT_EQ(cudaMemset(buffer, 0x00, SLAB_BYTES), cudaSuccess);
+
+    producer.close();
+    ASSERT_EQ(cudaMemsetAsync(buffer, 0xAB, SLAB_BYTES, nullptr), cudaSuccess);
+    waitForCUDAStream(consumer, nullptr);
+    ASSERT_EQ(cudaMemcpyAsync(staging, buffer, SLAB_BYTES, cudaMemcpyDeviceToDevice, consumer), cudaSuccess);
+    for (int i = 0; i < 100 && cudaStreamQuery(consumer) == cudaErrorNotReady; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(cudaStreamQuery(consumer), cudaErrorNotReady)
+        << "consumer ran before the legacy-stream producer finished";
+
+    producer.release();
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(consumer), cudaSuccess);
+
+    std::vector<unsigned char> readback(SLAB_BYTES, 0);
+    ASSERT_EQ(cudaMemcpy(readback.data(), staging, SLAB_BYTES, cudaMemcpyDeviceToHost), cudaSuccess);
+    for (size_t i = 0; i < SLAB_BYTES; i += 4096) {
+        ASSERT_EQ(readback[i], 0xAB) << "consumer read stale data at offset " << i;
+    }
+
+    cudaFree(staging);
+    cudaFree(buffer);
+    ASSERT_EQ(cudaStreamDestroy(consumer), cudaSuccess);
+}
+
 TEST_F(TensorMultiStreamTest, PinnedBlockReusedOnlyAfterAllStreamsDone) {
     GateStream h2d_stream;
     cudaStream_t d2h_stream;
@@ -264,12 +550,15 @@ TEST_F(TensorMultiStreamTest, PinnedBlockReusedOnlyAfterAllStreamsDone) {
     void* device_buffer = nullptr;
     ASSERT_EQ(cudaMalloc(&device_buffer, kBytes), cudaSuccess);
 
-    h2d_stream.close();
-    ASSERT_EQ(cudaMemcpyAsync(device_buffer, host_block, kBytes, cudaMemcpyHostToDevice, h2d_stream.get()),
-              cudaSuccess);
+    // Finish the earlier D2H use before gating H2D. Opposite transfers on the
+    // same buffers may serialize, making a D2H wait depend on the closed gate.
+    ASSERT_EQ(cudaMemsetAsync(device_buffer, 0, kBytes, d2h_stream), cudaSuccess);
     ASSERT_EQ(cudaMemcpyAsync(host_block, device_buffer, kBytes, cudaMemcpyDeviceToHost, d2h_stream),
               cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(d2h_stream), cudaSuccess);
+    h2d_stream.close();
+    ASSERT_EQ(cudaMemcpyAsync(device_buffer, host_block, kBytes, cudaMemcpyHostToDevice, h2d_stream.get()),
+              cudaSuccess);
 
     pinned.record_stream(host_block, h2d_stream.get());
     pinned.deallocate(host_block, d2h_stream);
@@ -297,6 +586,8 @@ TEST_F(TensorMultiStreamTest, PinnedFallbackUsesMatchingDeallocator) {
     auto& pinned = PinnedMemoryAllocator::instance();
     pinned.empty_cache();
     pinned.reset_stats();
+    // Other users of the process-wide allocator (image codecs) may hold live blocks.
+    const size_t live_before = pinned.get_stats().allocated_bytes;
     pinned.set_force_fallback_for_testing(true);
 
     constexpr size_t kBytes = 64 * 1024;
@@ -309,7 +600,7 @@ TEST_F(TensorMultiStreamTest, PinnedFallbackUsesMatchingDeallocator) {
     pinned.deallocate(ptr);
 
     const auto stats = pinned.get_stats();
-    EXPECT_EQ(stats.allocated_bytes, 0u);
+    EXPECT_EQ(stats.allocated_bytes, live_before);
     EXPECT_EQ(stats.cached_bytes, 0u);
     EXPECT_EQ(stats.malloc_fallback_allocs, 1u);
     EXPECT_EQ(stats.malloc_fallback_frees, 1u);
@@ -364,6 +655,8 @@ TEST_F(TensorMultiStreamTest, PinnedCacheDoesNotRetainBlockLargerThanBudget) {
     auto& pinned = PinnedMemoryAllocator::instance();
     pinned.empty_cache();
     pinned.reset_stats();
+    // Other users of the process-wide allocator (image codecs) may hold live blocks.
+    const size_t live_before = pinned.get_stats().allocated_bytes;
     pinned.set_cache_limit_for_testing(512 * 1024);
 
     void* ptr = pinned.allocate(1 * 1024 * 1024);
@@ -371,7 +664,7 @@ TEST_F(TensorMultiStreamTest, PinnedCacheDoesNotRetainBlockLargerThanBudget) {
     pinned.deallocate(ptr);
 
     const auto stats = pinned.get_stats();
-    EXPECT_EQ(stats.allocated_bytes, 0u);
+    EXPECT_EQ(stats.allocated_bytes, live_before);
     EXPECT_EQ(stats.cached_bytes, 0u);
     EXPECT_EQ(stats.evicted_blocks, 1u);
     EXPECT_EQ(stats.evicted_bytes, 1 * 1024 * 1024u);
@@ -460,7 +753,7 @@ TEST_F(TensorMultiStreamTest, ExplicitD2HTransferGuardsDroppedPinnedDestination)
     EXPECT_EQ(reused_after_completion.data_ptr(), destination_ptr);
 }
 
-TEST_F(TensorMultiStreamTest, ExplicitH2DViewMoveAssignmentGuardsDroppedPinnedSource) {
+TEST_F(TensorMultiStreamTest, ExplicitH2DViewCopyFromSurvivesDroppedPinnedSource) {
     auto& pinned = PinnedMemoryAllocator::instance();
     pinned.empty_cache();
     pinned.reset_stats();
@@ -475,20 +768,20 @@ TEST_F(TensorMultiStreamTest, ExplicitH2DViewMoveAssignmentGuardsDroppedPinnedSo
     destination_view.set_stream(transfer.get());
     transfer.close();
 
-    void* source_ptr = nullptr;
     {
         auto source = Tensor::full({kElements}, 3.0f, Device::CPU);
-        source_ptr = source.data_ptr();
         ASSERT_EQ(source.shape(), destination_view.shape());
         ASSERT_FLOAT_EQ(source.ptr<float>()[0], 3.0f);
-        destination_view = std::move(source);
+        destination_view.copy_from(source);
         EXPECT_EQ(destination_view.device(), Device::CUDA);
         EXPECT_TRUE(destination_view.is_view());
+        // copy_from owns its staging; the caller can overwrite and release the source.
+        source.fill_(-7.0f);
     }
 
     auto replacement = Tensor::empty({kElements}, Device::CPU);
     ASSERT_NE(replacement.data_ptr(), nullptr);
-    EXPECT_NE(replacement.data_ptr(), source_ptr);
+    replacement.fill_(-11.0f); // Reuse of the original source block is valid.
 
     transfer.release();
     ASSERT_EQ(cudaStreamSynchronize(transfer.get()), cudaSuccess);
@@ -501,7 +794,7 @@ TEST_F(TensorMultiStreamTest, ExplicitH2DViewMoveAssignmentGuardsDroppedPinnedSo
     EXPECT_FLOAT_EQ(values.back(), 0.0f);
 }
 
-TEST_F(TensorMultiStreamTest, ExplicitD2HViewAssignmentGuardsDroppedPinnedDestination) {
+TEST_F(TensorMultiStreamTest, ExplicitD2HViewCopyFromGuardsDroppedPinnedDestination) {
     auto& pinned = PinnedMemoryAllocator::instance();
     pinned.empty_cache();
     pinned.reset_stats();
@@ -520,7 +813,7 @@ TEST_F(TensorMultiStreamTest, ExplicitD2HViewAssignmentGuardsDroppedPinnedDestin
         auto destination_view = destination.slice(0, 0, kElements);
         destination_view.set_stream(transfer.get());
         transfer.close();
-        destination_view = source;
+        destination_view.copy_from(source);
     }
 
     auto replacement = Tensor::empty({kElements}, Device::CPU);
@@ -769,4 +1062,29 @@ TEST_F(TensorMultiStreamTest, DLPackExportBridgesHomeStreamOntoConsumer) {
     pool.deallocate(buffer, producer.get());
     ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
     destroyStreamSafely(consumer);
+}
+
+// Catches stream use recorded on a zero-byte CUDA tensor reaching the pool with the
+// tensor's static owner sentinel; autosave cloned such tensors and logged a missed
+// allocation. The subprocess keeps the pool's once-per-process warning observable.
+TEST_F(TensorMultiStreamTest, ZeroByteCudaTensorRecordsNoPoolUse) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            std::atomic<bool> missed{false};
+            const auto token = Logger::get().add_log_handler(
+                [&missed](const LogLevel level, const SourceSite&, const std::string_view message) {
+                    if (level == LogLevel::Warn && message.find("record_stream missed") != std::string_view::npos)
+                        missed = true;
+                });
+            cudaStream_t stream = nullptr;
+            if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess)
+                std::_Exit(4);
+            const Tensor empty = Tensor::empty({0}, Device::CUDA, DataType::Float32);
+            empty.sync_to_stream(stream);
+            empty.record_stream(stream);
+            Logger::get().remove_log_handler(token);
+            std::_Exit(missed ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
 }

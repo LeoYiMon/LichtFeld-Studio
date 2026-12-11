@@ -30,6 +30,7 @@ namespace nvimgcodec {
 
     class ImageEncoder : public IImageEncoder {
     public:
+        // Throws if the plugin fails to create the encoder.
         ImageEncoder(const nvimgcodecEncoderDesc_t* desc, const nvimgcodecExecutionParams_t* exec_params, const char* options);
         ~ImageEncoder() override;
         nvimgcodecBackendKind_t getBackendKind() const override;
@@ -42,7 +43,7 @@ namespace nvimgcodec {
 
     private:
         const nvimgcodecEncoderDesc_t* encoder_desc_;
-        nvimgcodecEncoder_t encoder_;
+        nvimgcodecEncoder_t encoder_ = nullptr;
     };
 
 } // namespace nvimgcodec

@@ -42,23 +42,34 @@ namespace lfs::vis {
             std::optional<bool> restore_equirectangular;
         };
 
-        [[nodiscard]] std::optional<glm::ivec2> gtContentDimensions() const;
-        [[nodiscard]] const std::optional<GTComparisonContext>& gtContext() const { return gt_context_; }
         [[nodiscard]] bool isActive(const RenderSettings& settings) const;
         [[nodiscard]] bool isGTComparisonActive(const RenderSettings& settings) const;
         [[nodiscard]] bool isIndependentDualActive(const RenderSettings& settings) const;
         [[nodiscard]] std::optional<std::array<SplitViewPanelLayout, 2>>
         panelLayouts(const RenderSettings& settings, int total_width) const;
-        [[nodiscard]] std::optional<int> dividerPixel(const RenderSettings& settings, int total_width) const;
 
         [[nodiscard]] ModeChangeResult toggleMode(RenderSettings& settings,
                                                   SplitViewMode target_mode,
                                                   const Viewport* primary_viewport = nullptr);
+        [[nodiscard]] ModeChangeResult setMode(RenderSettings& settings,
+                                               SplitViewMode target_mode,
+                                               const Viewport* primary_viewport = nullptr);
+        [[nodiscard]] ModeChangeResult setNodeComparisonNodes(RenderSettings& settings,
+                                                              SceneManager* scene_manager,
+                                                              std::optional<int32_t> left_node_id,
+                                                              std::optional<int32_t> right_node_id,
+                                                              bool enter_comparison = true);
+        [[nodiscard]] ModeChangeResult setNodeComparisonNode(RenderSettings& settings,
+                                                             SceneManager* scene_manager,
+                                                             SplitViewPanelId panel,
+                                                             std::optional<int32_t> node_id,
+                                                             bool enter_comparison = true);
         [[nodiscard]] ModeChangeResult handleSceneLoaded(RenderSettings& settings);
         [[nodiscard]] ModeChangeResult handleSceneCleared(RenderSettings& settings);
-        [[nodiscard]] ModeChangeResult handlePLYRemoved(RenderSettings& settings, SceneManager* scene_manager);
+        [[nodiscard]] ModeChangeResult handleComparableNodesChanged(RenderSettings& settings, SceneManager* scene_manager);
         void advanceSplitOffset(RenderSettings& settings);
         [[nodiscard]] SplitViewInfo getInfo() const;
+        [[nodiscard]] std::optional<SplitViewInfo> getInfoIfChanged(std::uint64_t& generation) const;
         // Focused panel and the secondary viewport are main-thread-owned state used by
         // input, frame planning, and rendering on the UI thread. Only current_info_ is
         // mutex-protected because it is read from UI/status-bar code outside that path.
@@ -84,6 +95,7 @@ namespace lfs::vis {
 
         mutable std::mutex info_mutex_;
         SplitViewInfo current_info_;
+        std::uint64_t info_generation_ = 0;
         std::optional<GTComparisonContext> gt_context_;
         bool pre_gt_equirectangular_ = false;
         bool pre_gt_show_camera_frustums_ = false;

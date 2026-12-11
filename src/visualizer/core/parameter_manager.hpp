@@ -4,23 +4,33 @@
 
 #pragma once
 
+#include "core/error.hpp"
 #include "core/export.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
+#include "io/project_chapters.hpp"
 #include <atomic>
 #include <expected>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
+
+namespace lfs::core {
+    class Scene;
+}
 
 namespace lfs::vis {
 
-    // Session defaults come from the most recent explicit parameter source, current params are user-editable.
+    // Session defaults come from the most recent explicit source (CLI, JSON, checkpoint/import); current params are user-editable.
     class LFS_VIS_API ParameterManager {
     public:
         std::expected<void, std::string> ensureLoaded();
 
         [[nodiscard]] lfs::core::param::OptimizationParameters& getCurrentParams(std::string_view strategy);
         [[nodiscard]] const lfs::core::param::OptimizationParameters& getCurrentParams(std::string_view strategy) const;
+        [[nodiscard]] lfs::core::param::OptimizationParameters copySessionParams(std::string_view strategy = {});
 
         [[nodiscard]] lfs::core::param::DatasetConfig& getDatasetConfig() { return dataset_config_; }
         [[nodiscard]] const lfs::core::param::DatasetConfig& getDatasetConfig() const { return dataset_config_; }
@@ -30,15 +40,18 @@ namespace lfs::vis {
 
         // Restore built-in defaults and clear cached dataset configuration.
         void clearSession();
+        void restoreActiveParamsIfUnchanged(std::uint64_t serial, const lfs::core::param::OptimizationParameters& accepted);
 
         // Set or replace session defaults from explicit params.
         void setSessionDefaults(const lfs::core::param::TrainingParameters& params);
 
         // Set current params (e.g., from loaded checkpoint)
-        void setCurrentParams(const lfs::core::param::OptimizationParameters& params);
 
         // Import params: overwrites both session and current for active strategy
         void importParams(const lfs::core::param::OptimizationParameters& params);
+
+        // Import editable configuration, preserving loaded dataset paths and omitted fields.
+        std::expected<void, lfs::Error> importConfigFile(const std::filesystem::path& path, bool import_dataset = true, bool temporal_training = false);
 
         // Import a fully resolved training configuration (e.g., checkpoint restore).
         void importTrainingParams(const lfs::core::param::TrainingParameters& params);
@@ -49,7 +62,9 @@ namespace lfs::vis {
         [[nodiscard]] lfs::core::param::OptimizationParameters& getActiveParams();
         [[nodiscard]] const lfs::core::param::OptimizationParameters& getActiveParams() const;
 
-        void autoScaleSteps(size_t image_count);
+        void bindTrainingDataset(const core::param::DatasetConfig& dataset, bool temporal, bool restoring_project = false);
+        [[nodiscard]] bool temporalAutoManual() const;
+        void autoScaleSteps(size_t image_count, const core::Scene* temporal_scene = nullptr, bool resume_manual = false);
 
         [[nodiscard]] lfs::core::param::TrainingParameters createForDataset(
             const std::filesystem::path& data_path,
@@ -57,8 +72,34 @@ namespace lfs::vis {
 
         [[nodiscard]] bool isLoaded() const { return loaded_; }
 
-        void markDirty() { dirty_.store(true, std::memory_order_release); }
+        [[nodiscard]] lfs::Result<lfs::io::project::ParameterManagerSnapshot>
+        capturePendingProjectState() const;
+        [[nodiscard]] static lfs::Result<void>
+        validatePendingProjectState(
+            const lfs::io::project::ParameterManagerSnapshot& snapshot);
+        // Restores only ParameterManager's role-qualified next-run/session
+        // values. It deliberately has no TrainerManager dependency and cannot
+        // alter an active trainer.
+        lfs::Result<void> restorePendingProjectState(
+            const lfs::io::project::ParameterManagerSnapshot& snapshot);
+        // Phase-B install for a snapshot already accepted by
+        // validatePendingProjectState during transactional project-open Phase A.
+        void installValidatedPendingProjectState(
+            const lfs::io::project::ParameterManagerSnapshot& snapshot);
+
+        void markDirty() {
+            dirty_serial_.fetch_add(1, std::memory_order_acq_rel);
+            dirty_.store(true, std::memory_order_release);
+        }
+        [[nodiscard]] bool isDirty() const { return dirty_.load(std::memory_order_acquire); }
         bool consumeDirty() { return dirty_.exchange(false, std::memory_order_acq_rel); }
+        [[nodiscard]] std::uint64_t dirtySerial() const {
+            return dirty_serial_.load(std::memory_order_acquire);
+        }
+        void clearDirtyIfUnchanged(const std::uint64_t serial) {
+            if (dirty_serial_.load(std::memory_order_acquire) == serial)
+                dirty_.store(false, std::memory_order_release);
+        }
 
         [[nodiscard]] lfs::core::param::OptimizationParameters copyActiveParams() const {
             std::lock_guard lock(params_mutex_);
@@ -66,14 +107,30 @@ namespace lfs::vis {
         }
 
         template <typename F>
-        void modifyActiveParams(F&& fn) {
+        void modifyActiveParams(F&& fn, std::optional<std::string_view> manual_temporal_strategy = std::nullopt) {
             std::lock_guard lock(params_mutex_);
+            lfs::io::project::TemporalAutoState* state = nullptr;
+            std::optional<nlohmann::json> source;
+            if (manual_temporal_strategy) {
+                state = &temporal_auto_[temporalRoleIndex(*manual_temporal_strategy)];
+                if (!state->source)
+                    source = core::param::capture_step_schedule(getCurrentParams(*manual_temporal_strategy));
+            }
             fn(getActiveParams());
-            dirty_.store(true, std::memory_order_release);
+            if (state) {
+                if (source)
+                    state->source = std::move(source);
+                state->manual = true;
+            }
+            markDirty();
         }
 
     private:
+        static size_t temporalRoleIndex(std::string_view strategy);
+        lfs::io::project::TemporalAutoStates temporal_auto_;
+        std::filesystem::path temporal_auto_dataset_;
         bool loaded_ = false;
+        std::optional<std::string> cli_step_locked_strategy_;
         std::string active_strategy_ = std::string(lfs::core::param::kStrategyMRNF);
 
         // Session defaults
@@ -86,11 +143,31 @@ namespace lfs::vis {
         lfs::core::param::OptimizationParameters mrnf_current_;
         lfs::core::param::OptimizationParameters igs_current_;
 
+        // Logical REFS bindings are part of each role, not derivable from
+        // the path-bearing runtime parameter structs. Keep them alongside
+        // the live slots so a training safe-point can preserve inactive
+        // sessions without consulting serialized PRMS.
+        lfs::io::project::ParameterManagerSnapshot::
+            ReferenceBindings mcmc_session_references_;
+        lfs::io::project::ParameterManagerSnapshot::
+            ReferenceBindings mrnf_session_references_;
+        lfs::io::project::ParameterManagerSnapshot::
+            ReferenceBindings igs_session_references_;
+        lfs::io::project::ParameterManagerSnapshot::
+            ReferenceBindings mcmc_current_references_;
+        lfs::io::project::ParameterManagerSnapshot::
+            ReferenceBindings mrnf_current_references_;
+        lfs::io::project::ParameterManagerSnapshot::
+            ReferenceBindings igs_current_references_;
+
         // Dataset config (CLI overrides JSON defaults)
         lfs::core::param::DatasetConfig dataset_config_;
+        lfs::core::param::ServerConfig server_config_;
+        std::vector<lfs::core::param::OutputFormat> export_formats_;
 
         mutable std::mutex params_mutex_;
         std::atomic<bool> dirty_{false};
+        std::atomic<std::uint64_t> dirty_serial_{0};
     };
 
 } // namespace lfs::vis

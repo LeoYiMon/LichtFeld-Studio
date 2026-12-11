@@ -6,12 +6,14 @@
 #include "core/bhatt_lod.hpp"
 #include "core/logger.hpp"
 #include "core/mapped_file.hpp"
+#include "core/native_fs.hpp"
 #include "core/octree_lod.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "formats/rad.hpp"
 #include "formats/rad_dequant_math.hpp"
+#include "io/temporal_ply.hpp"
 
 #include <tbb/blocked_range.h>
 #include <tbb/enumerable_thread_specific.h>
@@ -123,6 +125,7 @@ namespace lfs::io {
                 std::uint32_t offset;
             };
             std::vector<FloatProp> float_props;
+            TemporalPlySignature temporal_signature;
             bool in_vertex_element = false;
             bool seen_vertex_element = false;
             bool little_endian = false;
@@ -175,6 +178,7 @@ namespace lfs::io {
                     }
                     const std::string_view type = line.substr(type_start, type_end - type_start);
                     const std::string_view name = line.substr(type_end + 1);
+                    temporal_signature.observe(name);
                     const std::size_t type_size = ply_type_size(type);
                     if (type_size == 0) {
                         return std::unexpected(std::format("unsupported property type '{}'", type));
@@ -191,6 +195,9 @@ namespace lfs::io {
             }
             if (!seen_vertex_element) {
                 return std::unexpected("PLY file has no vertex element");
+            }
+            if (temporal_signature.is_temporal()) {
+                return std::unexpected("RAD cannot represent temporal PLY motion");
             }
             layout.stride = offset;
 
@@ -329,7 +336,7 @@ namespace lfs::io {
                     return;
                 }
                 std::error_code ec;
-                std::filesystem::remove_all(path, ec);
+                lfs::core::native_fs::remove_all(path, ec);
                 if (ec) {
                     LOG_WARN("ply_to_rad_lod: failed to remove temp dir {}: {}",
                              lfs::core::path_to_utf8(path), ec.message());
@@ -370,7 +377,7 @@ namespace lfs::io {
             const std::string pid_prefix = legacy_name + ".";
 
             std::error_code ec;
-            std::filesystem::directory_iterator it(parent, ec);
+            std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(parent), ec);
             if (ec) {
                 return;
             }
@@ -390,11 +397,11 @@ namespace lfs::io {
                 }
                 if (stale) {
                     LOG_INFO("ply_to_rad_lod: removing stale temp dir {}",
-                             lfs::core::path_to_utf8(entry.path()));
-                    std::filesystem::remove_all(entry.path(), ec);
+                             lfs::core::path_to_utf8(lfs::core::native_fs::entry_path(parent, entry.path())));
+                    lfs::core::native_fs::remove_all(entry.path(), ec);
                     if (ec) {
                         LOG_WARN("ply_to_rad_lod: failed to remove stale temp dir {}: {}",
-                                 lfs::core::path_to_utf8(entry.path()), ec.message());
+                                 lfs::core::path_to_utf8(lfs::core::native_fs::entry_path(parent, entry.path())), ec.message());
                     }
                 }
             }
@@ -624,7 +631,7 @@ namespace lfs::io {
 
         [[nodiscard]] bool write_bucket_nodes(const std::filesystem::path& path, const BucketNodes& nodes,
                                               const int rest_coeffs) {
-            FilePtr f(std::fopen(path.string().c_str(), "wb"));
+            FilePtr f(lfs::core::open_file(path, "wb"));
             if (!f) {
                 return false;
             }
@@ -994,7 +1001,7 @@ namespace lfs::io {
                 return static_cast<std::size_t>(status.ullAvailPhys);
             }
 #else
-            std::ifstream meminfo("/proc/meminfo");
+            std::ifstream meminfo(lfs::core::native_fs::native_path("/proc/meminfo"));
             std::string line;
             while (std::getline(meminfo, line)) {
                 if (line.starts_with("MemAvailable:")) {
@@ -1093,7 +1100,7 @@ namespace lfs::io {
                             std::format(".{}.lodtmp.{}", stem_utf8, current_pid());
             }
             std::error_code ec;
-            std::filesystem::create_directories(temp_root, ec);
+            lfs::core::native_fs::create_directories(temp_root, ec);
             if (ec) {
                 return make_error(ErrorCode::WRITE_FAILURE,
                                   std::format("Failed to create temp dir: {}", ec.message()),
@@ -1286,7 +1293,7 @@ namespace lfs::io {
             std::vector<FilePtr> bucket_files(bucket_count);
             std::vector<std::mutex> bucket_mutexes(bucket_count);
             for (std::size_t b = 0; b < bucket_count; ++b) {
-                bucket_files[b].reset(std::fopen(bucket_records_path(b).string().c_str(), "wb"));
+                bucket_files[b].reset(lfs::core::open_file(bucket_records_path(b), "wb"));
                 if (!bucket_files[b]) {
                     return make_error(ErrorCode::WRITE_FAILURE,
                                       std::format("Failed to create bucket file: {}", std::strerror(errno)),
@@ -1465,7 +1472,7 @@ namespace lfs::io {
                     {
                         const std::size_t packed_record_bytes = scatter_record_bytes(record_floats);
                         std::vector<std::uint8_t> packed(count * packed_record_bytes);
-                        FilePtr f(std::fopen(bucket_records_path(b).string().c_str(), "rb"));
+                        FilePtr f(lfs::core::open_file(bucket_records_path(b), "rb"));
                         if (!f || !read_exact(f.get(), packed.data(), packed.size())) {
                             fail(std::format("failed to read bucket records {}: {}", b, std::strerror(errno)));
                             return;
@@ -1481,7 +1488,7 @@ namespace lfs::io {
                         }
                     }
                     std::error_code ec;
-                    std::filesystem::remove(bucket_records_path(b), ec);
+                    lfs::core::native_fs::remove(bucket_records_path(b), ec);
 
                     BucketNodes nodes;
                     if (count == 1) {
@@ -1725,7 +1732,9 @@ namespace lfs::io {
 
         RadStreamWriter writer(output_path, total_nodes, layout.sh_degree, true,
                                options.compression_level, /*emit_meta_sidecar=*/true,
-                               static_cast<std::uint32_t>(output_chunk_splats));
+                               static_cast<std::uint32_t>(output_chunk_splats),
+                               RadGpuQuantization::Auto,
+                               options.provenance);
         if (auto ok = writer.open(); !ok) {
             return make_error(ErrorCode::WRITE_FAILURE, ok.error(), output_path);
         }
@@ -1783,7 +1792,7 @@ namespace lfs::io {
         // local level order, so each file is read front to back.
         std::vector<FilePtr> node_files(bucket_count);
         for (std::size_t b = 0; b < bucket_count; ++b) {
-            node_files[b].reset(std::fopen(bucket_nodes_path(b).string().c_str(), "rb"));
+            node_files[b].reset(lfs::core::open_file(bucket_nodes_path(b), "rb"));
             std::uint64_t n = 0;
             if (!node_files[b] || !read_exact(node_files[b].get(), &n, sizeof(n)) ||
                 n != summaries[b].node_count) {
@@ -1857,7 +1866,7 @@ namespace lfs::io {
         node_files.clear();
         for (std::size_t b = 0; b < bucket_count; ++b) {
             std::error_code ec;
-            std::filesystem::remove(bucket_nodes_path(b), ec);
+            lfs::core::native_fs::remove(bucket_nodes_path(b), ec);
         }
 
         if (auto ok = accumulator.finish(); !ok) {

@@ -17,17 +17,19 @@
 namespace lfs::mcp {
 
     struct SharedSceneToolBackend {
+        enum class DatasetLoad { Completed,
+                                 Queued };
         using LoadDatasetHandler =
-            std::function<std::expected<void, std::string>(const std::filesystem::path&,
-                                                           const core::param::TrainingParameters&)>;
+            std::function<std::expected<DatasetLoad, std::string>(const std::filesystem::path&,
+                                                                  const core::param::TrainingParameters&)>;
         using PathHandler =
             std::function<std::expected<void, std::string>(const std::filesystem::path&)>;
-        using SaveCheckpointHandler =
-            std::function<std::expected<std::filesystem::path, std::string>(const std::optional<std::filesystem::path>&)>;
+        using SavePlyHandler =
+            std::function<std::expected<void, std::string>(const std::filesystem::path&, bool include_provenance)>;
         using StartTrainingHandler =
             std::function<std::expected<void, std::string>()>;
         using RenderCaptureHandler =
-            std::function<std::expected<std::string, std::string>(std::optional<int> camera_index, int width, int height)>;
+            std::function<lfs::Result<std::string>(std::optional<int> camera_index, int width, int height)>;
         using GaussianCountHandler =
             std::function<std::expected<int64_t, std::string>()>;
         using LastTrainingErrorHandler =
@@ -38,8 +40,7 @@ namespace lfs::mcp {
 
         LoadDatasetHandler load_dataset;
         PathHandler load_checkpoint;
-        SaveCheckpointHandler save_checkpoint;
-        PathHandler save_ply;
+        SavePlyHandler save_ply;
         StartTrainingHandler start_training;
         RenderCaptureHandler render_capture;
         GaussianCountHandler gaussian_count;

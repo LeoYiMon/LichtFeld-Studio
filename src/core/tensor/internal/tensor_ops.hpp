@@ -5,6 +5,7 @@
 
 #include "core/export.hpp"
 #include "tensor_functors.hpp"
+#include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <type_traits>
@@ -25,6 +26,13 @@ namespace lfs::core {
 // Only include in CUDA compilation units - C++ files will link to .cu implementations
 #ifdef __CUDACC__
 #include "tensor_generic_ops.cuh"
+#ifndef LFS_TENSOR_OPS_INSTANTIATION_TU
+namespace lfs::core::tensor_ops {
+#define LFS_TENSOR_GENERIC_OP_DECL extern template
+#include "tensor_generic_op_instantiations.inl"
+#undef LFS_TENSOR_GENERIC_OP_DECL
+} // namespace lfs::core::tensor_ops
+#endif
 #include <cfloat>
 #define CUDA_INFINITY FLT_MAX
 #else
@@ -70,6 +78,12 @@ namespace lfs::core::tensor_ops {
     LFS_CORE_API void launch_clamp_scalar(float* data, float min_val, float max_val, size_t n, cudaStream_t stream);
     LFS_CORE_API void launch_clamp_fused(const float* src, float* dst, float min_val, float max_val, size_t n, cudaStream_t stream);
     LFS_CORE_API void launch_clamp_scalar_int(int* data, int min_val, int max_val, size_t n, cudaStream_t stream);
+    // Float16 clamp kernels exist, but host dispatch must reject them until its
+    // dtype gate is wired.
+    LFS_CORE_API void launch_clamp_scalar_half(__half* data, float min_val, float max_val, size_t n,
+                                               cudaStream_t stream);
+    LFS_CORE_API void launch_clamp_fused_half(const __half* src, __half* dst, float min_val, float max_val,
+                                              size_t n, cudaStream_t stream);
 
     LFS_CORE_API void launch_reduce_op(const void* input, void* output,
                                        const size_t* shape, size_t rank,
@@ -102,6 +116,31 @@ namespace lfs::core::tensor_ops {
     // Faster than transpose+contiguous+reduce for column sums
     LFS_CORE_API void launch_column_reduce(const float* input, float* output,
                                            size_t M, size_t N, ReduceOp op, cudaStream_t stream);
+
+    // ============= Fast general strided reduce (outer, reduce, inner) =============
+    // Column-style 2D grid, SM-capped, vectorized where possible. Beats transpose+copy
+    // for many large-inner shapes; host heuristic chooses path.
+    LFS_CORE_API void launch_strided_reduce_fast(const float* input, float* output,
+                                                 size_t outer_size, size_t reduce_size,
+                                                 size_t inner_size, ReduceOp op,
+                                                 cudaStream_t stream);
+
+    // Host heuristic: true → prefer strided_fast over permute+contiguous.
+    [[nodiscard]] LFS_CORE_API bool should_prefer_strided_over_transpose(
+        size_t outer_size, size_t reduce_size, size_t inner_size) noexcept;
+
+    // Test/debug hooks for path selection
+    enum class ReducePathForTesting : int {
+        None = 0,
+        StridedFast,
+        Transpose,
+        Column,
+        Default,
+    };
+    LFS_CORE_API void set_reduce_path_override_for_testing(ReducePathForTesting path) noexcept;
+    [[nodiscard]] LFS_CORE_API ReducePathForTesting reduce_path_override_for_testing() noexcept;
+    [[nodiscard]] LFS_CORE_API ReducePathForTesting reduce_last_path_for_testing() noexcept;
+    LFS_CORE_API void set_reduce_last_path_for_testing(ReducePathForTesting path) noexcept;
 
     // ============= Direct Scalar Reductions (Fast Path) =============
     LFS_CORE_API float direct_sum_scalar(const float* data, size_t n, cudaStream_t stream);
@@ -209,6 +248,13 @@ namespace lfs::core::tensor_ops {
 // Only include in CUDA compilation units - C++ files will link to .cu implementations
 #ifdef __CUDACC__
 #include "tensor_broadcast_ops.cuh"
+#ifndef LFS_TENSOR_BROADCAST_OPS_INSTANTIATION_TU
+namespace lfs::core::tensor_ops {
+#define LFS_TENSOR_BROADCAST_OP_DECL extern template
+#include "tensor_broadcast_op_instantiations.inl"
+#undef LFS_TENSOR_BROADCAST_OP_DECL
+} // namespace lfs::core::tensor_ops
+#endif
 #else
 // Forward declaration for C++ files - implementation in tensor_broadcast_ops.cu
 namespace lfs::core::tensor_ops {
@@ -354,6 +400,12 @@ namespace lfs::core::tensor_ops {
     LFS_CORE_API void launch_masked_fill(__half* data, const unsigned char* mask,
                                          __half value, size_t n, cudaStream_t stream);
 
+    // Clear entries in a group-valued mask where live_mask is zero. Unlike a
+    // logical-and expression this preserves non-zero group ids and writes the
+    // destination in place.
+    LFS_CORE_API void launch_and_live(uint8_t* mask, const unsigned char* live_mask,
+                                      size_t n, cudaStream_t stream);
+
     LFS_CORE_API void launch_masked_scatter(float* data, const unsigned char* mask,
                                             const float* src, size_t n, size_t src_size, cudaStream_t stream);
     LFS_CORE_API void launch_masked_scatter(__half* data, const unsigned char* mask,
@@ -377,6 +429,13 @@ namespace lfs::core::tensor_ops {
 
     LFS_CORE_API void launch_count_nonzero_float(const float* data, size_t* count,
                                                  size_t n, cudaStream_t stream);
+
+    // Multi-block device-side count (no host round-trip). Used by Tensor::count_nonzero
+    // and the masking wrappers above.
+    LFS_CORE_API void launch_count_nonzero_scalar_float(const float* data, size_t* result,
+                                                        size_t n, cudaStream_t stream);
+    LFS_CORE_API void launch_count_nonzero_scalar_bool(const unsigned char* data, size_t* result,
+                                                       size_t n, cudaStream_t stream);
 
     // ============= Indexing Operations =============
     LFS_CORE_API void launch_index_select(const float* input, const int* indices, float* output,
@@ -471,6 +530,24 @@ namespace lfs::core::tensor_ops {
     LFS_CORE_API void launch_index_put(float* data, const int* indices, const float* values,
                                        size_t data_size, size_t index_size, cudaStream_t stream);
 
+    // index_put_ on device: writes value row k to row indices[k]; negative
+    // indices count from the end, out-of-range ones are skipped.
+    template <typename T, typename IndexT>
+    void launch_index_put_rows(T* data, const IndexT* indices, const T* values,
+                               size_t row_size, size_t num_rows, size_t index_size, cudaStream_t stream);
+
+#define LFS_INDEX_PUT_ROWS(T, I) \
+    extern template void launch_index_put_rows<T, I>(T*, const I*, const T*, size_t, size_t, size_t, cudaStream_t);
+    LFS_INDEX_PUT_ROWS(float, int)
+    LFS_INDEX_PUT_ROWS(float, int64_t)
+    LFS_INDEX_PUT_ROWS(unsigned char, int)
+    LFS_INDEX_PUT_ROWS(unsigned char, int64_t)
+    LFS_INDEX_PUT_ROWS(int, int)
+    LFS_INDEX_PUT_ROWS(int, int64_t)
+    LFS_INDEX_PUT_ROWS(int64_t, int)
+    LFS_INDEX_PUT_ROWS(int64_t, int64_t)
+#undef LFS_INDEX_PUT_ROWS
+
     LFS_CORE_API size_t launch_nonzero(const float* data, int64_t* indices,
                                        size_t n, size_t output_size, cudaStream_t stream);
 
@@ -556,6 +633,7 @@ namespace lfs::core::tensor_ops {
     LFS_CORE_API bool has_nan_gpu(const float* data, size_t n, cudaStream_t stream = nullptr);
     LFS_CORE_API bool has_inf_gpu(const float* data, size_t n, cudaStream_t stream = nullptr);
     LFS_CORE_API bool release_nan_check_thread_buffers() noexcept;
+    LFS_CORE_API void set_nan_check_host_allocation_failure_for_testing(bool fail);
 
     // ============= Fused Affine Transform =============
     LFS_CORE_API void launch_fused_affine_transform(const float* input, float* output,
@@ -566,14 +644,21 @@ namespace lfs::core::tensor_ops {
     static constexpr int FUSED_POINTWISE_MAX_OPS = 16;
 
     struct FusedPointwiseOp {
-        uint8_t kind;
-        float scalar;
+        uint8_t kind = 0;
+        float scalar = 0.0f;
+        // Device pointer for tensor-binary stages (kinds 4-7). Null for scalar/unary.
+        const float* rhs = nullptr;
     };
 
     struct FusedPointwiseOpChain {
         FusedPointwiseOp ops[FUSED_POINTWISE_MAX_OPS];
-        int num_ops;
+        int num_ops = 0;
     };
+
+    // Optional test/diagnostic counter of tensor-lib kernel launches (fused + binary).
+    LFS_CORE_API void reset_tensor_kernel_launch_count() noexcept;
+    LFS_CORE_API uint64_t tensor_kernel_launch_count() noexcept;
+    LFS_CORE_API void record_tensor_kernel_launch(uint64_t n = 1) noexcept;
 
     LFS_CORE_API void launch_fused_pointwise_chain(const float* input, float* output,
                                                    size_t n, const FusedPointwiseOpChain& chain,

@@ -17,6 +17,7 @@ class StatusBarMixedPanel(lf.ui.Panel):
     space = lf.ui.PanelSpace.STATUS_BAR
     order = 50
     height_mode = lf.ui.PanelHeightMode.CONTENT
+    update_policy = "interval"
     update_interval_ms = 140
     style = """
 body.status-bar-panel {
@@ -29,9 +30,8 @@ body.status-bar-panel {
 }
 
 #im-root .im-label {
-    color: #f3c96d;
     font-size: 10dp;
-    font-weight: bold;
+    font-weight: 600;
 }
 """
 

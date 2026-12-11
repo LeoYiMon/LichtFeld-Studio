@@ -26,6 +26,9 @@ namespace lfs::core {
         std::string button_label;
         std::string input_value;
         std::unordered_map<std::string, std::string> form_values;
+        // Native form callbacks can identify the changed control or action.
+        std::string changed_field;
+        std::string form_action;
     };
 
     struct ModalRequest {
@@ -38,6 +41,12 @@ namespace lfs::core {
         int width_dp = 440;
         std::function<void(const ModalResult&)> on_result;
         std::function<void()> on_cancel;
+        // Keyed forms can refresh after a worker completes without reopening
+        // a dismissed dialog or disturbing an unrelated modal.
+        std::string key;
+        std::function<void(const ModalResult&)> on_change;
+        // Empty keeps the legacy first-enabled-button behavior.
+        std::string submit_button_label;
     };
 
 } // namespace lfs::core

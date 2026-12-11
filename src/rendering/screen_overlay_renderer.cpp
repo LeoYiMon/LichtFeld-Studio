@@ -30,9 +30,16 @@ namespace lfs::rendering {
         textMeasureFn() = std::move(fn);
     }
 
+    std::optional<SurfaceHoverOverlay> ScreenOverlayRenderer::consumeSurfaceHover() {
+        auto hover = surface_hover_;
+        surface_hover_.reset();
+        return hover;
+    }
+
     void ScreenOverlayRenderer::beginFrame() {
         frame_active_ = true;
         commands_.clear();
+        surface_hover_.reset();
         clip_stack_.clear();
     }
 
@@ -218,7 +225,10 @@ namespace lfs::rendering {
         if (const auto& fn = textMeasureFn(); fn) {
             return fn(text, size_px);
         }
-        return {0.0f, 0.0f};
+        if (text.empty() || size_px <= 0.0f)
+            return {0.0f, 0.0f};
+        constexpr float kFallbackCharacterWidth = 7.0f / 16.0f;
+        return {static_cast<float>(text.size()) * size_px * kFallbackCharacterWidth, size_px};
     }
 
     std::vector<OverlayCommand> ScreenOverlayRenderer::consumeCommands() {

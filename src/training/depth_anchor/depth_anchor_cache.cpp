@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "depth_anchor_cache.hpp"
+#include "core/native_fs.hpp"
 
 #include "core/camera.hpp"
 #include "core/logger.hpp"
@@ -27,7 +28,7 @@
 namespace lfs::training {
     namespace {
 
-        constexpr int kSchemaVersion = 1;
+        constexpr int kSchemaVersion = 3;
 
         void hash_bytes(std::uint64_t& hash, const void* data, const std::size_t size) {
             const auto* bytes = static_cast<const unsigned char*>(data);
@@ -89,6 +90,43 @@ namespace lfs::training {
         }
 
     } // namespace
+
+    kernels::DepthCameraProjection photograph_projection(const lfs::core::Camera& cam) {
+        kernels::DepthCameraProjection p;
+        p.model = static_cast<int>(cam.camera_model_type());
+        auto copy = [](const lfs::core::Tensor& tensor, float* out, size_t count) {
+            if (!tensor.is_valid() || !tensor.numel())
+                return;
+            const auto host = tensor.cpu().contiguous();
+            std::copy_n(host.ptr<float>(), std::min(count, host.numel()), out);
+        };
+        copy(cam.radial_distortion(), p.radial, 6);
+        if (cam.camera_model_type() == lfs::core::CameraModelType::THIN_PRISM_FISHEYE)
+            copy(cam.tangential_distortion(), p.thin_prism, 4);
+        else
+            copy(cam.tangential_distortion(), p.tangential, 2);
+        return p;
+    }
+
+    kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam) {
+        if (cam.is_undistort_prepared())
+            return {.pinhole_ray_distance = is_view(cam.undistort_params())};
+        return photograph_projection(cam);
+    }
+
+    std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
+        const lfs::core::Camera& cam, const int tile_x, const int tile_y) {
+        if (!cam.is_undistort_prepared() || !is_view(cam.undistort_params()))
+            return std::nullopt;
+        const auto [fx, fy, cx, cy] = cam.get_intrinsics();
+        return kernels::DepthRayGrid{fx, fy, cx - tile_x, cy - tile_y};
+    }
+
+    std::string depthAnchorCameraKey(const lfs::core::Camera& camera) {
+        if (const auto seconds = camera.capture_seconds())
+            return std::format("{}:{}", *seconds, camera.image_name());
+        return camera.image_name();
+    }
 
     RawDepthAnchorMap computeRawDepthAnchors(
         const lfs::core::Tensor& means_in,
@@ -190,6 +228,30 @@ namespace lfs::training {
         };
 
         std::vector<std::thread> workers;
+        // Producer failures (including depth decoding and partial pool startup)
+        // must wake and join the workers before the exception reaches the caller.
+        struct WorkerJoiner {
+            std::vector<std::thread>& workers;
+            std::mutex& mutex;
+            std::condition_variable& cv;
+            bool& producing;
+
+            void join() {
+                if (!producing) {
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    producing = false;
+                }
+                cv.notify_all();
+                for (auto& thread : workers) {
+                    thread.join();
+                }
+            }
+
+            ~WorkerJoiner() { join(); }
+        } joiner{workers, queue_mutex, queue_cv, producing};
         workers.reserve(worker_count);
         for (std::size_t i = 0; i < worker_count; ++i) {
             workers.emplace_back(worker);
@@ -230,14 +292,30 @@ namespace lfs::training {
             const float sx = static_cast<float>(prior_w) / static_cast<float>(cam->camera_width());
             const float sy = static_cast<float>(prior_h) / static_cast<float>(cam->camera_height());
 
+            // The camera's own SfM observations are the points it sees. Projecting the whole cloud also
+            // pairs points hidden behind the visible surface with that surface's prior value, which biased
+            // every fit toward larger depths.
+            const auto& observations = cam->sfm_observations();
+            lfs::core::Tensor observed_points;
+            if (!observations.empty()) {
+                std::vector<float> xyz;
+                xyz.reserve(observations.size() * 3);
+                for (const auto& observation : observations) {
+                    xyz.insert(xyz.end(), {observation.x, observation.y, observation.z});
+                }
+                observed_points = lfs::core::Tensor::from_vector(
+                    xyz, lfs::core::TensorShape({observations.size(), std::size_t{3}}), lfs::core::Device::CUDA);
+            }
+            const bool use_observations = observed_points.is_valid();
+
             // The prior's lazy ops materialize on their own stream; the collect
             // kernel reads raw pointers, so settle the device first (startup only).
             prior.ptr<float>();
             cudaDeviceSynchronize();
 
             auto samples = lfs::training::kernels::collect_depth_anchor_samples(
-                means.ptr<float>(),
-                num_points,
+                use_observations ? observed_points.ptr<float>() : means.ptr<float>(),
+                use_observations ? observations.size() : num_points,
                 cam->world_view_transform_ptr(),
                 cam->focal_x() * sx,
                 cam->focal_y() * sy,
@@ -248,7 +326,7 @@ namespace lfs::training {
                 prior_h,
                 0.01f,
                 aabb_lo,
-                aabb_hi);
+                aabb_hi, nullptr, depth_camera_projection(*cam));
             cam->release_depth_cache();
 
             if (samples.empty()) {
@@ -257,31 +335,40 @@ namespace lfs::training {
             {
                 std::unique_lock<std::mutex> lock(queue_mutex);
                 queue_cv.wait(lock, [&] { return job_queue.size() < queue_capacity; });
-                job_queue.push_back({cam->image_name(), std::move(samples)});
+                job_queue.push_back({depthAnchorCameraKey(*cam), std::move(samples)});
             }
             queue_cv.notify_one();
         }
 
-        {
-            std::lock_guard<std::mutex> lock(queue_mutex);
-            producing = false;
-        }
-        queue_cv.notify_all();
-        for (auto& t : workers) {
-            t.join();
-        }
+        joiner.join();
 
         return anchors;
     }
 
-    DepthAnchorFingerprint computeAnchorFingerprint(
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+    std::uint64_t computeAnchorSeedFingerprint(const lfs::core::Tensor& means) {
+        std::uint64_t hash = 0xcbf29ce484222325ull;
+        // These domain values are part of depth_anchor_seed_v1, frozen at
+        // the legacy sidecar values. Sidecar schema changes must not change them.
+        constexpr std::int32_t seed_v1_domain = 3;
+        constexpr std::uint64_t seed_v1_revision = 1;
+        hash_scalar(hash, seed_v1_domain);
+        hash_scalar(hash, seed_v1_revision);
+        const std::uint64_t point_values = means.is_valid() ? means.numel() : 0;
+        hash_scalar(hash, point_values);
+        if (point_values) {
+            const auto host = means.cpu().contiguous();
+            hash_bytes(hash, host.ptr<float>(), point_values * sizeof(float));
+        }
 
+        return hash;
+    }
+
+    DepthAnchorFingerprint computeAnchorFingerprint(
+        std::uint64_t hash,
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const DepthAnchorProgress& progress) {
         DepthAnchorFingerprint fingerprint;
         fingerprint.version = kSchemaVersion;
-
-        std::uint64_t hash = 0xcbf29ce484222325ull;
-        hash_scalar(hash, kSchemaVersion);
 
         std::vector<const lfs::core::Camera*> depth_cameras;
         depth_cameras.reserve(cameras.size());
@@ -292,11 +379,16 @@ namespace lfs::training {
         }
         std::sort(depth_cameras.begin(), depth_cameras.end(),
                   [](const lfs::core::Camera* a, const lfs::core::Camera* b) {
+                      if (a->capture_seconds() != b->capture_seconds())
+                          return a->capture_seconds() < b->capture_seconds();
                       return a->image_name() < b->image_name();
                   });
 
+        std::size_t checked = 0;
         for (const auto* cam : depth_cameras) {
-            const std::string& name = cam->image_name();
+            if (progress)
+                progress(++checked, depth_cameras.size());
+            const std::string name = depthAnchorCameraKey(*cam);
             hash_bytes(hash, name.data(), name.size());
             hash_scalar(hash, cam->focal_x());
             hash_scalar(hash, cam->focal_y());
@@ -304,6 +396,20 @@ namespace lfs::training {
             hash_scalar(hash, cam->center_y());
             hash_scalar(hash, cam->camera_width());
             hash_scalar(hash, cam->camera_height());
+            const auto projection = depth_camera_projection(*cam);
+            hash_scalar(hash, projection.model);
+            if (projection.pinhole_ray_distance) {
+                hash_scalar(hash, projection.pinhole_ray_distance);
+                const auto& params = cam->undistort_params();
+                for (const float v : params.view_rotation)
+                    hash_scalar(hash, v);
+            }
+            for (float v : projection.radial)
+                hash_scalar(hash, v);
+            for (float v : projection.tangential)
+                hash_scalar(hash, v);
+            for (float v : projection.thin_prism)
+                hash_scalar(hash, v);
 
             const auto pose = cam->world_view_transform().cpu().contiguous();
             if (pose.is_valid() && pose.numel() >= 16) {
@@ -313,13 +419,32 @@ namespace lfs::training {
                 }
             }
 
+            const auto& observations = cam->sfm_observations();
+            hash_scalar(hash, static_cast<std::uint64_t>(observations.size()));
+            for (const auto& observation : observations) {
+                hash_scalar(hash, observation.x);
+                hash_scalar(hash, observation.y);
+                hash_scalar(hash, observation.z);
+            }
+
             std::error_code ec;
-            const auto size = std::filesystem::file_size(cam->depth_path(), ec);
+            const auto size = lfs::core::native_fs::file_size(cam->depth_path(), ec);
             hash_scalar(hash, ec ? std::uint64_t{0} : static_cast<std::uint64_t>(size));
             ec.clear();
-            const auto mtime = std::filesystem::last_write_time(cam->depth_path(), ec);
+            const auto mtime = lfs::core::native_fs::last_write_time(cam->depth_path(), ec);
             const long long ticks = ec ? 0 : static_cast<long long>(mtime.time_since_epoch().count());
             hash_scalar(hash, ticks);
+
+            std::ifstream depth(lfs::core::native_fs::native_path(cam->depth_path()), std::ios::binary);
+            std::array<char, 64 * 1024> buffer;
+            while (depth.read(buffer.data(), buffer.size()) || depth.gcount() > 0) {
+                hash_bytes(hash, buffer.data(), static_cast<std::size_t>(depth.gcount()));
+            }
+            if (!depth.eof() || depth.bad()) {
+                LOG_WARN("Depth anchors: unable to read {}", lfs::core::path_to_utf8(cam->depth_path()));
+                // An incomplete fingerprint must neither reuse nor publish a cache.
+                return {};
+            }
         }
 
         fingerprint.hash = hash;
@@ -330,7 +455,8 @@ namespace lfs::training {
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
         for (const auto& cam : cameras) {
             if (cam && cam->has_depth()) {
-                return cam->depth_path().parent_path() / "depth_anchors.json";
+                return cam->depth_path().parent_path() /
+                       (cam->capture_seconds() ? "temporal_depth_anchors.json" : "depth_anchors.json");
             }
         }
         return {};
@@ -340,7 +466,7 @@ namespace lfs::training {
         const std::filesystem::path& path,
         const RawDepthAnchorMap& anchors,
         const DepthAnchorFingerprint& fingerprint) {
-        if (path.empty()) {
+        if (path.empty() || fingerprint.version != kSchemaVersion) {
             return false;
         }
 
@@ -359,7 +485,7 @@ namespace lfs::training {
         }
         lfs::io::ScopedAtomicOutputFile output(path);
         {
-            std::ofstream file(output.temp_path(), std::ios::binary | std::ios::trunc);
+            std::ofstream file(lfs::core::native_fs::native_path(output.temp_path()), std::ios::binary | std::ios::trunc);
             if (!file) {
                 return false;
             }
@@ -371,34 +497,38 @@ namespace lfs::training {
         return output.commit().has_value();
     }
 
-    std::optional<RawDepthAnchorMap> readDepthAnchorSidecar(
+    std::expected<RawDepthAnchorMap, std::string_view> readDepthAnchorSidecar(
         const std::filesystem::path& path,
         const DepthAnchorFingerprint& expected) {
+        if (expected.version != kSchemaVersion)
+            return std::unexpected("failed to fingerprint the depth inputs");
         std::error_code ec;
-        if (path.empty() || !std::filesystem::exists(path, ec)) {
-            return std::nullopt;
-        }
-        std::ifstream file(path, std::ios::binary);
-        if (!file) {
-            return std::nullopt;
-        }
+        const bool exists = !path.empty() && lfs::core::native_fs::exists(path, ec);
+        if (ec)
+            return std::unexpected("failed to inspect the sidecar");
+        if (!exists)
+            return std::unexpected("no sidecar found");
+        std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
+        if (!file)
+            return std::unexpected("failed to open the sidecar");
         try {
             const nlohmann::json root = nlohmann::json::parse(file);
             if (root.value("schema_version", -1) != expected.version) {
-                return std::nullopt;
+                return std::unexpected("sidecar schema version differs");
             }
             if (root.value("fingerprint", std::string{}) != std::format("{:016x}", expected.hash)) {
-                return std::nullopt;
+                return std::unexpected("sidecar fingerprint differs from the current anchor inputs");
             }
+            const auto& entries = root.at("anchors");
+            if (!entries.is_object())
+                return std::unexpected("sidecar anchors are malformed");
             RawDepthAnchorMap anchors;
-            if (root.contains("anchors")) {
-                for (const auto& [name, value] : root["anchors"].items()) {
-                    anchors[name] = anchor_from_json(value);
-                }
+            for (const auto& [name, value] : entries.items()) {
+                anchors[name] = anchor_from_json(value);
             }
             return anchors;
         } catch (const std::exception&) {
-            return std::nullopt;
+            return std::unexpected("sidecar data is malformed");
         }
     }
 

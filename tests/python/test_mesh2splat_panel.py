@@ -123,7 +123,7 @@ class _EventStub:
 def test_mesh2splat_panel_uses_dirty_update_policy(mesh2splat_module):
     module, _state = mesh2splat_module
     assert module.Mesh2SplatPanel.update_policy == "dirty"
-    assert "update_interval_ms" not in module.Mesh2SplatPanel.__dict__
+    assert module.Mesh2SplatPanel.update_interval_ms is None
 
 
 def test_mesh2splat_panel_builds_mesh_and_resolution_records(mesh2splat_module):
@@ -138,7 +138,7 @@ def test_mesh2splat_panel_builds_mesh_and_resolution_records(mesh2splat_module):
     assert panel._refresh_scene_state(force=True) is True
     assert panel._selected_mesh_name == "Hull"
     assert panel._handle.records["meshes"] == [
-        {"name": "Hull", "selected": True, "stats_text": "1024v / 2048f"},
+        {"name": "Hull", "selected": True, "stats_text": "1,024v / 2,048f"},
         {"name": "Wheel", "selected": False, "stats_text": "256v / 512f"},
     ]
     assert panel._handle.records["resolutions"][3]["selected"] is True
@@ -263,3 +263,14 @@ def test_mesh2splat_panel_store_update_invalidates_model(mesh2splat_module):
     finally:
         panel._unsubscribe_reactive_state()
         module.RuntimeState.mesh2splat_state._fallback = {}
+
+
+def test_label_reset_rejects_active_conversion(mesh2splat_module):
+    module, _state = mesh2splat_module
+    panel = module.Mesh2SplatPanel()
+    panel._quality = .9
+    assert panel._apply_reset("quality", .5)
+    assert panel._quality == .5
+    panel._last_active = True
+    assert panel._reset_default("gaussian_scale") is None
+    assert not panel._apply_reset("quality", .5)

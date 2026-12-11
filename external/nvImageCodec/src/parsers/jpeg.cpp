@@ -16,6 +16,7 @@
  */
 
 #include "parsers/jpeg.h"
+#include "parsers/codec_file_extensions.h"
 #include <array>
 #include <nvimgcodec.h>
 #include <string.h>
@@ -42,6 +43,11 @@ namespace nvimgcodec {
         constexpr jpeg_marker_t app14_marker = {0xff, 0xee};
 
         constexpr jpeg_exif_header_t exif_header = {'E', 'x', 'i', 'f', 0, 0};
+
+        // An APP1 segment length covers the 2-byte length field itself, so an EXIF APP1 needs at least
+        // that plus the "Exif\0\0" identifier. Shorter APP1 segments are legal (table B.9 allows a length
+        // of 2) but cannot carry EXIF, so they are skipped instead of being read past their declared end.
+        constexpr size_t exif_app1_min_size = sizeof(uint16_t) + exif_header.size();
 
         bool IsValidMarker(const jpeg_marker_t& marker) {
             return marker[0] == 0xff && marker[1] != 0x00;
@@ -117,15 +123,16 @@ namespace nvimgcodec {
             strcpy(codestream_info->codec_name, "jpeg");
             codestream_info->num_images = 1;
 
+            // Calculate bitstream size - for JPEG, it's the entire file size
+            code_stream->io_stream->size(code_stream->io_stream->instance, &(codestream_info->size));
+
             return NVIMGCODEC_STATUS_SUCCESS;
         }
 
     } // namespace
 
     JPEGParserPlugin::JPEGParserPlugin(const nvimgcodecFrameworkDesc_t* framework)
-        : framework_(framework),
-          parser_desc_{NVIMGCODEC_STRUCTURE_TYPE_PARSER_DESC, sizeof(nvimgcodecParserDesc_t), nullptr, this, plugin_id_, "jpeg", static_can_parse, static_create,
-                       Parser::static_destroy, Parser::static_get_codestream_info, Parser::static_get_image_info} {
+        : framework_(framework), parser_desc_{NVIMGCODEC_STRUCTURE_TYPE_PARSER_DESC, sizeof(nvimgcodecParserDesc_t), nullptr, this, plugin_id_, "jpeg", static_can_parse, static_create, Parser::static_destroy, Parser::static_get_codestream_info, Parser::static_get_image_info} {
     }
 
     nvimgcodecParserDesc_t* JPEGParserPlugin::getParserDesc() {
@@ -138,10 +145,17 @@ namespace nvimgcodec {
             CHECK_NULL(result);
             CHECK_NULL(code_stream);
             nvimgcodecIoStreamDesc_t* io_stream = code_stream->io_stream;
+            size_t length = 0;
+            io_stream->size(io_stream->instance, &length);
+            if (length < sizeof(jpeg_marker_t)) {
+                NVIMGCODEC_LOG_DEBUG(framework_, plugin_id_, "Code stream is too short to be a JPEG");
+                *result = 0;
+                return NVIMGCODEC_STATUS_SUCCESS;
+            }
             io_stream->seek(io_stream->instance, 0, SEEK_SET);
             auto signature = ReadValue<jpeg_marker_t>(io_stream);
             *result = (signature == soi_marker);
-        } catch (const std::runtime_error& e) {
+        } catch (const std::exception& e) {
             NVIMGCODEC_LOG_ERROR(framework_, plugin_id_, "Could not check if code stream can be parsed - " << e.what());
             return NVIMGCODEC_STATUS_EXTENSION_INTERNAL_ERROR;
         }
@@ -153,14 +167,13 @@ namespace nvimgcodec {
             CHECK_NULL(instance);
             auto handle = reinterpret_cast<JPEGParserPlugin*>(instance);
             return handle->canParse(result, code_stream);
-        } catch (const std::runtime_error& e) {
+        } catch (const std::exception& e) {
             return NVIMGCODEC_STATUS_EXTENSION_INVALID_PARAMETER;
         }
     }
 
     JPEGParserPlugin::Parser::Parser(const char* plugin_id, const nvimgcodecFrameworkDesc_t* framework)
-        : plugin_id_(plugin_id),
-          framework_(framework) {
+        : plugin_id_(plugin_id), framework_(framework) {
         NVIMGCODEC_LOG_TRACE(framework_, plugin_id_, "jpeg_parser_destroy");
     }
 
@@ -169,7 +182,7 @@ namespace nvimgcodec {
             NVIMGCODEC_LOG_TRACE(framework_, plugin_id_, "jpeg_parser_create");
             CHECK_NULL(parser);
             *parser = reinterpret_cast<nvimgcodecParser_t>(new JPEGParserPlugin::Parser(plugin_id_, framework_));
-        } catch (const std::runtime_error& e) {
+        } catch (const std::exception& e) {
             NVIMGCODEC_LOG_ERROR(framework_, plugin_id_, "Could not create jpeg parser - " << e.what());
             return NVIMGCODEC_STATUS_EXTENSION_INTERNAL_ERROR;
         }
@@ -181,7 +194,7 @@ namespace nvimgcodec {
             CHECK_NULL(instance);
             auto handle = reinterpret_cast<JPEGParserPlugin*>(instance);
             handle->create(parser);
-        } catch (const std::runtime_error& e) {
+        } catch (const std::exception& e) {
             return NVIMGCODEC_STATUS_EXTENSION_INVALID_PARAMETER;
         }
         return NVIMGCODEC_STATUS_SUCCESS;
@@ -192,7 +205,7 @@ namespace nvimgcodec {
             CHECK_NULL(parser);
             auto handle = reinterpret_cast<JPEGParserPlugin::Parser*>(parser);
             delete handle;
-        } catch (const std::runtime_error& e) {
+        } catch (const std::exception& e) {
             return NVIMGCODEC_STATUS_EXTENSION_INVALID_PARAMETER;
         }
         return NVIMGCODEC_STATUS_SUCCESS;
@@ -204,7 +217,7 @@ namespace nvimgcodec {
             CHECK_NULL(code_stream);
             CHECK_NULL(codestream_info);
             return GetCodeStreamInfoImpl(plugin_id_, framework_, codestream_info, code_stream);
-        } catch (const std::runtime_error& e) {
+        } catch (const std::exception& e) {
             NVIMGCODEC_LOG_ERROR(framework_, plugin_id_, "Could not retrieve code stream info from jpeg stream - " << e.what());
             return NVIMGCODEC_STATUS_EXTENSION_INTERNAL_ERROR;
         }
@@ -290,8 +303,8 @@ namespace nvimgcodec {
                     subsampling = chroma_subsampling_from_factors(num_components, yh, yv, uh, uv, vh, vv);
 
                     read_shape = true;
-                } else if (marker == app1_marker && ReadValue<jpeg_exif_header_t>(io_stream) == exif_header) {
-                    std::vector<uint8_t> exif_block(size - 8);
+                } else if (marker == app1_marker && size >= exif_app1_min_size && ReadValue<jpeg_exif_header_t>(io_stream) == exif_header) {
+                    std::vector<uint8_t> exif_block(static_cast<size_t>(size) - exif_app1_min_size);
                     io_stream->read(io_stream->instance, &read_nbytes, exif_block.data(), exif_block.size());
                     if (read_nbytes != exif_block.size()) {
                         NVIMGCODEC_LOG_ERROR(framework_, plugin_id_, "Failed to read EXIF block");
@@ -323,20 +336,27 @@ namespace nvimgcodec {
             }
 
             image_info->struct_type = NVIMGCODEC_STRUCTURE_TYPE_IMAGE_INFO;
-            image_info->sample_format = num_components > 1 ? NVIMGCODEC_SAMPLEFORMAT_P_RGB : NVIMGCODEC_SAMPLEFORMAT_P_Y;
             image_info->orientation = orientation;
             image_info->chroma_subsampling = subsampling;
             strcpy(image_info->codec_name, "jpeg");
             switch (num_components) {
             case 1:
                 image_info->color_spec = NVIMGCODEC_COLORSPEC_GRAY;
+                image_info->sample_format = NVIMGCODEC_SAMPLEFORMAT_P_Y;
                 break;
             case 4:
-                image_info->color_spec = adobe_transform == 2 ? NVIMGCODEC_COLORSPEC_YCCK : NVIMGCODEC_COLORSPEC_CMYK;
+                if (adobe_transform == 2) {
+                    image_info->color_spec = NVIMGCODEC_COLORSPEC_YCCK;
+                    image_info->sample_format = NVIMGCODEC_SAMPLEFORMAT_P_YCCK;
+                } else {
+                    image_info->color_spec = NVIMGCODEC_COLORSPEC_CMYK;
+                    image_info->sample_format = NVIMGCODEC_SAMPLEFORMAT_P_CMYK;
+                }
                 break;
             case 3:
                 // assume that 3 channels is always going to be YCbCr
                 image_info->color_spec = NVIMGCODEC_COLORSPEC_SYCC;
+                image_info->sample_format = NVIMGCODEC_SAMPLEFORMAT_P_YCC;
                 break;
             default:
                 NVIMGCODEC_LOG_ERROR(framework_, plugin_id_, "Unexpected number of channels" << num_components);
@@ -362,7 +382,10 @@ namespace nvimgcodec {
                     jpeg_image_info->encoding = static_cast<nvimgcodecJpegEncoding_t>(sof_marker[1]);
             }
 
-        } catch (const std::runtime_error& e) {
+        } catch (const UnexpectedEndOfStream& e) {
+            NVIMGCODEC_LOG_ERROR(framework_, plugin_id_, "Could not retrieve image info from jpeg stream - " << e.what());
+            return NVIMGCODEC_STATUS_BAD_CODESTREAM;
+        } catch (const std::exception& e) {
             NVIMGCODEC_LOG_ERROR(framework_, plugin_id_, "Could not retrieve image info from jpeg stream - " << e.what());
             return NVIMGCODEC_STATUS_EXTENSION_INTERNAL_ERROR;
         }
@@ -376,7 +399,7 @@ namespace nvimgcodec {
             CHECK_NULL(parser);
             auto handle = reinterpret_cast<JPEGParserPlugin::Parser*>(parser);
             return handle->getCodeStreamInfo(codestream_info, code_stream);
-        } catch (const std::runtime_error& e) {
+        } catch (const std::exception& e) {
             return NVIMGCODEC_STATUS_EXTENSION_INVALID_PARAMETER;
         }
     }
@@ -387,7 +410,7 @@ namespace nvimgcodec {
             CHECK_NULL(parser);
             auto handle = reinterpret_cast<JPEGParserPlugin::Parser*>(parser);
             return handle->getImageInfo(image_info, code_stream);
-        } catch (const std::runtime_error& e) {
+        } catch (const std::exception& e) {
             return NVIMGCODEC_STATUS_EXTENSION_INVALID_PARAMETER;
         }
     }
@@ -395,11 +418,14 @@ namespace nvimgcodec {
     class JpegParserExtension {
     public:
         explicit JpegParserExtension(const nvimgcodecFrameworkDesc_t* framework)
-            : framework_(framework),
-              jpeg_parser_plugin_(framework) {
+            : framework_(framework), jpeg_parser_plugin_(framework) {
             framework->registerParser(framework->instance, jpeg_parser_plugin_.getParserDesc(), NVIMGCODEC_PRIORITY_NORMAL);
+            registerCodecFileExtensions(framework, JPEGParserPlugin::codecName(), JPEGParserPlugin::fileExtensions());
         }
-        ~JpegParserExtension() { framework_->unregisterParser(framework_->instance, jpeg_parser_plugin_.getParserDesc()); }
+        ~JpegParserExtension() {
+            unregisterCodecFileExtensions(framework_, JPEGParserPlugin::codecName(), JPEGParserPlugin::fileExtensions());
+            framework_->unregisterParser(framework_->instance, jpeg_parser_plugin_.getParserDesc());
+        }
 
         static nvimgcodecStatus_t jpeg_parser_extension_create(
             void* instance, nvimgcodecExtension_t* extension, const nvimgcodecFrameworkDesc_t* framework) {
@@ -408,7 +434,7 @@ namespace nvimgcodec {
                 NVIMGCODEC_LOG_TRACE(framework, "jpeg_parser_ext", "jpeg_parser_extension_create");
                 CHECK_NULL(extension)
                 *extension = reinterpret_cast<nvimgcodecExtension_t>(new JpegParserExtension(framework));
-            } catch (const std::runtime_error& e) {
+            } catch (const std::exception& e) {
                 return NVIMGCODEC_STATUS_INVALID_PARAMETER;
             }
             return NVIMGCODEC_STATUS_SUCCESS;
@@ -420,7 +446,7 @@ namespace nvimgcodec {
                 auto ext_handle = reinterpret_cast<nvimgcodec::JpegParserExtension*>(extension);
                 NVIMGCODEC_LOG_TRACE(ext_handle->framework_, "jpeg_parser_ext", "jpeg_parser_extension_destroy");
                 delete ext_handle;
-            } catch (const std::runtime_error& e) {
+            } catch (const std::exception& e) {
                 return NVIMGCODEC_STATUS_INVALID_PARAMETER;
             }
             return NVIMGCODEC_STATUS_SUCCESS;

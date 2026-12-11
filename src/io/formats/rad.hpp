@@ -79,8 +79,8 @@ namespace lfs::io {
         std::span<std::uint8_t> dst);
 
     // Load RAD (Random Access Dynamic) format - chunked hierarchical Gaussian splat format.
-    // Overrides exist for deterministic tests; production callers use the
-    // heuristics (out-of-core when the workset exceeds half of available RAM).
+    // Explicit overrides support full-detail export and deterministic tests.
+    // Viewer callers use heuristics (out-of-core when the workset exceeds half of available RAM).
     struct RadLoadOverrides {
         std::optional<bool> out_of_core;
         std::optional<std::size_t> preview_splats;
@@ -131,7 +131,25 @@ namespace lfs::io {
         const std::filesystem::path& input,
         const std::filesystem::path& output,
         std::uint32_t target_chunk_size,
-        const RechunkProgressCallback& progress = nullptr);
+        const RechunkProgressCallback& progress = nullptr,
+        std::optional<core::ProvenanceStamp> provenance = {});
+    struct RadPagingOrder {
+        std::vector<std::uint32_t> order; // file position -> source node
+        std::vector<std::uint16_t> child_count;
+        std::vector<std::uint32_t> child_start;
+    };
+    // Spark pages a streamed LOD file in 64K-splat chunks and keeps a bounded
+    // number of them resident. Its own builder lays the tree out so chunk 0
+    // holds the coarsest cut of the whole scene and every later chunk refines
+    // one spatial region; this reproduces that layout for a children-contiguous
+    // tree rooted at node 0. Empty when the root does not reach every node.
+    [[nodiscard]] RadPagingOrder spark_paging_order(
+        std::span<const float> means,
+        std::span<const float> scales,
+        std::span<const float> rotation_wxyz,
+        std::span<const float> opacity,
+        std::span<const std::uint16_t> child_count,
+        std::span<const std::uint32_t> child_start);
     // Exposed for tests: scatter-derive parent/level over a BFS level-ordered,
     // children-contiguous links plane. child_start may be non-monotone across
     // parents within a level (multi-bucket converter layouts).
@@ -183,7 +201,8 @@ namespace lfs::io {
                         int compression_level = 6,
                         bool emit_meta_sidecar = false,
                         std::uint32_t chunk_size = kRadStreamableChunkSplats,
-                        RadGpuQuantization gpu_quantization = RadGpuQuantization::Auto);
+                        RadGpuQuantization gpu_quantization = RadGpuQuantization::Auto,
+                        std::optional<core::ProvenanceStamp> provenance = {});
         ~RadStreamWriter();
         RadStreamWriter(const RadStreamWriter&) = delete;
         RadStreamWriter& operator=(const RadStreamWriter&) = delete;

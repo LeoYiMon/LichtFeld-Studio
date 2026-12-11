@@ -5,6 +5,8 @@
 #pragma once
 
 #include "core/export.hpp"
+#include "rendering/scene_upscaler_registry.hpp"
+#include "rendering/screen_overlay_renderer.hpp"
 #include "vulkan_depth_blit_pass.hpp"
 #include "vulkan_environment_pass.hpp"
 #include "vulkan_mesh_pass.hpp"
@@ -62,6 +64,10 @@ namespace lfs::vis {
         glm::vec4 tint_opacity{1.0f, 1.0f, 1.0f, 0.8f};
         glm::vec4 effects{0.0f};
         std::array<VulkanViewportTexturedOverlayVertex, 6> vertices{};
+        // When mesh_vertex_count > 0, vertices are drawn from the companion
+        // textured_mesh_vertices array instead of the inline 6-vertex quad.
+        std::uint32_t mesh_vertex_offset = 0;
+        std::uint32_t mesh_vertex_count = 0;
     };
 
     struct VulkanViewportGridOverlay {
@@ -72,6 +78,7 @@ namespace lfs::vis {
         glm::mat4 projection{1.0f};
         glm::mat4 view_projection{1.0f};
         glm::vec3 view_position{0.0f, 0.0f, 0.0f};
+        glm::vec3 pivot{0.0f, 0.0f, 0.0f};
         int plane = 2;
         float opacity = 1.0f;
         bool orthographic = false;
@@ -81,7 +88,13 @@ namespace lfs::vis {
     struct VulkanViewportFrustumInstance {
         glm::mat4 model{1.0f};
         glm::vec4 color{1.0f};
+        // x: lens shape (0 = pinhole, 1 = ortho, 2 = fisheye, 3 = equirectangular)
+        // y: theta_x (fisheye) or half_width
+        // z: theta_y (fisheye) or half_height
+        // w: radius (fisheye dome / equirectangular sphere)
+        glm::vec4 lens_params{0.0f, 0.5f, 0.5f, 1.0f};
     };
+    static_assert(sizeof(VulkanViewportFrustumInstance) == 96);
 
     // One instanced draw range for a viewport panel.
     struct VulkanViewportFrustumBatch {
@@ -95,6 +108,17 @@ namespace lfs::vis {
         bool equirectangular = false;
         std::uint32_t first_instance = 0;
         std::uint32_t instance_count = 0;
+        std::uint32_t edge_count = 13;
+    };
+
+    struct VulkanViewportFrustumOverlayData {
+        std::uint64_t generation = 0;
+        std::vector<VulkanViewportOverlayVertex> overlay_triangles;
+        std::vector<VulkanViewportShapeOverlayVertex> shape_overlay_triangles;
+        std::vector<VulkanViewportTexturedOverlay> textured_overlays;
+        std::vector<VulkanViewportTexturedOverlayVertex> textured_mesh_vertices;
+        std::vector<VulkanViewportFrustumInstance> frustum_instances;
+        std::vector<VulkanViewportFrustumBatch> frustum_batches;
     };
 
     struct VulkanViewportPassParams {
@@ -106,7 +130,13 @@ namespace lfs::vis {
 
         std::shared_ptr<const lfs::core::Tensor> scene_image;
         glm::ivec2 scene_image_size{0, 0};
+        // Bucketed VkImage extent for padded output slots (defaults to size).
+        glm::ivec2 scene_image_alloc_size{0, 0};
         bool scene_image_flip_y = false;
+        // Keeps the image's own aspect ratio and crops it to fill the viewport,
+        // instead of stretching it. For an image not rendered for the viewport:
+        // the VR mirror shows an eye, which has the headset's aspect ratio.
+        bool scene_image_crop_to_fill = false;
         VkImage external_scene_image = VK_NULL_HANDLE;
         VkImageView external_scene_image_view = VK_NULL_HANDLE;
         VkImageLayout external_scene_image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -115,12 +145,14 @@ namespace lfs::vis {
         // until the render extent settles. Do not replace that binding with an
         // incompletely prepared image during the deferral window.
         bool preserve_scene_image_binding = false;
+        SceneUpscalerBackend scene_upscaler = SceneUpscalerBackend::Native;
 
         bool grid_enabled = false;
         glm::mat4 grid_view{1.0f};
         glm::mat4 grid_projection{1.0f};
         glm::mat4 grid_view_projection{1.0f};
         glm::vec3 grid_view_position{0.0f, 0.0f, 0.0f};
+        glm::vec3 grid_pivot{0.0f, 0.0f, 0.0f};
         int grid_plane = 2;
         float grid_opacity = 1.0f;
         bool grid_orthographic = false;
@@ -131,6 +163,7 @@ namespace lfs::vis {
         float vignette_radius = 0.75f;
         float vignette_softness = 0.5f;
 
+        std::optional<lfs::rendering::SurfaceHoverOverlay> surface_hover;
         std::vector<VulkanViewportOverlayVertex> overlay_triangles;
         std::vector<VulkanViewportShapeOverlayVertex> shape_overlay_triangles;
         std::vector<VulkanViewportShapeOverlayVertex> ui_shape_overlay_triangles;
@@ -138,18 +171,31 @@ namespace lfs::vis {
         std::uint32_t post_ui_overlay_vertex_count = 0;
         std::vector<VulkanViewportPivotOverlay> pivot_overlays;
         std::vector<VulkanViewportTexturedOverlay> textured_overlays;
+        std::vector<VulkanViewportTexturedOverlayVertex> textured_mesh_vertices;
         // Textured overlays drawn in the UI phase (after ui_shape_overlay): screen-space
         // text and icons that must layer above overlay fills and gizmo shapes.
         std::vector<VulkanViewportTexturedOverlay> ui_textured_overlays;
+        // Immutable for the duration of prepare/record. GUI frustum caches keep
+        // this shared block alive so an idle frame does not copy 1740 entries.
+        std::shared_ptr<const VulkanViewportFrustumOverlayData> frustum_overlay_data;
         std::vector<VulkanViewportFrustumInstance> frustum_instances;
         std::vector<VulkanViewportFrustumBatch> frustum_batches;
 
         // GPU-rendered meshes drawn into the same color/depth attachments as the
-        // viewport pass. Replaces the old CPU `rasterizeMeshTriangle` fallback path.
+        // viewport pass.
         glm::mat4 mesh_view_projection{1.0f};
         glm::vec3 mesh_camera_position{0.0f};
+        glm::vec3 mesh_camera_backward{0.0f, 0.0f, 1.0f};
+        bool mesh_depth_view = false;
+        float mesh_depth_view_min = 0.0f;
+        float mesh_depth_view_max = 1.0f;
+        bool mesh_depth_grayscale = false;
         std::vector<VulkanMeshDrawItem> mesh_items;
         std::vector<VulkanMeshViewportPanel> mesh_panels;
+        // Set only for a requested scene capture. Invoked after scene geometry and
+        // before world/UI overlays are recorded into the window.
+        bool (*record_scene_capture)(void*, VkCommandBuffer) = nullptr;
+        void* scene_capture_context = nullptr;
 
         // GPU-rendered equirect environment background. Replaces the old CPU
         // `renderEnvironmentBackground` per-pixel sampling loop.
@@ -164,6 +210,13 @@ namespace lfs::vis {
         VulkanSplitViewParams split_view;
     };
 
+    [[nodiscard]] inline bool meshUsesLeftDepth(const VulkanViewportPassParams& params,
+                                                const bool split_active) {
+        const auto& left_depth = params.split_view.left.depth_blit;
+        return split_active && !params.mesh_panels.empty() &&
+               (left_depth.depth || left_depth.external_image_view != VK_NULL_HANDLE);
+    }
+
     class LFS_VIS_API VulkanViewportPass {
     public:
         VulkanViewportPass();
@@ -174,9 +227,15 @@ namespace lfs::vis {
 
         [[nodiscard]] bool init(VulkanContext& context);
         void prepare(VulkanContext& context, const VulkanViewportPassParams& params);
+        // Validation borrows the live mesh cache synchronously; only presentation
+        // resources belong to the temporary pass. New uploads stay in the live cache.
+        void prepareImport(VulkanContext& context, const VulkanViewportPassParams& params,
+                           VulkanViewportPass* resident_mesh_resources = nullptr);
         void record(VkCommandBuffer command_buffer,
                     VkExtent2D framebuffer_extent,
                     const VulkanViewportPassParams& params);
+        [[nodiscard]] SceneUpscalerSelection sceneUpscalerSelection() const;
+        void discardImportMesh(uint64_t mesh_id);
         void shutdown();
 
     private:

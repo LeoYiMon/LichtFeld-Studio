@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/cuda_vulkan_device_identity.hpp"
 #include "core/tensor.hpp"
 #include <array>
 #include <cstddef>
@@ -33,6 +34,17 @@ namespace lfs::rendering {
         R32Sfloat,
     };
 
+    // GPU-free size check: tensor may be a top-left subrect of a padded import surface.
+    // Returns true when tensor extents are positive and fit within the imported surface.
+    [[nodiscard]] inline bool cudaVulkanTensorFitsImport(
+        const std::uint32_t tensor_width,
+        const std::uint32_t tensor_height,
+        const std::uint32_t import_width,
+        const std::uint32_t import_height) noexcept {
+        return tensor_width > 0 && tensor_height > 0 && tensor_width <= import_width &&
+               tensor_height <= import_height;
+    }
+
     struct CudaVulkanExternalImageImport {
         CudaVulkanExternalHandle memory_handle = kInvalidCudaVulkanExternalHandle;
         std::size_t allocation_size = 0;
@@ -41,28 +53,10 @@ namespace lfs::rendering {
         bool dedicated_allocation = false;
     };
 
-    struct CudaVulkanExternalBufferImport {
-        CudaVulkanExternalHandle memory_handle = kInvalidCudaVulkanExternalHandle;
-        std::size_t allocation_size = 0;
-        std::size_t size = 0;
-        bool dedicated_allocation = false;
-    };
-
     struct CudaVulkanExternalSemaphoreImport {
         CudaVulkanExternalHandle semaphore_handle = kInvalidCudaVulkanExternalHandle;
         std::uint64_t initial_value = 0;
     };
-
-    // Records the Vulkan physical-device UUID expected to back any subsequent
-    // CUDA/Vulkan interop. Call once at startup, after Vulkan device selection.
-    // The first interop init() then verifies the current CUDA device matches;
-    // mismatch is a hard failure (returns false from init() with a clear error).
-    void setExpectedVulkanDeviceUuid(const std::array<std::uint8_t, 16>& uuid);
-
-    // Lazily verifies the CUDA current device's UUID against the value passed
-    // to setExpectedVulkanDeviceUuid(). Returns std::nullopt on success, or an
-    // error message on mismatch / missing setup. Result is cached.
-    [[nodiscard]] std::optional<std::string> verifyCudaMatchesVulkanDevice();
 
     // One explicitly non-blocking CUDA lane for image copies that are ordered into Vulkan by an
     // external timeline semaphore. Never silently substitute the legacy NULL stream: that stream
@@ -105,8 +99,6 @@ namespace lfs::rendering {
     class CudaVulkanInterop {
     public:
         CudaVulkanInterop() = default;
-        CudaVulkanInterop(CudaVulkanExternalImageImport image,
-                          CudaVulkanExternalSemaphoreImport semaphore);
         ~CudaVulkanInterop();
 
         CudaVulkanInterop(const CudaVulkanInterop&) = delete;
@@ -120,8 +112,6 @@ namespace lfs::rendering {
 
         [[nodiscard]] bool valid() const;
         [[nodiscard]] const std::string& lastError() const { return last_error_; }
-        [[nodiscard]] CudaVulkanExtent2D extent() const { return extent_; }
-        [[nodiscard]] CudaVulkanImageFormat format() const { return format_; }
 
         // flip_y: when true, vertically mirror the image during the surface copy. The rasterizer
         // emits images with OpenGL's bottom-left origin (FrameMetadata::flip_y); pass true when
@@ -185,44 +175,6 @@ namespace lfs::rendering {
         cudaExternalSemaphore_t cuda_timeline_ = nullptr;
         mutable std::uint64_t last_signaled_ = 0;
         mutable std::uint64_t last_waited_ = 0;
-        mutable std::string last_error_;
-    };
-
-    class CudaVulkanBufferInterop {
-    public:
-        CudaVulkanBufferInterop() = default;
-        explicit CudaVulkanBufferInterop(CudaVulkanExternalBufferImport buffer);
-        ~CudaVulkanBufferInterop();
-
-        CudaVulkanBufferInterop(const CudaVulkanBufferInterop&) = delete;
-        CudaVulkanBufferInterop& operator=(const CudaVulkanBufferInterop&) = delete;
-        CudaVulkanBufferInterop(CudaVulkanBufferInterop&& other) noexcept;
-        CudaVulkanBufferInterop& operator=(CudaVulkanBufferInterop&& other) noexcept;
-
-        [[nodiscard]] bool init(CudaVulkanExternalBufferImport buffer);
-        void reset();
-
-        [[nodiscard]] bool valid() const;
-        [[nodiscard]] const std::string& lastError() const { return last_error_; }
-        [[nodiscard]] void* devicePointer() const { return device_ptr_; }
-        [[nodiscard]] std::size_t size() const { return size_; }
-        [[nodiscard]] bool copyFromTensor(const lfs::core::Tensor& tensor,
-                                          std::size_t byte_count,
-                                          cudaStream_t stream) const;
-        // Offset-aware variant for coalesced layouts where one CUDA-imported
-        // VkBuffer holds multiple sub-regions (xyz | rotations | scales+opacs |
-        // sh) instead of four separate allocations.
-        [[nodiscard]] bool copyFromTensor(const lfs::core::Tensor& tensor,
-                                          std::size_t byte_count,
-                                          std::size_t dst_offset,
-                                          cudaStream_t stream) const;
-
-    private:
-        cudaExternalMemory_t cuda_mem_ = nullptr;
-        void* device_ptr_ = nullptr;
-        std::size_t allocation_size_ = 0;
-        std::size_t size_ = 0;
-        mutable lfs::core::Tensor upload_source_;
         mutable std::string last_error_;
     };
 

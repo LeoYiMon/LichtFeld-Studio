@@ -33,7 +33,19 @@ namespace {
         int end_calls = 0;
         int begin_calls = 0;
         int reset_cb_calls = 0;
+        int wait_semaphore_calls = 0;
         VkResult first_submit_result = VK_ERROR_DEVICE_LOST;
+        VkResult query_result = VK_NOT_READY;
+        int query_calls = 0;
+        VkQueryResultFlags query_flags = 0;
+
+        static VKAPI_ATTR VkResult VKAPI_CALL query_results(VkDevice, VkQueryPool, uint32_t,
+                                                            uint32_t, size_t, void*, VkDeviceSize,
+                                                            VkQueryResultFlags flags) {
+            ++active()->query_calls;
+            active()->query_flags = flags;
+            return active()->query_result;
+        }
 
         static SubmitScript*& active() {
             static SubmitScript* ptr = nullptr;
@@ -84,6 +96,11 @@ namespace {
             }
             return VK_SUCCESS;
         }
+        static VKAPI_ATTR VkResult VKAPI_CALL wait_semaphores(
+            VkDevice, const VkSemaphoreWaitInfo*, uint64_t) {
+            ++active()->wait_semaphore_calls;
+            return VK_SUCCESS;
+        }
     };
 
     struct BindSubmit {
@@ -102,6 +119,8 @@ namespace {
             // paths on our forged handles. Disarm first.
             disarm_for_destruction();
         }
+
+        void collect_timestamps() { collectTimestampResults(command_batch_slots_[0], 2); }
 
         void install_fake_handles() {
             device = fakeVkHandle<VkDevice>(0x1001);
@@ -123,6 +142,9 @@ namespace {
             commandBatchInProgress = false;
             last_timeline_signal_values_.clear();
             pending_timeline_waits_.clear();
+            buffer_retire_timeline_ = fakeVkHandle<VkSemaphore>(0x5001);
+            next_buffer_retire_value_ = 1;
+            retired_buffer_shells_.clear();
         }
 
         void disarm_for_destruction() {
@@ -137,6 +159,9 @@ namespace {
                 slot.command_buffer = VK_NULL_HANDLE;
                 slot.timestamp_query_pool = VK_NULL_HANDLE;
             }
+            retired_buffer_shells_.clear();
+            buffer_retire_timeline_ = VK_NULL_HANDLE;
+            next_buffer_retire_value_ = 1;
             command_buffer = VK_NULL_HANDLE;
             timestamp_query_pool = VK_NULL_HANDLE;
             fence = VK_NULL_HANDLE;
@@ -176,7 +201,7 @@ namespace {
         d.queue_submit = &SubmitScript::queue_submit;
         d.reset_command_buffer = &SubmitScript::reset_cb;
         d.get_semaphore_counter_value = &SubmitScript::get_sem;
-        // wait_semaphores unused when pending is empty / counter is 0.
+        d.wait_semaphores = &SubmitScript::wait_semaphores;
         return d;
     }
 
@@ -233,4 +258,44 @@ TEST(VkSplatFailedSubmitNoPublish, QW6_FailThenSuccessNoFalsePublication) {
     // false pre-submit publication; value_fail must still be absent.
     EXPECT_NE(pipeline.pending_signal_of_active(), VK_NULL_HANDLE);
     EXPECT_EQ(pipeline.pending_signal_value_of_active(), value_ok);
+}
+
+TEST(VksplatTimestampTest, MissingProfilingResultsNeverBlockOrFailRendering) {
+    SubmitScript script;
+    BindSubmit bind(script);
+    TestablePipeline pipeline;
+    pipeline.install_fake_handles();
+    auto dispatch = lfs::rendering::VulkanDispatch::real();
+    dispatch.get_query_pool_results = SubmitScript::query_results;
+    pipeline.setVulkanDispatch(dispatch);
+    EXPECT_NO_THROW(pipeline.collect_timestamps());
+    EXPECT_EQ(script.query_calls, 1);
+    EXPECT_EQ(script.query_flags & VK_QUERY_RESULT_WAIT_BIT, 0u);
+    script.query_result = VK_ERROR_DEVICE_LOST;
+    try {
+        pipeline.collect_timestamps();
+        FAIL() << "device loss must remain a typed error";
+    } catch (const lfs::Exception& error) {
+        EXPECT_EQ(error.error().code(), lfs::ErrorCode::DeviceLost);
+    }
+}
+
+TEST(VksplatCommandBatchTest, SplitFrameSubmissionBurstDoesNotWaitForSlotReuse) {
+    SubmitScript script;
+    script.first_submit_result = VK_SUCCESS;
+    BindSubmit bind(script);
+
+    TestablePipeline pipeline;
+    pipeline.install_fake_handles();
+    pipeline.setVulkanDispatch(make_scripted_dispatch());
+
+    const VkSemaphore semaphore = fakeVkHandle<VkSemaphore>(0xCDEF);
+    // Measured split frames submit thirteen command batches across both panes.
+    for (std::uint64_t value = 1; value <= 13; ++value) {
+        pipeline.beginCommandBatch();
+        pipeline.endCommandBatch(/*use_fence=*/false, semaphore, value);
+    }
+
+    EXPECT_EQ(script.submit_calls, 13);
+    EXPECT_EQ(script.wait_semaphore_calls, 0);
 }

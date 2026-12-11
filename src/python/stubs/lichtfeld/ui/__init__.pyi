@@ -17,6 +17,21 @@ from . import (
 import lichtfeld
 
 
+def model_cache_snapshot() -> dict:
+    """
+    UI thread: inspect managed model files and the current Preferences operation; no hashing or downloads.
+    """
+
+def model_cache_start(model: int, action: str) -> bool:
+    """
+    UI thread: queue download, verification or removal through the shared model cache.
+    """
+
+def model_cache_cancel(job: int) -> None:
+    """
+    UI thread: cancel only the matching Preferences model operation; on-demand callers keep their own cancellation.
+    """
+
 class AppContext:
     def __init__(self) -> None: ...
 
@@ -208,14 +223,56 @@ class Theme:
 def theme() -> Theme:
     """Get the current theme"""
 
-def set_theme_vignette_enabled(arg: bool, /) -> None:
+def set_theme_vignette_enabled(enabled: bool, persist: bool = True) -> None:
     """Set theme vignette enabled"""
 
-def set_theme_vignette_intensity(arg: float, /) -> None:
+def set_theme_vignette_intensity(intensity: float, persist: bool = True) -> None:
     """Set theme vignette intensity"""
 
-def set_theme_vignette_style(arg0: float, arg1: float, arg2: float, /) -> None:
+def set_theme_vignette_style(intensity: float, radius: float, softness: float, persist: bool = True) -> None:
     """Set vignette intensity, radius, and softness"""
+
+def remember_camera_navigation() -> bool:
+    """Return whether camera navigation is persisted between launches"""
+
+def set_remember_camera_navigation(enabled: bool) -> None:
+    """Enable or disable camera navigation persistence"""
+
+def remember_camera_view_snap() -> bool:
+    """Return whether camera view snap is persisted between launches"""
+
+def set_remember_camera_view_snap(enabled: bool) -> None:
+    """Enable or disable camera view snap persistence"""
+
+def take_splat_export_request() -> list[str]: ...
+
+def get_splat_drag_preferences() -> dict: ...
+
+def set_splat_drag_preferences(arg: dict, /) -> None: ...
+
+def scene_graph_selection_markers() -> bool:
+    """Return whether Scene Graph selection markers are visible"""
+
+def set_scene_graph_selection_markers(enabled: bool) -> None:
+    """Show or hide Scene Graph selection markers"""
+
+def get_progress_bar_style() -> str:
+    """Return the status bar progress style (classic, miner, or tessle)"""
+
+def set_progress_bar_style(style: str) -> None:
+    """Set the status bar progress style (classic, miner, or tessle)"""
+
+def get_viewport_chrome_style() -> str:
+    """Return the viewport controls style (solid, translucent, or frosted)"""
+
+def set_viewport_chrome_style(style: str) -> None:
+    """Set the viewport controls style (solid, translucent, or frosted)"""
+
+def get_viewport_toolbar_position() -> str:
+    """Return the viewport toolbar position (top, centered, or free)"""
+
+def set_viewport_toolbar_position(position: str) -> None:
+    """Set the viewport toolbar position (top, centered, or free)"""
 
 class PanelSpace(enum.Enum):
     SIDE_PANEL = 0
@@ -243,6 +300,8 @@ class PanelOption(enum.Enum):
     DEFAULT_CLOSED = 1
 
     HIDE_HEADER = 2
+
+    FILL_VIEWPORT = 16
 
 class PollDependency(enum.Enum):
     NONE = 0
@@ -282,7 +341,7 @@ class Panel:
 
     update_interval_ms: int = 100
 
-    update_policy: str = 'interval'
+    update_policy: str = 'dirty'
 
     @classmethod
     def poll(cls, context) -> bool: ...
@@ -295,9 +354,20 @@ class Panel:
 
     def on_unmount(self, doc): ...
 
+    def on_visibility_changed(self, visible):
+        """
+        Release transient resources on hide, even when the document stays mounted.
+        """
+
     def on_update(self, doc): ...
 
     def on_scene_changed(self, doc): ...
+
+    def capture_chrome(self):
+        """Optional per-panel GUIL payload. Return a dict or None."""
+
+    def apply_chrome(self, payload):
+        """Restore capture_chrome() output. Missing keys keep defaults."""
 
 class PanelSummary:
     @property
@@ -358,11 +428,78 @@ def get_panel_names(space: PanelSpace = PanelSpace.FLOATING) -> list[str]:
 def set_panel_enabled(panel_id: str, enabled: bool) -> None:
     """Enable or disable a panel by id"""
 
+def get_panel_always_on_top(panel_id: str) -> bool | None:
+    """
+    Get the session pin choice, or None if the panel has no desktop window or pinning is unavailable.
+    """
+
+def set_panel_always_on_top(panel_id: str, enabled: bool) -> bool:
+    """
+    Pin a desktop panel above other windows for this session. Return whether the change succeeded.
+    """
+
+def save_startup_sidebar() -> bool:
+    """
+    Save the right sidebar as a startup default; saved .licht workspaces take precedence.
+    """
+
+def clear_startup_sidebar() -> None:
+    """
+    Clear startup sidebar defaults without changing the current project workspace.
+    """
+
+def reset_layout() -> str:
+    """
+    Reset the saved UI layout and apply the default dock arrangement immediately.
+    """
+
+def reset_window_state() -> str:
+    """
+    Reset persisted window geometry and apply the default geometry immediately.
+    """
+
 def is_panel_enabled(panel_id: str) -> bool:
     """Check if a panel is enabled"""
 
+def get_left_dock_width() -> float:
+    """
+    Get the left dock width the user chose, in logical pixels. The dock is narrower while the window is too small to fit it.
+    """
+
+def set_left_dock_width(width: float) -> None:
+    """Set the left dock width in logical pixels"""
+
 def get_main_panel_tabs() -> list[PanelSummary]:
     """Get all main panel tabs as typed panel summaries"""
+
+def get_bottom_dock_tabs() -> list[str]:
+    """Get the currently visible bottom-dock panel ids in registry order"""
+
+def get_bottom_dock_active_tab() -> str:
+    """Get the active bottom-dock panel id"""
+
+def set_bottom_dock_active_tab(panel_id: str) -> None:
+    """Set the active bottom-dock panel id"""
+
+def is_bottom_dock_collapsed() -> bool:
+    """Return whether the bottom dock is collapsed."""
+
+def set_bottom_dock_collapsed(collapsed: bool) -> None:
+    """Collapse or expand the bottom dock."""
+
+def get_bottom_dock_height() -> float:
+    """Get the bottom dock height in logical pixels."""
+
+def set_bottom_dock_height(height: float, animate_ms: int = 0) -> None:
+    """
+    Set the bottom dock height in logical pixels, optionally animating over animate_ms milliseconds.
+    """
+
+def activate_bottom_dock_tab(panel_id: str) -> None:
+    """Activate a bottom-dock panel and reopen the dock if it is collapsed."""
+
+def set_main_panel_active_tab(panel_id: str) -> None:
+    """Activate a main panel tab by panel id"""
 
 def get_panel(panel_id: str) -> PanelInfo | None:
     """Get typed panel info by id (None if not found)"""
@@ -466,21 +603,7 @@ class RmlUILayout:
 
     def unindent(self, width: float = 0.0) -> None: ...
 
-    def set_next_item_width(self, width: float) -> None: ...
-
-    def begin_group(self) -> None: ...
-
-    def end_group(self) -> None: ...
-
     def collapsing_header(self, label: str, default_open: bool = False) -> bool: ...
-
-    def tree_node(self, label: str) -> bool: ...
-
-    def tree_node_ex(self, label: str, flags: str = '') -> bool: ...
-
-    def set_next_item_open(self, is_open: bool) -> None: ...
-
-    def tree_pop(self) -> None: ...
 
     def begin_table(self, id: str, columns: int) -> bool: ...
 
@@ -527,18 +650,6 @@ class RmlUILayout:
 
     def end_menu(self) -> None: ...
 
-    def set_keyboard_focus_here(self) -> None: ...
-
-    def is_window_focused(self) -> bool: ...
-
-    def is_window_hovered(self) -> bool: ...
-
-    def capture_keyboard_from_app(self, capture: bool = True) -> None: ...
-
-    def capture_mouse_from_app(self, capture: bool = True) -> None: ...
-
-    def set_scroll_here_y(self, center_y_ratio: float = 0.5) -> None: ...
-
     def get_cursor_screen_pos(self) -> tuple[float, float]: ...
 
     def get_mouse_pos(self) -> tuple[float, float]: ...
@@ -555,21 +666,7 @@ class RmlUILayout:
 
     def close_current_popup(self) -> None: ...
 
-    def set_next_window_pos_center(self) -> None: ...
-
-    def set_next_window_pos_viewport_center(self, always: bool = False) -> None: ...
-
-    def set_next_window_focus(self) -> None: ...
-
-    def push_modal_style(self) -> None: ...
-
-    def pop_modal_style(self) -> None: ...
-
     def get_content_region_avail(self) -> tuple[float, float]: ...
-
-    def get_cursor_pos(self) -> tuple[float, float]: ...
-
-    def set_cursor_pos_x(self, x: float) -> None: ...
 
     def calc_text_size(self, text: str) -> tuple[float, float]: ...
 
@@ -586,8 +683,6 @@ class RmlUILayout:
     def toolbar_button(self, id: str, texture_id: int, size: tuple[float, float], selected: bool = False, disabled: bool = False, tooltip: str = '') -> bool: ...
 
     def invisible_button(self, id: str, size: tuple[float, float]) -> bool: ...
-
-    def set_cursor_pos(self, pos: tuple[float, float]) -> None: ...
 
     def begin_child(self, id: str, size: tuple[float, float], border: bool = False) -> bool: ...
 
@@ -607,24 +702,6 @@ class RmlUILayout:
 
     def pop_id(self) -> None: ...
 
-    def begin_window(self, title: str, flags: int = 0) -> bool: ...
-
-    def begin_window_closable(self, title: str, flags: int = 0) -> tuple[bool, bool]: ...
-
-    def end_window(self) -> None: ...
-
-    def push_window_style(self) -> None: ...
-
-    def pop_window_style(self) -> None: ...
-
-    def set_next_window_pos(self, pos: tuple[float, float], first_use: bool = False) -> None: ...
-
-    def set_next_window_size(self, size: tuple[float, float], first_use: bool = False) -> None: ...
-
-    def set_next_window_pos_centered(self, first_use: bool = False) -> None: ...
-
-    def set_next_window_bg_alpha(self, alpha: float) -> None: ...
-
     def get_viewport_pos(self) -> tuple[float, float]: ...
 
     def get_viewport_size(self) -> tuple[float, float]: ...
@@ -632,16 +709,6 @@ class RmlUILayout:
     def get_dpi_scale(self) -> float: ...
 
     def set_mouse_cursor_hand(self) -> None: ...
-
-    def push_style_var(self, var: str, value: float) -> None: ...
-
-    def push_style_var_vec2(self, var: str, value: tuple[float, float]) -> None: ...
-
-    def pop_style_var(self, count: int = 1) -> None: ...
-
-    def push_style_color(self, col: str, color: object) -> None: ...
-
-    def pop_style_color(self, count: int = 1) -> None: ...
 
     def prop(self, data: object, prop_id: str, text: str | None = None) -> tuple[bool, object]: ...
 
@@ -667,56 +734,6 @@ class RmlUILayout:
 
     def template_list(self, list_type_id: str, list_id: str, data: object, prop_id: str, active_data: object, active_prop: str, rows: int = 5) -> tuple[int, int]: ...
 
-    def menu(self, menu_id: str, text: str = '', icon: str = '') -> None: ...
-
-    def popover(self, panel_id: str, text: str = '', icon: str = '') -> None: ...
-
-    def draw_circle(self, x: float, y: float, radius: float, color: object, segments: int = 32, thickness: float = 1.0) -> None: ...
-
-    def draw_circle_filled(self, x: float, y: float, radius: float, color: object, segments: int = 32) -> None: ...
-
-    def draw_rect(self, x0: float, y0: float, x1: float, y1: float, color: object, thickness: float = 1.0) -> None: ...
-
-    def draw_rect_filled(self, x0: float, y0: float, x1: float, y1: float, color: object, background: bool = False) -> None: ...
-
-    def draw_rect_rounded(self, x0: float, y0: float, x1: float, y1: float, color: object, rounding: float, thickness: float = 1.0, background: bool = False) -> None: ...
-
-    def draw_rect_rounded_filled(self, x0: float, y0: float, x1: float, y1: float, color: object, rounding: float, background: bool = False) -> None: ...
-
-    def draw_triangle_filled(self, x0: float, y0: float, x1: float, y1: float, x2: float, y2: float, color: object, background: bool = False) -> None: ...
-
-    def draw_line(self, x0: float, y0: float, x1: float, y1: float, color: object, thickness: float = 1.0) -> None: ...
-
-    def draw_polyline(self, points: object, color: object, closed: bool = False, thickness: float = 1.0) -> None: ...
-
-    def draw_poly_filled(self, points: object, color: object) -> None: ...
-
-    def draw_text(self, x: float, y: float, text: str, color: object, background: bool = False) -> None: ...
-
-    def draw_window_rect_filled(self, x0: float, y0: float, x1: float, y1: float, color: object) -> None: ...
-
-    def draw_window_rect(self, x0: float, y0: float, x1: float, y1: float, color: object, thickness: float = 1.0) -> None: ...
-
-    def draw_window_rect_rounded(self, x0: float, y0: float, x1: float, y1: float, color: object, rounding: float, thickness: float = 1.0) -> None: ...
-
-    def draw_window_rect_rounded_filled(self, x0: float, y0: float, x1: float, y1: float, color: object, rounding: float) -> None: ...
-
-    def draw_window_line(self, x0: float, y0: float, x1: float, y1: float, color: object, thickness: float = 1.0) -> None: ...
-
-    def draw_window_text(self, x: float, y: float, text: str, color: object) -> None: ...
-
-    def draw_window_triangle_filled(self, x0: float, y0: float, x1: float, y1: float, x2: float, y2: float, color: object) -> None: ...
-
-    def crf_curve_preview(self, label: str, gamma: float, toe: float, shoulder: float, gamma_r: float = 0.0, gamma_g: float = 0.0, gamma_b: float = 0.0) -> None:
-        """
-        Unsupported in layout APIs; use the retained RmlUi <crf-curve> custom element.
-        """
-
-    def chromaticity_diagram(self, label: str, red_x: float, red_y: float, green_x: float, green_y: float, blue_x: float, blue_y: float, neutral_x: float, neutral_y: float, range: float = 0.5) -> tuple[bool, list[float]]:
-        """
-        Unsupported in layout APIs; use the retained RmlUi <chromaticity-diagram> custom element.
-        """
-
     def progress_bar(self, fraction: float, overlay: str = '', width: float = 0.0, height: float = 0.0) -> None: ...
 
     def set_tooltip(self, text: str) -> None: ...
@@ -734,18 +751,6 @@ class RmlUILayout:
     def get_mouse_wheel(self) -> float: ...
 
     def get_mouse_delta(self) -> tuple[float, float]: ...
-
-    def begin_drag_drop_source(self) -> bool: ...
-
-    def set_drag_drop_payload(self, type: str, data: str) -> None: ...
-
-    def end_drag_drop_source(self) -> None: ...
-
-    def begin_drag_drop_target(self) -> bool: ...
-
-    def accept_drag_drop_payload(self, type: str) -> str | None: ...
-
-    def end_drag_drop_target(self) -> None: ...
 
 class RmlSubLayout:
     def __enter__(self) -> RmlSubLayout: ...
@@ -873,10 +878,6 @@ class RmlSubLayout:
 
     def collapsing_header(self, label: str, default_open: bool = False) -> bool: ...
 
-    def tree_node(self, label: str) -> bool: ...
-
-    def tree_pop(self) -> None: ...
-
     def begin_table(self, id: str, columns: int) -> bool: ...
 
     def table_setup_column(self, label: str, width: float = 0.0) -> None: ...
@@ -969,6 +970,23 @@ def invoke_hooks(panel: str, section: str, prepend: bool = False) -> None:
 def hook(panel: str, section: str, position: str = 'append') -> object:
     """Decorator to register a UI hook for a panel section"""
 
+def add_tick_callback(callback: object) -> None:
+    """Register a callback invoked once per GUI frame on the UI thread."""
+
+def remove_tick_callback(callback: object) -> None:
+    """Unregister a per-frame UI tick callback."""
+
+def on_tick(callback: object) -> object:
+    """Decorator to register a per-frame UI tick callback."""
+
+def add_key_handler(callback: object) -> None:
+    """
+    Register a UI key press handler (logical_key, physical_key, mods, repeat) -> bool.
+    """
+
+def remove_key_handler(callback: object) -> None:
+    """Unregister a UI key press handler."""
+
 class MenuLocation(enum.Enum):
     FILE = 0
 
@@ -1032,7 +1050,17 @@ def poll_operator(id: str) -> bool:
 def get_operator_ids() -> list[str]:
     """Get list of registered operator ids"""
 
-def confirm_dialog(title: str, message: str, buttons: Sequence[str] = ['OK', 'Cancel'], callback: object | None = None) -> None:
+def form_dialog(key: str, title: str, body_rml: str, buttons: list, callback: object, on_change: object | None = None, width: int = 640) -> bool:
+    """
+    Show a form in the shared modal overlay. Escape user text in body_rml; callbacks receive native form values.
+    """
+
+def form_dialog_update(key: str, buttons: list, body_rml: str | None = None) -> bool:
+    """
+    Update a matching live or queued form. Omit body_rml to preserve input focus and values.
+    """
+
+def confirm_dialog(title: str, message: str, buttons: Sequence[str] = ['OK', 'Cancel'], callback: object | None = None, style: str = 'info') -> None:
     """Show a confirmation dialog with custom buttons"""
 
 def input_dialog(title: str, message: str, default_value: str = '', callback: object | None = None) -> None:
@@ -1041,8 +1069,36 @@ def input_dialog(title: str, message: str, default_value: str = '', callback: ob
 def message_dialog(title: str, message: str, style: str = 'info', callback: object | None = None) -> None:
     """Show a message dialog (style: 'info', 'warning', or 'error')"""
 
-def request_redraw() -> None:
-    """Request a UI redraw on next frame"""
+def modal_get() -> dict | None:
+    """
+    Return the currently shown modal dialog as a dict, or None if none is open
+    """
+
+def modal_press(label: str) -> bool:
+    """
+    Press an enabled modal button by label. Returns False if no matching enabled button.
+    """
+
+def get_panel_object(panel_id: str) -> object:
+    """
+    Get the Python object for a retained Python panel, or None if unavailable
+    """
+
+def begin_drag_payload(type: str, data: str, label: str = '') -> int:
+    """
+    Begin one typed cross-context RmlUI drag payload and return its source token
+    """
+
+def end_drag_payload(token: int) -> None:
+    """Mark a cross-context RmlUI drag payload released for target resolution"""
+
+def cancel_drag_payload(token: int) -> None:
+    """Cancel a cross-context RmlUI drag payload"""
+
+def request_redraw(delay: float = 0.0) -> None:
+    """
+    Request a UI redraw; with delay > 0, schedule it no later than that many seconds from now.
+    """
 
 def consume_redraw_request() -> bool:
     """Consume and return pending redraw request flag"""
@@ -1931,7 +1987,7 @@ class UILayout:
         """
 
     def template_tree(self, label: str, draw_callback: object, default_open: bool = False) -> bool:
-        """Unsupported on UILayout; use RmlUILayout.tree_node/tree_pop."""
+        """Unsupported on UILayout; use RmlUILayout.collapsing_header."""
 
     def template_id(self, label: str, items: Sequence[str], current_id: str) -> tuple[bool, str]:
         """Unsupported on UILayout; use RmlUILayout.combo."""
@@ -1951,6 +2007,19 @@ def open_folder_dialog(title: str = 'Select Folder', start_dir: str = '') -> str
     Open a folder selection dialog. Returns empty string if cancelled. title is accepted for compatibility and currently ignored.
     """
 
+def open_file_dialog(start_dir: str = '') -> str:
+    """Open a native file picker. Returns an empty string on cancellation."""
+
+def open_project_file_dialog(start_dir: str = '') -> str:
+    """
+    Open a file dialog to select a LichtFeld project (.licht). Returns empty string if cancelled.
+    """
+
+def save_project_file_dialog(default_name: str = 'project.licht', start_dir: str = '') -> str:
+    """
+    Choose a destination for a new LichtFeld project. Returns empty string if cancelled.
+    """
+
 def open_ply_file_dialog(start_dir: str = '') -> str:
     """
     Open a file dialog to select a splat file (.ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz). Returns empty string if cancelled.
@@ -1959,6 +2028,11 @@ def open_ply_file_dialog(start_dir: str = '') -> str:
 def open_mesh_file_dialog(start_dir: str = '') -> str:
     """
     Open a file dialog to select a mesh file. Returns empty string if cancelled.
+    """
+
+def open_init_file_dialog(start_dir: str = '') -> str:
+    """
+    Open a file dialog to select a training initialization file: a splat, point cloud or mesh. Returns empty string if cancelled.
     """
 
 def open_checkpoint_file_dialog() -> str:
@@ -2001,10 +2075,14 @@ def save_laz_file_dialog(default_name: str = 'export') -> str:
     Open a save file dialog for LAZ compressed files. Returns empty string if cancelled.
     """
 
+def save_text_file_dialog(default_name: str = 'lichtfeld_logs') -> str:
+    """Choose a text log export path. Returns empty string if cancelled."""
+
 def save_json_file_dialog(default_name: str = 'config.json') -> str:
-    """
-    Open a save file dialog for JSON files. Returns empty string if cancelled.
-    """
+    """Choose a JSON path. Returns empty string if cancelled."""
+
+def save_json_file_dialog_with_confirmation(default_name: str = 'config.json') -> tuple[str, bool]:
+    """Return (JSON path, overwrite_confirmed); empty path on cancellation."""
 
 def save_png_file_dialog(default_name: str = 'export.png') -> str:
     """
@@ -2026,9 +2104,29 @@ def save_sog_file_dialog(default_name: str = 'export') -> str:
     Open a save file dialog for SOG files. Returns empty string if cancelled.
     """
 
+def save_ssog_file_dialog(default_name: str = 'export') -> str:
+    """
+    Open a save file dialog for SSOG files. Returns empty string if cancelled.
+    """
+
 def save_spz_file_dialog(default_name: str = 'export') -> str:
     """
     Open a save file dialog for SPZ files. Returns empty string if cancelled.
+    """
+
+def save_asog_file_dialog(default_name: str = 'export') -> str:
+    """
+    Open a save file dialog for an ASOG file. Returns empty string if cancelled.
+    """
+
+def save_trigsbin_file_dialog(default_name: str = 'export') -> str:
+    """
+    Open a save file dialog for a TRiGS file. Returns empty string if cancelled.
+    """
+
+def save_glb_file_dialog(default_name: str = 'export') -> str:
+    """
+    Open a save file dialog for GLB (SPZ glTF) files. Returns empty string if cancelled.
     """
 
 def save_usd_file_dialog(default_name: str = 'export') -> str:
@@ -2066,6 +2164,21 @@ def open_video_file_dialog() -> str:
     Open a file dialog to select a video file. Returns empty string if cancelled.
     """
 
+def open_slam_capture_file_dialog() -> str:
+    """
+    Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.
+    """
+
+def open_slam_capture_files_dialog() -> list[str]:
+    """
+    Open a multi-file dialog to select one or more videos or an MCAP SLAM capture. Returns empty list if cancelled.
+    """
+
+def open_new_project_file_dialog(start_dir: str = '') -> str:
+    """
+    Open a file dialog to select a splat file, video (.mp4, .insv, .osv), or .mcap capture.
+    """
+
 def open_url(url: str) -> None:
     """Open a URL in the default browser."""
 
@@ -2099,15 +2212,23 @@ class Key(enum.Enum):
 
     END = 520
 
+    B = 547
+
+    E = 550
+
     F = 551
 
     I = 554
 
     M = 558
 
+    O = 560
+
     R = 563
 
     T = 565
+
+    X = 569
 
     _1 = 537
 
@@ -2130,6 +2251,34 @@ def is_ctrl_down() -> bool:
 
 def is_shift_down() -> bool:
     """Check if Shift is currently held"""
+
+def is_mouse_button_down(button: int = 0) -> bool:
+    """Check if a mouse button is held: 0 left, 1 right, 2 middle"""
+
+def begin_value_drag() -> bool:
+    """
+    Hide and lock the pointer for a value drag from a UI event handler. Motion keeps accumulating past the window edge; returns False when the pointer cannot be locked.
+    """
+
+def take_value_drag_delta() -> float:
+    """
+    Horizontal pointer motion in window points since the previous call during a value drag.
+    """
+
+def value_drag_state() -> str:
+    """
+    'active' while the value drag holds the pointer, 'cancelled' after Escape, the right button or focus loss ended it, otherwise 'idle'.
+    """
+
+def request_viewport_overlay_sync() -> None:
+    """
+    Run the viewport overlay's document sync on the next frame. It does not wake the frame loop; pair it with request_redraw when no input will arrive.
+    """
+
+def end_value_drag() -> None:
+    """
+    Release the value drag pointer lock and return the pointer to where the drag started.
+    """
 
 @overload
 def tr(key: str) -> str:
@@ -2154,14 +2303,32 @@ def register_popup_draw_callback(callback: object) -> None:
 def unregister_popup_draw_callback(callback: object) -> None:
     """Unregister a legacy popup draw callback"""
 
-def on_show_dataset_load_popup(callback: object) -> None:
-    """Register callback for ShowDatasetLoadPopup event"""
+def on_show_new_project_dialog(callback: object) -> None:
+    """Register callback for ShowNewProjectDialog event"""
 
 def on_show_resume_checkpoint_popup(callback: object) -> None:
     """Register callback for ShowResumeCheckpointPopup event"""
 
 def on_request_exit(callback: object) -> None:
-    """Register callback for RequestExit event"""
+    """
+    Register callback for the close-decision prompt (receives training_in_progress: bool)
+    """
+
+def on_project_switch_confirmation(callback: object) -> None:
+    """Register callback for a dirty project-switch decision"""
+
+def on_show_load_file_confirmation(callback: object) -> None:
+    """
+    Register callback for a load-file wipe confirmation (receives paths: list[str], is_dataset: bool, replace: bool)
+    """
+
+def on_show_load_file_confirmation_with_batch(callback: object) -> None:
+    """
+    Register a load-file confirmation callback with batch provenance (receives paths: list[str], is_dataset: bool, replace: bool, user_batch: bool). Replaces the callback registered through either load-file confirmation API.
+    """
+
+def on_stop_training_confirmation(callback: object) -> None:
+    """Register callback for a stop-training project-switch decision"""
 
 def on_open_camera_preview(callback: object) -> None:
     """Register callback for OpenCameraPreview event"""
@@ -2172,11 +2339,19 @@ def set_exit_popup_open(open: bool) -> None:
 def get_active_tool() -> str:
     """Get the currently active tool id from C++ EditorContext"""
 
+def consume_tool_restore_guard() -> bool:
+    """Consume the one-shot native tool restore guard"""
+
 def is_tool_available(id: str) -> bool:
     """Check whether a builtin tool is currently available"""
 
 def set_active_tool(id: str) -> None:
     """Set the active tool via C++ event"""
+
+def activate_crop_tool(role: str) -> bool:
+    """
+    Activate the pre-training roi or crop tool and select its volume, creating a box when there is none
+    """
 
 def set_active_operator(id: str, gizmo_type: str = '') -> None:
     """Set active operator with optional gizmo type"""
@@ -2229,7 +2404,7 @@ def clear_gizmo() -> None:
 def get_active_submode() -> str:
     """Get active selection submode"""
 
-def set_selection_mode(mode: str) -> None:
+def set_selection_mode(mode: str, mark_session_dirty: bool = True) -> None:
     """Set selection mode"""
 
 def execute_mirror(axis: str) -> None:
@@ -2250,13 +2425,15 @@ def is_gt_comparison_active() -> bool:
     """
 
 def get_gt_comparison_mode() -> str:
-    """Get ground-truth comparison mode: rgb, normal, or depth."""
+    """Get ground-truth comparison mode: rgb, normal, depth, or loss."""
 
 def set_gt_comparison_mode(mode: str) -> None:
     """Set ground-truth comparison mode."""
 
 def cycle_gt_comparison_mode() -> str:
-    """Cycle ground-truth comparison mode: rgb -> normal -> depth -> rgb."""
+    """
+    Cycle ground-truth comparison mode: rgb -> normal -> depth -> loss -> rgb.
+    """
 
 def reveal_in_file_manager(path: str) -> bool:
     """
@@ -2267,7 +2444,7 @@ def apply_cropbox() -> None:
     """Apply the selected cropbox"""
 
 def set_crop_tool_shape(shape: str) -> None:
-    """Set the active crop tool shape: box or ellipsoid"""
+    """Set the active crop tool shape: box, ellipsoid, or polygon"""
 
 def get_crop_tool_shape() -> str:
     """Get the active crop tool shape"""
@@ -2285,6 +2462,122 @@ def apply_crop_tool() -> None:
     Apply the active crop tool primitive through the node-backed crop command path
     """
 
+def set_crop_polygon_outline(uuid: str, vertices: Sequence[Sequence[float]]) -> bool:
+    """Update a crop polygon outline in one undo step"""
+
+def start_crop_polygon() -> None:
+    """
+    Edit the selected splat's or point cloud's crop polygon, or start drawing one on a camera-facing plane
+    """
+
+class ModelAlignmentDisplayMode(enum.Enum):
+    SEPARATE = 0
+
+    OVERLAY_LEFT = 1
+
+    OVERLAY_RIGHT = 2
+
+    WIPE = 3
+
+class ModelAlignmentState:
+    @property
+    def active(self) -> bool: ...
+
+    @property
+    def preview(self) -> bool: ...
+
+    @property
+    def can_apply(self) -> bool: ...
+
+    @property
+    def linked(self) -> bool: ...
+
+    @property
+    def display_mode(self) -> ModelAlignmentDisplayMode: ...
+
+    @property
+    def can_swap_roles(self) -> bool: ...
+
+    @property
+    def can_delete_pair(self) -> bool: ...
+
+    @property
+    def can_undo(self) -> bool: ...
+
+def get_model_alignment_state() -> ModelAlignmentState:
+    """Current model alignment controls with named fields"""
+
+def swap_model_alignment_roles() -> None:
+    """Swap reference and moving model before picking points"""
+
+def set_model_alignment_display(mode: ModelAlignmentDisplayMode) -> None:
+    """
+    Choose separate views, an overlay in either panel, or a shared-camera wipe
+    """
+
+def set_model_alignment_camera_link(linked: bool) -> None:
+    """Link or unlink navigation in the alignment preview"""
+
+def cancel_model_alignment() -> None:
+    """Cancel model alignment and restore the previous views"""
+
+def undo_model_alignment() -> None:
+    """Undo the last point edit or exit alignment preview"""
+
+def delete_model_alignment_pair() -> None:
+    """Delete the selected matching point pair"""
+
+def apply_model_alignment() -> bool:
+    """Apply the matching-point alignment and end the session"""
+
+def clear_model_alignment_points() -> None:
+    """Clear matching points while keeping them available to Undo"""
+
+def toggle_model_alignment_preview() -> None:
+    """Switch between picking matching points and previewing model alignment"""
+
+def can_apply_align() -> bool:
+    """True when the align tool has 3 non-degenerate points ready to apply"""
+
+def apply_align() -> bool:
+    """Request the running align modal to apply the current triangle"""
+
+def clear_align_points() -> None:
+    """Request the running align modal to clear all picked points"""
+
+def get_align_preview() -> bool:
+    """Whether the alignment result is being previewed"""
+
+def toggle_align_preview() -> None:
+    """Switch between the original scene and the alignment preview"""
+
+def get_align_axis_snap() -> bool:
+    """Whether align plane-normal axis snap is enabled"""
+
+def set_align_axis_snap(enabled: bool) -> None:
+    """Enable or disable align plane-normal axis snap (session lifetime)"""
+
+def get_align_edge_to_axis() -> bool:
+    """Whether align edge-to-+X in-plane yaw is enabled"""
+
+def set_align_edge_to_axis(enabled: bool) -> None:
+    """Enable or disable align edge-to-+X in-plane yaw (session lifetime)"""
+
+def can_apply_scale_distance() -> bool:
+    """True when 2 valid points are picked for scale distance"""
+
+def get_scale_distance_measured() -> float:
+    """Get measured distance between 2 picked points"""
+
+def apply_scale_distance(target_distance: float) -> bool:
+    """Request scale distance modal to rescale scene"""
+
+def clear_scale_distance() -> None:
+    """Request scale distance modal to clear picked points"""
+
+def get_scale_distance_points() -> list[list[float]]:
+    """Get picked points for scale distance tool"""
+
 def fit_crop_tool(use_percentile: bool = False) -> None:
     """
     Fit the active crop tool primitive through the node-backed crop command path
@@ -2297,6 +2590,16 @@ def reset_crop_tool() -> None:
 
 def delete_crop_tool_volume() -> None:
     """Delete the active crop tool primitive and leave the crop tool"""
+
+def toggle_crop_tool_inverse() -> None:
+    """
+    Invert the selected crop polygon, crop box or ellipsoid, as the pie menu's Invert does
+    """
+
+def get_crop_tool_inverse() -> bool | None:
+    """
+    Whether the crop volume Invert acts on is inverted, or None without one
+    """
 
 def fit_cropbox_to_scene(use_percentile: bool = False) -> None:
     """Fit cropbox to scene bounds"""
@@ -2323,7 +2626,7 @@ def duplicate_node(name: str) -> None:
     """Duplicate a node and its children"""
 
 def merge_group(name: str) -> None:
-    """Merge group children into a single PLY"""
+    """Merge group children into a single model"""
 
 def save_node_to_disk(node_name: str) -> None:
     """
@@ -2341,6 +2644,57 @@ def load_thumbnail(path: str, max_size: int) -> tuple:
 def release_texture(texture_id: int) -> None:
     """Release a UI texture"""
 
+def release_rml_texture(source: str) -> bool:
+    """Release a cached RmlUi texture by source URL"""
+
+def on_open_image_preview(callback: object, include_sequence: bool = False) -> None:
+    """
+    Register the preview callback for extracted images; optionally receive extraction-run metadata as a third argument.
+    """
+
+def sam_preview_submit(path: str, revision: str, mtime_ns: int, size_bytes: int, points: Sequence[Sequence[float]], box: Sequence[float] | None = None, refine_request: int = 0, refine_candidate: int = -1, weights: str = '', export_candidate: int = -1, exclude: bool = False, sequence: object | None = None, semantic: object | None = None) -> int:
+    """
+    UI thread: queue native SAM inference, bounded text/category detection, sequence tracking/inspection, or render a selected original-resolution mask. Semantic descriptions are BERT token ID lists; optional frames [first, last] searches an inclusive zero-based extraction interval without approving or saving proposals. The shared cache downloads the verified native LLMDet Tiny archive. Apply is a separate explicit action.
+    """
+
+def sam_preview_sequence_frames(run: str, first: int = 0, count: int = 64) -> list:
+    """
+    UI thread: read at most 256 current frame summaries from an extraction run.
+    """
+
+def sam_preview_approve_frames(run: str, updates: Sequence[tuple[int, int, bool]]) -> bool:
+    """
+    UI thread: atomically approve/revoke a group of (index, revision, approved) updates. Missing, duplicate or stale frames reject the whole group.
+    """
+
+def sam_preview_end_sequence(run: str) -> None:
+    """
+    UI thread: release an extraction review document; old run IDs cannot close a new document.
+    """
+
+def sam_preview_invalidate_frame(run: str, index: int) -> None:
+    """
+    UI thread: revoke a changed frame's proposal/approval while idle. Reject active work and preserve saved masks.
+    """
+
+def sam_preview_poll() -> dict:
+    """UI thread: inspect the current disposable SAM proposal."""
+
+def sam_preview_close() -> None:
+    """
+    UI thread: cancel the SAM session and retire GPU resources asynchronously.
+    """
+
+def sam_preview_apply(camera_uuid: str, request: int) -> None:
+    """
+    UI thread: apply the rendered full-resolution proposal to its unchanged source camera, with shared undo and project persistence.
+    """
+
+def preview_texture_status(source: str, document: rml.RmlDocument | None = None) -> str:
+    """
+    UI thread: return unknown, pending, ready or error for a revisioned preview URL in the given document, or the main context when omitted.
+    """
+
 def get_image_info(path: str) -> tuple:
     """
     Get image dimensions without loading pixel data, returns (width, height, channels)
@@ -2348,7 +2702,9 @@ def get_image_info(path: str) -> tuple:
 
 def sample_image_color(path: str, x: int, y: int, radius: int = 10) -> tuple:
     """
-    Sample average color around pixel (x, y) within given radius, returns (r, g, b) in 0..1
+    Sample source pixels as (r, g, b) in 0..1. Releases the GIL during image IO.
+    Raises RuntimeError on decode failure and ValueError on invalid coordinates or radius.
+    Unlike earlier versions, failures raise instead of returning (0, 0, 0); plugins must handle errors.
     """
 
 def preload_image_async(path: str) -> None:
@@ -2375,6 +2731,11 @@ def section_header(text: str) -> None:
 def set_sequencer_visible(visible: bool) -> None:
     """Set sequencer panel visibility"""
 
+def show_sequencer_export() -> bool:
+    """
+    Open the sequencer and its video export dialog; returns false when video export is unavailable
+    """
+
 def is_drag_hovering() -> bool:
     """Check if files are being dragged over the window"""
 
@@ -2395,6 +2756,9 @@ def get_import_state() -> dict:
 
 def dismiss_import() -> None:
     """Dismiss the import completion overlay"""
+
+def cancel_gallery_import() -> bool:
+    """Request gallery import cancellation without waiting for its worker"""
 
 def get_video_export_state() -> dict:
     """Get current video export progress state"""
@@ -2467,13 +2831,60 @@ class SequencerUIState:
     def sequence_fps(self, arg: float, /) -> None: ...
 
     @property
+    def camera_width(self) -> int:
+        """Sequence camera aspect width (1-8192)"""
+
+    @camera_width.setter
+    def camera_width(self, arg: int, /) -> None: ...
+
+    @property
+    def camera_height(self) -> int:
+        """Sequence camera aspect height (1-8192)"""
+
+    @camera_height.setter
+    def camera_height(self, arg: int, /) -> None: ...
+
+    @property
+    def framerate(self) -> int:
+        """Video export FPS numerator"""
+
+    @property
+    def framerate_denominator(self) -> int:
+        """Video export FPS denominator"""
+
+    @property
+    def export_fit(self) -> int:
+        """Video fitting: 0 fit, 1 crop, 2 stretch"""
+
+    @property
     def selected_keyframe(self) -> int: ...
 
 def get_sequencer_state() -> SequencerUIState:
     """Get sequencer UI state for modification"""
 
+def get_reveal_clip() -> object:
+    """
+    Read the live sequencer reveal clip, including shader_id for Custom, or None if absent
+    """
+
+def set_reveal_clip(value: dict) -> bool:
+    """
+    Set the live sequencer reveal clip; Custom (effect 12) requires shader_id; returns false for invalid input
+    """
+
+def remove_reveal_clip() -> bool:
+    """Remove the live sequencer reveal clip"""
+
 def has_keyframes() -> bool:
     """Check if sequencer has any keyframes"""
+
+def get_camera_path() -> object:
+    """
+    Get the native camera path with clip duration, loop mode and playback speed
+    """
+
+def set_camera_path(value: dict) -> bool:
+    """Restore a native camera path including loop mode and playback speed"""
 
 def save_camera_path(path: str) -> bool:
     """Save camera path to JSON file"""
@@ -2487,8 +2898,10 @@ def clear_keyframes() -> None:
 def set_playback_speed(speed: float) -> None:
     """Set sequencer playback speed"""
 
-def export_video(width: int, height: int, framerate: int, crf: int) -> None:
-    """Export video with specified settings"""
+def export_video(width: int, height: int, framerate: int, crf: int, path: str = '', include_provenance: bool = True, framerate_denominator: int = 1, camera_width: int = 0, camera_height: int = 0, framing: str = 'fit') -> None:
+    """
+    Export video with specified settings. Without a path a save dialog opens, which a script cannot answer; pass one to export directly. include_provenance (default true) writes a full provenance stamp into the video comment; when false, a minimal build stamp is still embedded. FPS is framerate/framerate_denominator. Camera aspect defaults to the output size (0, 0); framing is 'fit', 'crop' (alias 'fill'), or 'stretch'.
+    """
 
 def add_keyframe() -> None:
     """Add a keyframe at current camera position"""
@@ -2506,7 +2919,9 @@ def select_keyframe(index: int) -> None:
     """Select keyframe in timeline"""
 
 def delete_keyframe(index: int) -> None:
-    """Delete keyframe by index"""
+    """
+    Delete a real keyframe by index, including the first; synthetic loop points cannot be deleted
+    """
 
 def set_keyframe_easing(index: int, easing: int) -> None:
     """
@@ -2522,12 +2937,18 @@ def draw_console_button() -> None:
 def toggle_system_console() -> None:
     """Toggle system console visibility"""
 
+def toggle_vram_hud() -> None:
+    """Toggle the VRAM diagnostics HUD overlay"""
+
+def is_perf_hud_visible() -> bool:
+    """True when the performance HUD is currently shown"""
+
 def is_windows_platform() -> bool:
     """Returns true on Windows"""
 
 def register_file_associations() -> bool:
     """
-    Register LichtFeld Studio as a supported handler for .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz files (Windows only)
+    Register LichtFeld Studio as a supported handler for .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz, .licht files (Windows only)
     """
 
 def open_file_association_settings() -> bool:
@@ -2537,12 +2958,12 @@ def open_file_association_settings() -> bool:
 
 def unregister_file_associations() -> bool:
     """
-    Remove LichtFeld Studio file associations for .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz (Windows only)
+    Remove LichtFeld Studio file associations for .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz, .licht (Windows only)
     """
 
 def are_file_associations_registered() -> bool:
     """
-    Check if LichtFeld Studio is the default handler for .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz (Windows only)
+    Check if LichtFeld Studio is the default handler for .ply, .sog, .spz, .rad, .usd, .usda, .usdc, .usdz, .licht (Windows only)
     """
 
 def get_pivot_mode() -> int:
@@ -2562,6 +2983,10 @@ def get_multi_transform_mode() -> int:
 
 def set_multi_transform_mode(mode: int) -> None:
     """Set multi-transform mode (0=Group, 1=Individual)"""
+
+MULTI_TRANSFORM_MODE_SELECTION: int = 0
+
+MULTI_TRANSFORM_MODE_INDIVIDUAL: int = 1
 
 def request_thumbnail(video_id: str) -> None:
     """Request download of a YouTube thumbnail for the given video ID"""
@@ -2590,9 +3015,6 @@ def free_plugin_icons(plugin_name: str) -> None:
 def free_plugin_textures(plugin_name: str) -> None:
     """Free all dynamic textures associated with a plugin"""
 
-def set_save_asset_callback(save_cb: Callable) -> None:
-    """Set callback for Save Asset operation from scene graph"""
-
 class DynamicTexture:
     @overload
     def __init__(self) -> None: ...
@@ -2603,6 +3025,11 @@ class DynamicTexture:
     def update(self, tensor: lichtfeld.Tensor) -> None: ...
 
     def destroy(self) -> None: ...
+
+    def rml_src(self, width: int = 0, height: int = 0) -> str:
+        """
+        RmlUI image source owned by this texture; release it before destroying the texture
+        """
 
     @property
     def id(self) -> int: ...
@@ -2615,6 +3042,9 @@ class DynamicTexture:
 
     @property
     def valid(self) -> bool: ...
+
+    @property
+    def rml_source(self) -> str: ...
 
     @property
     def uv1(self) -> tuple[float, float]: ...
@@ -2633,8 +3063,30 @@ def set_theme(name: str) -> None:
 def get_theme() -> str:
     """Get current stable theme id"""
 
+def set_theme_family(family_id: str, mode: str) -> bool:
+    """Select a theme family using dark, light, or automatic system mode"""
+
+def get_theme_family() -> str:
+    """Get the selected theme family id"""
+
+def get_theme_mode() -> str:
+    """Get the selected family mode: dark, light, or auto"""
+
+def supports_system_theme() -> bool:
+    """
+    Return whether automatic OS light/dark detection is available in this session
+    """
+
 def themes() -> list:
     """Get available theme presets with stable ids and UI metadata"""
+
+def get_native_floating_windows() -> bool:
+    """
+    Whether floating panels use native windows on the next application start.
+    """
+
+def set_native_floating_windows(enabled: bool) -> None:
+    """Save the experimental window mode. Requires an application restart."""
 
 def set_ui_scale(scale: float) -> None:
     """Set UI scale (0.0 = auto from OS, or 1.0-4.0)"""
@@ -2644,6 +3096,236 @@ def get_ui_scale() -> float:
 
 def get_ui_scale_preference() -> float:
     """Get saved UI scale preference (0.0 = auto)"""
+
+def set_zoom_speed_preference(speed: float, persist: bool = True) -> None:
+    """Set the default camera zoom speed (1-100)"""
+
+def get_zoom_speed_preference() -> float:
+    """Get the default camera zoom speed"""
+
+def set_navigation_speed_preference(speed: float, persist: bool = True) -> None:
+    """Set the default WASD navigation speed (1-100)"""
+
+def get_camera_browse_repeat() -> bool:
+    """Get whether held camera shortcuts repeat through dataset images"""
+
+def set_camera_browse_repeat(enabled: bool) -> None:
+    """Enable held camera shortcuts through dataset images"""
+
+def get_camera_selection_operation() -> str:
+    """Get the Scene Graph camera-selection dialog operation"""
+
+def get_camera_selection_group_id() -> int:
+    """Get the Scene Graph camera-selection dialog target group id"""
+
+def get_camera_browse_repeat_rate() -> float:
+    """Get camera image repeat rate in images per second"""
+
+def set_camera_browse_repeat_rate(rate: float, persist: bool = True) -> None:
+    """Set camera image repeat rate (1-20 images per second)"""
+
+def get_navigation_speed_preference() -> float:
+    """Get the default WASD navigation speed"""
+
+def get_gamepad_test_state() -> dict:
+    """
+    Read connected controllers and the selected diagnostic sample; never consumes input or moves the camera.
+    """
+
+def take_gamepad_test_state() -> dict:
+    """
+    Read and consume diagnostic presses, independently of navigation commands.
+    """
+
+def set_gamepad_test_active(active: bool) -> None:
+    """
+    Acquire controller discovery while the gamepad preferences page is visible; release it on exit.
+    """
+
+def set_gamepad_test_device(device_id: int) -> bool:
+    """Select a connected controller for input testing, or zero for none."""
+
+def get_gamepad_navigation_state() -> dict:
+    """
+    Read saved gamepad preferences, current connection and navigation routing status.
+    """
+
+def set_gamepad_navigation(enabled: bool, device_id: int, dead_zone: float = 0.15000000596046448, look_speed: float = 1.5, move_speed: float = 1.0) -> bool:
+    """
+    Persist navigation enablement, tuning and assignments; connection IDs and viewport arming remain session-local.
+    """
+
+def get_gamepad_profiles_json() -> str:
+    """
+    Get the named controller layouts and optional model associations; independent of keymaps.
+    """
+
+def set_gamepad_profiles_json(serialized: str, expected: str = '') -> bool:
+    """
+    Validate and atomically apply named profiles, preserving global enablement and connected-device selection.
+    """
+
+def reset_gamepad_profiles() -> bool:
+    """
+    Reset all controller profiles and model associations and disable navigation. Does not affect keyboard profiles.
+    """
+
+def get_gamepad_profile_json() -> str: ...
+
+def get_gamepad_default_profile_json() -> str: ...
+
+def set_gamepad_bindings_json(serialized: str, expected_revision: int) -> bool:
+    """Atomically edit bindings without replacing enablement or tuning."""
+
+def set_gamepad_profile_json(serialized: str) -> bool: ...
+
+def get_gamepad_binding_catalog_json() -> str: ...
+
+def get_rendering_defaults_json() -> str:
+    """
+    Get user defaults for new projects; project VIEW values are independent overrides.
+    """
+
+def set_rendering_defaults_json(serialized: str) -> None:
+    """
+    Validate and persist rendering defaults without changing the current project.
+    """
+
+def capture_rendering_defaults() -> None:
+    """
+    Save current project overlay style and LOD cache limits as defaults for new projects.
+    """
+
+def apply_rendering_defaults() -> None:
+    """
+    Explicitly apply user defaults to the current project; other rendering fields are preserved.
+    """
+
+def get_marketplace_preferences() -> dict:
+    """Get Marketplace preferences from the canonical user preferences store"""
+
+def set_marketplace_view(view: str) -> None:
+    """Set the Marketplace layout (card or list)"""
+
+def set_marketplace_git_checkout(enabled: bool) -> None:
+    """Set whether Marketplace installs use Git checkouts"""
+
+def reset_marketplace_preferences() -> None:
+    """Reset Marketplace layout and installation preferences"""
+
+def get_project_manager_preferences() -> dict:
+    """
+    Get Project Manager preferences from the canonical user preferences store
+    """
+
+def set_project_manager_default_view(view: str) -> None:
+    """Set the default Project Manager view"""
+
+def set_project_manager_open_at_startup(enabled: bool) -> None:
+    """Set whether Project Manager opens at application startup"""
+
+def set_project_manager_remember_state(enabled: bool) -> None:
+    """Set whether Project Manager layout state is remembered"""
+
+def get_project_manager_state() -> str:
+    """Get remembered Project Manager layout state as JSON"""
+
+def set_project_manager_state(state: str) -> None:
+    """Set remembered Project Manager layout state from JSON"""
+
+def reset_project_manager_preferences() -> None:
+    """Reset Project Manager preferences and remembered layout state"""
+
+def get_scene_reconstruction_options() -> list:
+    """Get registered scene reconstruction backends and their presets"""
+
+def get_scene_reconstruction_preset_preference(backend_id: str) -> str:
+    """Get the saved preset for a scene reconstruction backend"""
+
+def set_scene_reconstruction(backend_id: str, preset_id: str) -> bool:
+    """Atomically select a scene reconstruction backend and preset"""
+
+def reset_scene_reconstruction_preferences() -> None:
+    """Clear all saved scene reconstruction backend and preset preferences"""
+
+def get_mcp_preferences() -> dict:
+    """Get effective MCP HTTP server preferences"""
+
+def get_mcp_access_token() -> str:
+    """Get the local MCP network access token"""
+
+def set_mcp_preferences(enabled: bool, expose_network: bool, port: int, request_logging: bool = False) -> bool:
+    """Persist and immediately apply MCP HTTP server preferences"""
+
+def is_temporal_splat_export_blocked(format: int, names: Sequence[str], output_fps: float | None = None, opacity_tolerance: float | None = None) -> bool:
+    """Check the native export policy for the selected splat nodes"""
+
+def temporal_splat_export_error(format: int, names: Sequence[str], output_fps: float | None = None, opacity_tolerance: float | None = None) -> str:
+    """
+    Return the native export rejection reason, or an empty string when allowed.
+    """
+
+def get_vr_state() -> dict:
+    """
+    Get whether VR can be entered, whether it is active, and the runtime status
+    """
+
+def get_vr_preferences() -> dict:
+    """Get the VR preferences"""
+
+def set_vr_preferences(enabled: bool, resolution_scale: float, scene_units_per_meter: float, move_speed: float, show_hands: bool = True, persist: bool = True) -> None:
+    """Set the VR preferences; VR support takes effect after restart"""
+
+def get_vr_runtimes() -> dict:
+    """
+    Get the OpenXR runtimes installed on this computer, the name of the system's active one, and the manifest of the one chosen for VR (empty: the active one)
+    """
+
+def set_vr_runtime(manifest: str) -> None:
+    """
+    Choose the OpenXR runtime VR uses by its manifest path; empty follows the system's active runtime. Takes effect after restart
+    """
+
+def get_mcp_port_override() -> int | None:
+    """Get the MCP port set on the command line for this session, or None"""
+
+def get_project_location() -> str:
+    """Get the effective project location."""
+
+def get_project_location_preference() -> str:
+    """Get the raw project location preference."""
+
+def get_default_project_location() -> str:
+    """Get the default project location."""
+
+def set_project_location(path: str) -> str:
+    """
+    Set the project location. Returns an empty string on success, or a user-facing error.
+    """
+
+def clear_project_location() -> None:
+    """Clear the project location preference so the default is used."""
+
+def get_embed_dataset_by_default() -> bool:
+    """Get whether new projects copy datasets into the project by default."""
+
+def mark_project_session_chapter_committed(chapter: str) -> None:
+    """Mark a committed project session setting change for autosave."""
+
+def set_embed_dataset_by_default(enabled: bool) -> bool:
+    """Set whether new projects copy datasets into the project by default."""
+
+def get_mcp_status() -> dict:
+    """Get current MCP HTTP server runtime status"""
+
+def get_mcp_log_directory() -> str:
+    """Return the MCP per-session log directory"""
+
+def open_preferences(section: str = '') -> None:
+    """Open Preferences at the requested section"""
+
+def take_preferences_section_request() -> str:
+    """Consume a requested Preferences section name"""
 
 def set_clipboard_text(text: str) -> None:
     """Copy text to the system clipboard"""
@@ -2665,14 +3347,14 @@ def set_mouse_cursor_hand() -> None:
 def set_language(lang_code: str) -> None:
     """Set language by code (e.g., 'en', 'de')"""
 
+def resource_directory() -> str:
+    """Directory containing the bundled UI resources"""
+
 def get_current_language() -> str:
     """Get current language code"""
 
 def get_languages() -> list[tuple[str, str]]:
     """Get available languages as list of (code, name) tuples"""
-
-def show_input_settings() -> None:
-    """Show input settings window"""
 
 def show_python_console() -> None:
     """Show Python console"""
@@ -2762,7 +3444,14 @@ def is_point_cloud_forced() -> bool:
     """Check if point cloud mode is forced (pre-training mode)"""
 
 def get_fps() -> float:
-    """Get current FPS"""
+    """
+    Get viewport renders in the trailing second (cached and deferred results excluded)
+    """
+
+def get_ui_fps() -> float:
+    """
+    Get successful GUI presents in the trailing second (idle-clear frame excluded)
+    """
 
 def get_content_type() -> str:
     """Get content type (empty, splat_files, dataset)"""
@@ -2791,3 +3480,6 @@ def register_property_group(group_id: str, group_name: str, property_group_class
 
 def unregister_property_group(group_id: str) -> None:
     """Unregister a Python PropertyGroup from the property registry"""
+
+def property_group_info(group_id: str) -> dict:
+    """Get registered property metadata for a property group"""

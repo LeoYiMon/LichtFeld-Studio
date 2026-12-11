@@ -10,10 +10,14 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <vector>
+
+struct SDL_Window;
 
 namespace lfs::vis::gui {
     struct PanelDrawContext;
     struct PanelInputState;
+    struct PanelDirectRenderRequest;
 } // namespace lfs::vis::gui
 
 namespace lfs::gui {
@@ -21,9 +25,22 @@ namespace lfs::gui {
     class IVideoExtractorWidget {
     public:
         virtual ~IVideoExtractorWidget() = default;
+        [[nodiscard]] virtual SDL_Window* nativeWindow() const { return nullptr; }
+        virtual bool detachToDesktop(float, float, float, float) { return false; }
+        virtual bool restoreDesktopWindow() { return false; }
+        virtual void releaseDesktopWindow() {}
+        virtual void suspendInput() {}
+        virtual void resetDesktopRestoreState() {}
         [[nodiscard]] virtual bool isVideoPlaying() const = 0;
         [[nodiscard]] virtual bool openVideoPath(const std::filesystem::path& path) {
             (void)path;
+            return false;
+        }
+        [[nodiscard]] virtual bool openVideoPaths(const std::vector<std::filesystem::path>& paths) {
+            if (paths.empty())
+                return false;
+            if (paths.size() == 1)
+                return openVideoPath(paths.front());
             return false;
         }
         virtual void shutdown() = 0;
@@ -65,6 +82,9 @@ namespace lfs::gui {
         virtual void setInput(const lfs::vis::gui::PanelInputState* input) { (void)input; }
         virtual void setForcedHeight(float h) { (void)h; }
         virtual void setFloating(bool floating) { (void)floating; }
+        virtual void prepareWindowPresentation(const lfs::vis::gui::PanelDirectRenderRequest&,
+                                               const lfs::vis::gui::PanelDrawContext&) {}
+        virtual bool titleControlsBounds(float*) const { return false; }
         [[nodiscard]] virtual bool wantsKeyboard() const { return false; }
         [[nodiscard]] virtual bool needsAnimationFrame() const { return isVideoPlaying(); }
         virtual void reloadRmlResources() {}

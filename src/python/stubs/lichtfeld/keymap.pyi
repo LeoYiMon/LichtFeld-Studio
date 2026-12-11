@@ -5,6 +5,34 @@ import enum
 
 
 class Action(enum.Enum):
+    EDITOR_TOGGLE_KIND = 104
+
+    EDITOR_RUN = 105
+
+    EDITOR_STOP = 106
+
+    IMAGE_PREVIEW_DELETE = 107
+
+    IMAGE_PREVIEW_GENERATE = 108
+
+    IMAGE_PREVIEW_REMOVE_POINT = 109
+
+    TOGGLE_LEFT_DOCK = 110
+
+    TOGGLE_RIGHT_DOCK = 111
+
+    TOGGLE_BOTTOM_DOCK = 112
+
+    CAPTURE_TOGGLE_TIMELINE = 113
+
+    CAPTURE_TOGGLE_MASK_OVERLAY = 114
+
+    CAPTURE_MASK_BRUSH = 115
+
+    CAPTURE_MASK_ERASE = 116
+
+    CAPTURE_EXCLUDE_SPAN = 117
+
     NONE = 0
 
     CAMERA_ORBIT = 1
@@ -30,6 +58,8 @@ class Action(enum.Enum):
     CAMERA_RESET_HOME = 70
 
     CAMERA_SET_HOME = 11
+
+    CAMERA_RESTORE_HOME = 91
 
     CAMERA_FOCUS_SELECTION = 12
 
@@ -74,6 +104,8 @@ class Action(enum.Enum):
     COPY_SELECTION = 32
 
     CUT_SELECTION = 76
+
+    TOGGLE_PERFORMANCE_HUD = 77
 
     PASTE_SELECTION = 33
 
@@ -147,6 +179,8 @@ class Action(enum.Enum):
 
     TOOL_ALIGN = 67
 
+    TOOL_SCALE_DISTANCE = 99
+
     PIE_MENU = 68
 
     DEPTH_ADJUST_NEAR = 69
@@ -155,7 +189,61 @@ class Action(enum.Enum):
 
     TOGGLE_CAMERA_FRUSTUMS = 72
 
+    OPEN_PREFERENCES = 78
+
+    TOGGLE_MCP_SERVER = 79
+
+    TOGGLE_MCP_BINDING = 80
+
+    TOGGLE_GRID = 81
+
+    SELECT_ALL_SCENE_NODES = 82
+
+    TOGGLE_SCENE_SELECTION_VISIBILITY = 83
+
+    TOGGLE_SCENE_SELECTION_TRAINING = 84
+
+    GROUP_SELECTED_SCENE_NODES = 85
+
+    ASSET_GALLERY_PRIMARY = 87
+
+    ASSET_GALLERY_COPY_LINK = 88
+
+    ASSET_REFRESH = 89
+
+    TOGGLE_PYTHON_CONSOLE = 90
+
+    NEXT_SIDEBAR_CATEGORY = 92
+
+    PREVIOUS_SIDEBAR_CATEGORY = 93
+
+    REMOVE_LAST_POINT = 94
+
+    APPLY_ALIGNMENT = 95
+
+    INSERT_CROP_POLYGON_VERTEX = 96
+
+    REMOVE_CROP_POLYGON_VERTEX = 97
+
+    UNGROUP_SELECTED_SCENE_NODE = 86
+
+    EXIT_WALK = 98
+
+    VR_SNAP_TURN_LEFT = 100
+
+    VR_SNAP_TURN_RIGHT = 101
+
+    VR_RECENTER = 102
+
+    EXIT_VR = 103
+
 class ToolMode(enum.Enum):
+    EDITOR = 10
+
+    IMAGE_PREVIEW = 11
+
+    CAPTURE = 12
+
     GLOBAL = 0
 
     SELECTION = 1
@@ -169,6 +257,10 @@ class ToolMode(enum.Enum):
     ALIGN = 6
 
     CROP_BOX = 7
+
+    WALK = 8
+
+    VR = 9
 
 class Modifier(enum.Enum):
     NONE = 0
@@ -238,6 +330,9 @@ class MouseButtonTrigger:
 
 def get_action_for_key(mode: ToolMode, key: int, modifiers: int = 0) -> Action:
     """Get action bound to a key in given mode"""
+
+def get_action_for_mouse_button(mode: ToolMode, button: MouseButton, modifiers: int = 0, is_double_click: bool = False) -> Action:
+    """Get action bound to a mouse button in given mode"""
 
 def get_action_for_scroll(mode: ToolMode, modifiers: int = 0, held_keys: Sequence[int] = []) -> Action:
     """Get action bound to a mouse scroll trigger in given mode"""
@@ -315,6 +410,9 @@ def is_capturing() -> bool:
 
 def is_waiting_for_double_click() -> bool:
     """Check if waiting for potential double-click"""
+
+def take_altgr_capture_rejection() -> bool:
+    """Return and clear an unsupported AltGr capture notice"""
 
 def get_captured_trigger() -> object:
     """Get captured trigger (clears it), returns None if nothing captured"""
