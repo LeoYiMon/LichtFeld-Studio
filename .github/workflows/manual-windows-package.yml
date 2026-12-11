@@ -1,0 +1,312 @@
+# Manual Windows package build.
+#
+# Usage
+#   Actions -> Manual Windows Package -> Run workflow, or:
+#     gh workflow run manual-windows-package.yml -f ref=v0.5.3 -f publish=release
+#
+# Inputs
+#   ref             Git ref to build (tag / branch / commit). A tag must exist in
+#                   this repository first: git push origin v0.5.3
+#   version         Package version without the leading v. Empty: a vX.Y[.Z] ref
+#                   provides it, otherwise <project VERSION>-dev.<date>.<sha>.
+#   publish         artifact: keep the zip as a workflow artifact (14 days).
+#                   release:  create/update a GitHub Release with tag v<version>
+#                             and attach the zip plus its .sha256 sidecar.
+#   prerelease      Mark the Release as a pre-release. Snapshot versions
+#                   (ones containing '-') are always marked.
+#   run_preflight   Run the Windows source-contract checks before building.
+#                   Off by default: released tags already passed windows.yml and
+#                   windows-build-preflight upstream. Turn it on when building a
+#                   branch or an unreleased commit.
+#
+# What it does
+#   checkout <ref> (full history + submodules) -> CUDA 12.8 -> vcpkg
+#   -> cmake configure with BUILD_PORTABLE=ON -> build -> cmake --install
+#   -> zip + .sha256 -> artifact or GitHub Release.
+#
+# Package layout: LichtFeld-Studio.exe at the zip root, DLLs and bin.manifest in
+# bin/, Python's standard library in Lib/, resources in share/LichtFeld-Studio/.
+# The build is PTX-only (JIT on first launch) and needs an SM 75+ GPU.
+#
+# Unlike upstream's nightly.yml this workflow needs no Cloudflare R2 secrets and
+# has no upstream-repository guard, so it can run in a fork.
+
+name: Manual Windows Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to build (tag, branch or commit, e.g. v0.5.3)'
+        required: true
+        default: 'master'
+      version:
+        description: 'Package version without leading v (empty = use a v* ref, else <project VERSION>-dev.<date>.<sha>)'
+        required: false
+        default: ''
+      publish:
+        description: 'Where to put the package'
+        required: true
+        type: choice
+        default: artifact
+        options:
+          - artifact
+          - release
+      prerelease:
+        description: 'Mark the GitHub Release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+      run_preflight:
+        description: 'Run Windows source-contract checks before building (for unreleased commits)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: manual-windows-${{ inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  VCPKG_ROOT: ${{ github.workspace }}\..\vcpkg
+  VCPKG_DOWNLOADS: ${{ github.workspace }}\..\vcpkg-downloads
+  VCPKG_BUILD_TYPE: release
+  CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8"
+  BUILD_DIR: b
+
+jobs:
+  source-contracts:
+    name: source-contracts
+    if: inputs.run_preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Set up minimum supported Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+
+      - name: Test the preflight checker
+        run: python3 -m unittest tests/python/test_windows_build_preflight.py tests/python/test_shader_header_target.py tests/python/test_windows_path_boundaries.py tests/python/test_windows_portable_manifest.py
+
+      - name: Check Windows source contracts
+        run: python3 tools/windows_build_preflight.py --source-only
+
+  build-windows:
+    needs: source-contracts
+    # always() keeps the build alive when the optional preflight job is skipped;
+    # a failed preflight still blocks the package.
+    if: always() && !cancelled() && needs.source-contracts.result != 'failure' && needs.source-contracts.result != 'cancelled'
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          # git describe in GenerateGitVersion.cmake needs the tags.
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Install CUDA 12.8
+        shell: pwsh
+        run: |
+          cd ..
+          Invoke-WebRequest https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe -OutFile cuda.exe -Verbose
+          Start-Process -FilePath .\cuda.exe -ArgumentList "-y -s -accepteula -toolkit -override -noDisplayDriver" -Wait
+
+      - name: Set CUDA environment
+        run: |
+          echo "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "CUDA_PATH_V12_8=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Normalize vcpkg path
+        run: |
+          "VCPKG_ROOT=$([System.IO.Path]::GetFullPath($env:VCPKG_ROOT))" >> $env:GITHUB_ENV
+          "VCPKG_DOWNLOADS=$([System.IO.Path]::GetFullPath($env:VCPKG_DOWNLOADS))" >> $env:GITHUB_ENV
+
+      - name: Cache vcpkg tool
+        id: cache-vcpkg-tool
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.VCPKG_ROOT }}
+          key: vcpkg-tool-${{ runner.os }}-2026-10-22
+
+      - name: Setup vcpkg
+        if: steps.cache-vcpkg-tool.outputs.cache-hit != 'true'
+        run: |
+          cd ..
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($attempt in 1..3) {
+            if (-not (Test-Path vcpkg\.git)) { git clone https://github.com/microsoft/vcpkg.git }
+            if (Test-Path vcpkg\.git) {
+              .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+              if ($LASTEXITCODE -eq 0) { exit 0 }
+            }
+            if ($attempt -eq 3) { exit 1 }
+            Write-Host "vcpkg setup failed; retrying in $($attempt * 30)s ($($attempt + 1)/3)."
+            Start-Sleep -Seconds ($attempt * 30)
+          }
+
+      - name: Cache vcpkg_installed
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.BUILD_DIR }}/vcpkg_installed
+          key: vcpkg-installed-${{ runner.os }}-prebuilt-ort-v1-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+          restore-keys: vcpkg-installed-${{ runner.os }}-prebuilt-ort-v1-
+
+      - name: Restore vcpkg downloads
+        id: cache-vcpkg-downloads
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.VCPKG_DOWNLOADS }}
+          key: vcpkg-downloads-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+          restore-keys: vcpkg-downloads-${{ runner.os }}-
+
+      - name: Seed vcpkg downloads
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS | Out-Null
+          Copy-Item .github/vcpkg-downloads/*.patch $env:VCPKG_DOWNLOADS -Force
+
+      # Release package: BUILD_PORTABLE bundles the runtime, forces PTX-only CUDA
+      # and disables tests. No LFS_FAST_COMPILE here - it turns optimizations off.
+      - name: Configure
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          python tools/ci_retry_configure.py -- cmake -B %BUILD_DIR% -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_PORTABLE=ON -DBUILD_PYTHON_STUBS=OFF -DLFS_DEV_IMPORT_SOURCE_PYTHON=OFF -DLFS_DEV_IMPORT_SOURCE_RESOURCES=OFF -DLFS_ENABLE_CUDA_DEVICE_DEBUG=OFF
+
+      - name: Save vcpkg downloads
+        if: always() && !cancelled() && steps.cache-vcpkg-downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.VCPKG_DOWNLOADS }}
+          key: vcpkg-downloads-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cmake --build %BUILD_DIR% -j %NUMBER_OF_PROCESSORS%
+
+      - name: Package
+        id: package
+        shell: pwsh
+        env:
+          REQUESTED_REF: ${{ inputs.ref }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "$($env:REQUESTED_VERSION)".Trim()
+          if ([string]::IsNullOrWhiteSpace($version) -and $env:REQUESTED_REF -match '^v([0-9]+(?:\.[0-9]+){1,3})$') {
+            $version = $Matches[1]
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $project = Select-String -Path CMakeLists.txt -Pattern '^\s*project\s*\(\s*\S+\s+VERSION\s+([0-9]+(?:\.[0-9]+){1,3})' | Select-Object -First 1
+            if (-not $project) {
+              throw "Cannot derive a version from CMakeLists.txt; pass the version input."
+            }
+            # Branch builds are snapshots, not releases: keep them out of the
+            # plain vX.Y.Z tag namespace.
+            $shortSha = (git rev-parse --short HEAD).Trim()
+            $dateStamp = Get-Date -AsUTC -Format 'yyyyMMdd'
+            $version = "$($project.Matches[0].Groups[1].Value)-dev.$dateStamp.$shortSha"
+          }
+          if ($version -notmatch '^[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+            throw "Invalid version '$version'; expected something like 0.5.3, 0.5.4.1 or 0.5.5-dev.20261211.abc1234."
+          }
+
+          $packageName = "LichtFeld-Studio-windows-v$version.zip"
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          if (Test-Path $packageName) { Remove-Item -Force $packageName }
+          cmake --install $env:BUILD_DIR --prefix dist
+          Compress-Archive -Path dist\* -DestinationPath $packageName
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $packageName).Hash.ToLowerInvariant()
+          Set-Content -Path "$($packageName).sha256" -Value "$hash  $packageName" -Encoding ascii
+
+          "package_name=$packageName" >> $env:GITHUB_OUTPUT
+          "package_version=$version" >> $env:GITHUB_OUTPUT
+          "full_sha=$((git rev-parse HEAD).Trim())" >> $env:GITHUB_OUTPUT
+          "built_at=$((Get-Date -AsUTC -Format 'yyyy-MM-ddTHH:mm:ssZ'))" >> $env:GITHUB_OUTPUT
+
+      - name: Upload package artifact
+        if: inputs.publish == 'artifact'
+        uses: actions/upload-artifact@v7
+        with:
+          name: LichtFeld-Studio-windows-v${{ steps.package.outputs.package_version }}
+          path: |
+            ${{ steps.package.outputs.package_name }}
+            ${{ steps.package.outputs.package_name }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: inputs.publish == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE_NAME: ${{ steps.package.outputs.package_name }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.package_version }}
+          FULL_SHA: ${{ steps.package.outputs.full_sha }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "v$env:PACKAGE_VERSION"
+          $checksumFile = "$($env:PACKAGE_NAME).sha256"
+
+          gh release view --repo $env:GITHUB_REPOSITORY $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload --repo $env:GITHUB_REPOSITORY $tag $env:PACKAGE_NAME $checksumFile --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload to release $tag." }
+            exit 0
+          }
+
+          $createArgs = @(
+            '--repo', $env:GITHUB_REPOSITORY,
+            $tag,
+            $env:PACKAGE_NAME,
+            $checksumFile,
+            '--title', "LichtFeld Studio $tag",
+            '--notes', "Manual Windows build of $env:FULL_SHA."
+          )
+          # Snapshot versions carry a -suffix and are always pre-releases.
+          if ($env:PRERELEASE -eq 'true' -or $env:PACKAGE_VERSION -match '-') { $createArgs += '--prerelease' }
+          if (-not (git rev-parse -q --verify "refs/tags/$tag")) {
+            $createArgs += @('--target', $env:FULL_SHA)
+          }
+          gh release create @createArgs
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create release $tag." }
+
+      - name: Publish summary
+        if: always() && steps.package.outcome == 'success'
+        shell: pwsh
+        env:
+          PACKAGE_NAME: ${{ steps.package.outputs.package_name }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.package_version }}
+          FULL_SHA: ${{ steps.package.outputs.full_sha }}
+          BUILT_AT: ${{ steps.package.outputs.built_at }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          $summary = @(
+            '### Manual Windows package'
+            ''
+            "- Version: ``$env:PACKAGE_VERSION``"
+            "- Commit: ``$env:FULL_SHA``"
+            "- Built at: ``$env:BUILT_AT``"
+            "- Package: ``$env:PACKAGE_NAME``"
+            "- Published as: ``$env:PUBLISH``"
+          )
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
